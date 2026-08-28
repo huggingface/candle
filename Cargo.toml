@@ -17,6 +17,7 @@ exclude = [
     "candle-kernels",
     "candle-metal-kernels",
     "candle-onnx",
+    "candle-sycl-kernels",
 ]
 resolver = "2"
 
