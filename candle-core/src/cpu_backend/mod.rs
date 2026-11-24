@@ -1915,6 +1915,29 @@ impl CpuStorage {
     }
 }
 
+/// Widens the elements of `src` that `layout` can reach, returning them with a layout that has
+/// the same shape and strides and an offset relative to the returned vector.
+fn widen_touched<T>(
+    src: &[T],
+    layout: &Layout,
+    widen: impl Fn(&[T]) -> Vec<f32>,
+) -> (Vec<f32>, Layout) {
+    let start = layout.start_offset();
+    let end = if layout.shape().elem_count() == 0 {
+        start
+    } else {
+        let last: usize = layout
+            .dims()
+            .iter()
+            .zip(layout.stride())
+            .map(|(&d, &s)| (d - 1) * s)
+            .sum();
+        start + last + 1
+    };
+    let new_l = Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0);
+    (widen(&src[start..end]), new_l)
+}
+
 impl BackendStorage for CpuStorage {
     type Device = CpuDevice;
 
@@ -3059,17 +3082,28 @@ impl BackendStorage for CpuStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        // no bf16 gemm kernel yet: widen to f32, multiply, narrow back
-        if let (Self::BF16(lhs_v), Self::BF16(rhs_v)) = (self, rhs) {
-            let lhs32 = Self::F32(lhs_v.to_f32_vec());
-            let rhs32 = Self::F32(rhs_v.to_f32_vec());
-            let out = MatMul(bmnk).map(&lhs32, lhs_l, &rhs32, rhs_l)?;
-            let Self::F32(out_v) = out else {
-                crate::bail!("matmul dtype mismatch")
-            };
-            return Ok(Self::BF16(Vec::from_f32_slice(&out_v)));
-        }
-        MatMul(bmnk).map(self, lhs_l, rhs, rhs_l)
+        // There is no bf16 gemm kernel, and on aarch64 gemm's f16 kernel accumulates in f16
+        // (x86_64 packs to f32), which loses digits on long reductions: widen to f32, multiply,
+        // narrow back. Only the part of the storage that the layouts touch is widened.
+        let ((lhs32, lhs_l), (rhs32, rhs_l)) = match (self, rhs) {
+            (Self::F16(lhs_v), Self::F16(rhs_v)) if cfg!(target_arch = "aarch64") => (
+                widen_touched(lhs_v, lhs_l, |v| v.to_f32_vec()),
+                widen_touched(rhs_v, rhs_l, |v| v.to_f32_vec()),
+            ),
+            (Self::BF16(lhs_v), Self::BF16(rhs_v)) => (
+                widen_touched(lhs_v, lhs_l, |v| v.to_f32_vec()),
+                widen_touched(rhs_v, rhs_l, |v| v.to_f32_vec()),
+            ),
+            _ => return MatMul(bmnk).map(self, lhs_l, rhs, rhs_l),
+        };
+        let out = MatMul(bmnk).map(&Self::F32(lhs32), &lhs_l, &Self::F32(rhs32), &rhs_l)?;
+        let Self::F32(out_v) = out else {
+            crate::bail!("matmul dtype mismatch")
+        };
+        Ok(match self {
+            Self::F16(_) => Self::F16(Vec::from_f32_slice(&out_v)),
+            _ => Self::BF16(Vec::from_f32_slice(&out_v)),
+        })
     }
 
     fn device(&self) -> &Self::Device {
