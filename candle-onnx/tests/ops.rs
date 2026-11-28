@@ -5726,6 +5726,29 @@ fn make_graph_helper(
 }
 
 #[test]
+fn test_squeeze_omitted_and_explicit_axes() -> Result<()> {
+    let x = Tensor::from_vec(vec![1f32, 2.], (1, 2, 1), &Device::Cpu)?;
+    for (attrs, dims) in [
+        (vec![], vec![2]),
+        (
+            vec![AttributeProto {
+                name: "axes".to_string(),
+                r#type: AttributeType::Ints as i32,
+                ints: vec![-3],
+                ..Default::default()
+            }],
+            vec![2, 1],
+        ),
+    ] {
+        let model = make_graph_helper("Squeeze", &["x"], &["y"], attrs);
+        let outputs = simple_eval(&model, HashMap::from([("x".to_string(), x.clone())]))?;
+        assert_eq!(outputs["y"].dims(), dims.as_slice());
+        assert_eq!(outputs["y"].flatten_all()?.to_vec1::<f32>()?, &[1., 2.]);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_expand_dim_unchanged() -> Result<()> {
     // Create a manual graph for the Expand operation
     let manual_graph = make_graph_helper("Expand", &["data", "new_shape"], &["expanded"], vec![]);
