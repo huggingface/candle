@@ -1623,7 +1623,11 @@ fn simple_eval_(
                         .map(|x| x as usize)
                         .collect::<Vec<_>>(),
                     Some(Err(_)) | None => {
-                        if noop_with_empty_axes == 1 {
+                        if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
+                            axes.iter()
+                                .map(|&axis| input.normalize_axis(axis))
+                                .collect::<Result<Vec<_>>>()?
+                        } else if noop_with_empty_axes == 1 {
                             vec![]
                         } else {
                             (0..input.rank()).collect()
@@ -1658,7 +1662,11 @@ fn simple_eval_(
                         .map(|x| x as usize)
                         .collect::<Vec<_>>(),
                     None => {
-                        if noop_with_empty_axes == 1 {
+                        if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
+                            axes.iter()
+                                .map(|&axis| input.normalize_axis(axis))
+                                .collect::<Result<Vec<_>>>()?
+                        } else if noop_with_empty_axes == 1 {
                             vec![]
                         } else {
                             (0..input_sq.rank()).collect()
