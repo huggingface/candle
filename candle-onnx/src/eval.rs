@@ -497,7 +497,7 @@ fn simple_eval_(
                     _ => bail!("only 2d MaxPool is supported, kernel shape {kernel_shape:?}"),
                 };
                 let ys = match strides {
-                    None => xs.max_pool2d((k1, k2))?,
+                    None => xs.max_pool2d_with_stride((k1, k2), (1, 1))?,
                     Some([s1, s2]) => {
                         xs.max_pool2d_with_stride((k1, k2), (*s1 as usize, *s2 as usize))?
                     }
@@ -532,7 +532,7 @@ fn simple_eval_(
                     _ => bail!("only 2d AvgPool is supported, kernel shape {kernel_shape:?}"),
                 };
                 let ys = match strides {
-                    None => xs.avg_pool2d((k1, k2))?,
+                    None => xs.avg_pool2d_with_stride((k1, k2), (1, 1))?,
                     Some([s1, s2]) => {
                         xs.avg_pool2d_with_stride((k1, k2), (*s1 as usize, *s2 as usize))?
                     }
