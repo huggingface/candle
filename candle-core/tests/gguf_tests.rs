@@ -134,3 +134,50 @@ fn rejects_string_length_above_remaining_file_bytes() {
     pad(&mut buf, 64);
     assert_rejects(buf, "string length");
 }
+
+fn string_kv(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut buf = length_prefixed(key);
+    buf.extend_from_slice(&8u32.to_le_bytes()); // value_type = String
+    buf.extend(length_prefixed(value));
+    buf
+}
+
+fn f32_tensor_info(name: &[u8], len: u64, offset: u64) -> Vec<u8> {
+    let mut buf = length_prefixed(name);
+    buf.extend_from_slice(&1u32.to_le_bytes()); // n dims
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+    buf.extend_from_slice(&offset.to_le_bytes());
+    buf
+}
+
+#[test]
+fn rejects_duplicate_metadata_key() {
+    let mut buf = header(0, 2);
+    buf.extend(string_kv(b"tokenizer.chat_template", b"TEMPLATE_A"));
+    buf.extend(string_kv(b"tokenizer.chat_template", b"TEMPLATE_B"));
+    assert_rejects(buf, "duplicate metadata key 'tokenizer.chat_template'");
+}
+
+#[test]
+fn rejects_duplicate_tensor_name() {
+    let mut buf = header(2, 0);
+    buf.extend(f32_tensor_info(b"dup.weight", 4, 0));
+    buf.extend(f32_tensor_info(b"dup.weight", 4, 32));
+    pad(&mut buf, 64);
+    assert_rejects(buf, "duplicate tensor name 'dup.weight'");
+}
+
+#[test]
+fn distinct_metadata_keys_and_tensor_names_load() {
+    let mut buf = header(2, 2);
+    buf.extend(string_kv(b"general.architecture", b"llama"));
+    buf.extend(string_kv(b"tokenizer.chat_template", b"TEMPLATE_A"));
+    buf.extend(f32_tensor_info(b"a.weight", 4, 0));
+    buf.extend(f32_tensor_info(b"b.weight", 4, 32));
+    pad(&mut buf, 64);
+    let mut cursor = Cursor::new(buf);
+    let content = Content::read(&mut cursor).expect("distinct entries should parse");
+    assert_eq!(content.metadata.len(), 2);
+    assert_eq!(content.tensor_infos.len(), 2);
+}
