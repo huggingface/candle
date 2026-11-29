@@ -574,11 +574,9 @@ pub fn set_thread_affinity() {
             for &cpu in cpus {
                 libc::CPU_SET(cpu, &mut set);
             }
-            let _ = libc::pthread_setaffinity_np(
-                libc::pthread_self(),
-                std::mem::size_of::<libc::cpu_set_t>(),
-                &set,
-            );
+            // A pid of 0 is the calling thread. `pthread_setaffinity_np` wraps the same
+            // syscall, but the OpenHarmony NDK does not export it.
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         }
     }
 }
