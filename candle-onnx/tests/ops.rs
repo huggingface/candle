@@ -7346,3 +7346,24 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_dropout_inference_mask() -> Result<()> {
+    let model = create_model_proto_with_graph(Some(GraphProto {
+        node: vec![NodeProto {
+            op_type: "Dropout".into(),
+            input: vec!["x".into()],
+            output: vec!["y".into(), "mask".into()],
+            ..Default::default()
+        }],
+        output: vec![ValueInfoProto {
+            name: "mask".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    let x = Tensor::new(&[[0f32, 2.], [-1., 0.]], &Device::Cpu)?;
+    let values = simple_eval(&model, HashMap::from([("x".into(), x)]))?;
+    assert_eq!(values["mask"].to_vec2::<u8>()?, [[1, 1], [1, 1]]);
+    Ok(())
+}

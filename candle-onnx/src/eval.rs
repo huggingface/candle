@@ -467,8 +467,17 @@ fn simple_eval_(
             }
             "Dropout" => {
                 let input = get(&node.input[0])?;
-                // Do not apply dropout at the moment, consider that we're only doing inference.
-                values.insert(node.output[0].clone(), input.clone());
+                let output = input.clone();
+                if let Some(training) = get_opt(2) {
+                    if training?.to_scalar::<u8>()? != 0 {
+                        bail!("Dropout in training mode is not supported");
+                    }
+                }
+                if let Some(name) = node.output.get(1).filter(|name| !name.is_empty()) {
+                    let mask = Tensor::ones(output.shape(), DType::U8, output.device())?;
+                    values.insert(name.clone(), mask);
+                }
+                values.insert(node.output[0].clone(), output);
             }
             "MaxPool" => {
                 // https://github.com/onnx/onnx/blob/main/docs/Operators.md#MaxPool
