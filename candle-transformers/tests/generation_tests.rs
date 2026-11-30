@@ -121,6 +121,42 @@ fn sample_with_min_p_zero_keeps_all_tokens() -> Result<()> {
 }
 
 #[test]
+fn sample_with_min_p_above_one_reports_invalid_parameter() -> Result<()> {
+    let logits = Tensor::new(&[0.0, 1.0], &Device::Cpu)?;
+    let mut processor = LogitsProcessor::from_sampling(
+        42,
+        Sampling::MinP {
+            p: 1.1,
+            temperature: 1.0,
+        },
+    );
+    assert!(processor
+        .sample(&logits)
+        .unwrap_err()
+        .to_string()
+        .contains("min_p must not be NaN or exceed 1"));
+    Ok(())
+}
+
+#[test]
+fn sample_with_min_p_nan_reports_invalid_parameter() -> Result<()> {
+    let logits = Tensor::new(&[0.0, 1.0], &Device::Cpu)?;
+    let mut processor = LogitsProcessor::from_sampling(
+        42,
+        Sampling::MinP {
+            p: f64::NAN,
+            temperature: 1.0,
+        },
+    );
+    assert!(processor
+        .sample(&logits)
+        .unwrap_err()
+        .to_string()
+        .contains("min_p must not be NaN or exceed 1"));
+    Ok(())
+}
+
+#[test]
 fn frequency_presence_penalty_matches_openai_semantics() -> Result<()> {
     let logits = Tensor::new(&[1.0f32, 1.0, 1.0, 1.0], &Device::Cpu)?;
     // Token 2 appears twice, token 3 once.
