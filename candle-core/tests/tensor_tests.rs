@@ -161,6 +161,90 @@ fn add_mul(device: &Device) -> Result<()> {
     let tensor = Tensor::mul(&tensor, &tensor)?;
     let content: Vec<f32> = tensor.to_vec1()?;
     assert_eq!(content, [36., 4., 64.]);
+
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        let tensor = Tensor::new(&[[1f32, -2.], [3., -4.]], device)?.to_dtype(dtype)?;
+        assert_eq!(
+            tensor
+                .affine(1.5, 1.25)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?,
+            [[2.75, -1.75], [5.75, -4.75]]
+        );
+        assert_eq!(
+            tensor
+                .t()?
+                .affine(1.5, 1.25)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?,
+            [[2.75, 5.75], [-1.75, -4.75]]
+        );
+    }
+
+    // Integer scalar arithmetic must preserve both tensor values and scalar
+    // parameters, including values outside the exact range of f32 and f64.
+    let cases = [
+        (DType::U8, [3i64, 5, 7, 9], 2.75, 1.75),
+        (
+            DType::U32,
+            [16_777_217, 16_777_219, 33_554_433, 33_554_435],
+            1.,
+            0.,
+        ),
+        (
+            DType::U32,
+            [16_777_217, 16_777_219, 33_554_433, 33_554_435],
+            2.,
+            1.,
+        ),
+        (DType::U32, [0, 1, 2, 3], 16_777_217., 16_777_217.),
+        (
+            DType::I64,
+            [9_007_199_254_740_993, -9_007_199_254_740_993, 1, -1],
+            -2.,
+            1.,
+        ),
+        (
+            DType::I64,
+            [0, 1, 2, -1],
+            1_099_511_627_777.,
+            -1_099_511_627_775.,
+        ),
+    ];
+    for (dtype, values, mul, add) in cases {
+        // affine casts the scalars to the tensor dtype before arithmetic.
+        // All results here fit the destination type.
+        let expected = values.map(|value| value * (mul as i64) + (add as i64));
+        let tensor = Tensor::new(&values, device)?
+            .to_dtype(dtype)?
+            .reshape((2, 2))?;
+        let views = [
+            (tensor.clone(), expected.to_vec()),
+            (tensor.narrow(0, 1, 1)?, expected[2..].to_vec()),
+            (
+                tensor.t()?,
+                vec![expected[0], expected[2], expected[1], expected[3]],
+            ),
+            (tensor.narrow(1, 1, 1)?, vec![expected[1], expected[3]]),
+            (
+                tensor.narrow(0, 1, 1)?.broadcast_as((2, 2))?,
+                vec![expected[2], expected[3], expected[2], expected[3]],
+            ),
+        ];
+        for (view, expected) in views {
+            let actual = view
+                .affine(mul, add)?
+                .to_dtype(DType::I64)?
+                .flatten_all()?
+                .to_vec1::<i64>()?;
+            assert_eq!(
+                actual,
+                expected,
+                "affine {dtype:?}, layout {:?}",
+                view.layout()
+            );
+        }
+    }
     Ok(())
 }
 
