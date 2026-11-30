@@ -29,6 +29,12 @@ jobs:
       fail-fast: false
       matrix:
         target: [x86_64, x86, aarch64, s390x, ppc64le]
+        include:
+          - target: x86_64
+            rustflags: -C target-cpu=x86-64-v3
+    # Override the repo-wide target-cpu=native: wheels must be portable.
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
