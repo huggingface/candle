@@ -2015,13 +2015,7 @@ fn simple_eval_(
                 assert_eq!(num_directions, 1, "if support for bidirectional is ever added, outputs will have to be concatenated, not simply reshaped");
                 if let Some(name) = node.output.first() {
                     let h_acc = h_acc.as_ref().unwrap();
-                    let h_acc = lstm.states_to_tensor(h_acc)?;
-                    let h_acc = h_acc.reshape((
-                        seq_length,
-                        num_directions,
-                        batch_size,
-                        hidden_size as usize,
-                    ))?;
+                    let h_acc = lstm.states_to_tensor(h_acc)?.transpose(0, 1)?.unsqueeze(1)?;
                     values.insert(name.clone(), h_acc);
                 }
                 if let Some(name) = node.output.get(1) {
@@ -2161,8 +2155,8 @@ fn simple_eval_(
                     let h = xs
                         .matmul(&w.t()?)?
                         .add(&h_t.matmul(&r.t()?)?)?
-                        .add(&wb.unsqueeze(0)?)?
-                        .add(&rb.unsqueeze(0)?)?;
+                        .broadcast_add(&wb)?
+                        .broadcast_add(&rb)?;
                     let h = choose_activation(&activations[0], &h)?;
                     h_list.push(h.to_owned());
                     h_t = h;
@@ -2171,10 +2165,12 @@ fn simple_eval_(
                 let h =
                     h.reshape((seq_length, num_directions, batch_size, hidden_size as usize))?;
                 values.insert(node.output[0].clone(), h);
-                values.insert(
-                    node.output[1].clone(),
-                    h_t.reshape((num_directions, batch_size, hidden_size as usize))?,
-                );
+                if let Some(name) = node.output.get(1).filter(|name| !name.is_empty()) {
+                    values.insert(
+                        name.clone(),
+                        h_t.reshape((num_directions, batch_size, hidden_size as usize))?,
+                    );
+                }
             }
             // https://onnx.ai/onnx/operators/onnx__Xor.html
             "Xor" => {
