@@ -657,9 +657,13 @@ impl Tensor {
                         *sum_grad = sum_grad.add(&(grad * combined_mask)?)?
                     }
                     Op::Powf(arg, e) => {
-                        let arg_grad = (&(grad * arg.powf(e - 1.)?)? * *e)?;
                         let sum_grad = grads.or_insert(arg)?;
-                        *sum_grad = sum_grad.add(&arg_grad)?
+                        // x^0 is constant, even at x = 0. Avoid evaluating
+                        // 0 * x^(-1), which would produce NaN at zero.
+                        if *e != 0. {
+                            let arg_grad = (&(grad * arg.powf(e - 1.)?)? * *e)?;
+                            *sum_grad = sum_grad.add(&arg_grad)?
+                        }
                     }
                     Op::CustomOp1(arg, c) => {
                         if let Some(arg_grad) = c.bwd(arg, node, &grad)? {
