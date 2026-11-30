@@ -19,6 +19,8 @@ pub enum Sampling {
     GumbelSoftmax { temperature: f64 },
 }
 
+/// Applies `logit[i] -= frequency_penalty * count[i] + presence_penalty * (count[i] > 0)`.
+/// Expects 1-D logits and returns F32 logits, including when both penalties are zero.
 pub fn apply_frequency_presence_penalty(
     logits: &Tensor,
     context: &[u32],
@@ -193,6 +195,9 @@ impl LogitsProcessor {
                 self.sample_topk_topp(&mut prs, *k, *p as f32)?
             }
             Sampling::MinP { p, temperature } => {
+                if p.is_nan() || *p > 1.0 {
+                    return Err(Error::Msg("min_p must not be NaN or exceed 1".into()));
+                }
                 let mut prs = prs(*temperature)?;
                 if *p <= 0.0 {
                     // A non-positive threshold keeps every token.
