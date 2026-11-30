@@ -10,7 +10,7 @@ use candle_metal_kernels::{
 use objc2_foundation::NSURL;
 use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use super::MetalError;
 
@@ -60,8 +60,8 @@ pub struct MetalDevice {
     /// Simple keeper struct to keep track of the already compiled kernels so we can reuse them.
     /// Heavily used by [`candle_metal_kernels`]
     pub(crate) kernels: Arc<Kernels>,
-    /// Seed for random number generation.
-    pub(crate) seed: Arc<Mutex<Buffer>>,
+    /// Random state, read and updated in command-queue order on the GPU.
+    pub(crate) seed: Arc<Buffer>,
     /// Last seed value set on this device.
     pub(crate) seed_value: Arc<RwLock<u64>>,
     /// Residency set registered on the command queue.
