@@ -63,6 +63,7 @@ pub mod mamba2;
 pub mod marian;
 pub mod metavoice;
 pub mod mimi;
+pub mod minicpm;
 pub mod mistral;
 pub mod mixformer;
 pub mod mixtral;
