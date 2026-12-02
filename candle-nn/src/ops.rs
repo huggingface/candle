@@ -28,13 +28,41 @@ pub fn softmax<D: candle::shape::Dim>(xs: &Tensor, dim: D) -> Result<Tensor> {
     num.broadcast_div(&den)
 }
 
+/// Applies the log-softmax function to the input tensor along dimension `d`.
+///
+/// With `a` the index of the largest entry along `d`, this is computed as
+/// `xs - xs[a] - log1p(s)` where `s = sum_{j != a} exp(xs[j] - xs[a])`. The usual formulation
+/// `log(1 + s)` returns a log-probability of exactly zero for the largest entry once `1 + s`
+/// rounds to one, i.e. as soon as the margin exceeds ~16.6 in f32 (~5.5 in bf16), and results in
+/// gradients that do not sum to zero when combined with the `softmax(xs) - onehot` analytical
+/// gradient. See <https://arxiv.org/abs/2610.31642>.
+///
+/// ```rust
+/// use candle::{Tensor, Device, test_utils::to_vec2_round};
+/// let a = Tensor::new(&[[0f32, 1., 0., 1.], [-2., 2., 3., -3.]], &Device::Cpu)?;
+/// let a = candle_nn::ops::log_softmax(&a, 1)?;
+/// assert_eq!(
+///     to_vec2_round(&a, 4)?,
+///     &[
+///         [-2.0064, -1.0064, -2.0064, -1.0064],
+///         [-5.32, -1.32, -0.32, -6.32]
+///     ]);
+/// # Ok::<(), candle::Error>(())
+/// ```
 pub fn log_softmax<D: candle::shape::Dim>(xs: &Tensor, d: D) -> Result<Tensor> {
     let d = d.to_index(xs.shape(), "log-softmax")?;
-    let max = xs.max_keepdim(d)?;
-    let diff = xs.broadcast_sub(&max)?;
-    let sum_exp = diff.exp()?.sum_keepdim(d)?;
-    let log_sm = diff.broadcast_sub(&sum_exp.log()?)?;
-    Ok(log_sm)
+    // Gather requires a contiguous tensor.
+    let xs = &xs.contiguous()?;
+    let argmax = xs.argmax_keepdim(d)?;
+    let zeros = Tensor::zeros(argmax.shape(), xs.dtype(), xs.device())?;
+    // The argmax entry is set to a constant zero rather than computed as `max - max`, so that its
+    // gradient only flows through `s`. This is what keeps the gradients exact when `s` is tiny.
+    // In case of ties, only the first one is the argmax and the other ones are regular entries.
+    let diff = xs
+        .broadcast_sub(&xs.gather(&argmax, d)?)?
+        .scatter(&argmax, &zeros, d)?;
+    let s = diff.exp()?.scatter(&argmax, &zeros, d)?.sum_keepdim(d)?;
+    diff.broadcast_sub(&s.log1p()?)
 }
 
 pub fn silu(xs: &Tensor) -> Result<Tensor> {

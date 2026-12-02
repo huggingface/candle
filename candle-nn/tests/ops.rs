@@ -196,6 +196,85 @@ fn softmax_numerical_stability() -> Result<()> {
     Ok(())
 }
 
+// When the largest probability rounds to one (margin above ~16.6 in f32), the analytical softmax
+// gradient does not sum to zero anymore, see https://arxiv.org/abs/2610.31642. This checks that
+// the gradient obtained by backprop does not have this issue, and has to keep passing if softmax
+// gets a dedicated kernel or backward implementation.
+fn softmax_saturated_grad(device: &Device) -> Result<()> {
+    let xs = candle::Var::new(&[9f32, -9., -9.], device)?;
+    let p0 = candle_nn::ops::softmax(&xs, 0)?.i(0)?;
+    let grads = p0.backward()?;
+    let grad = grads.get(&xs).unwrap().to_vec1::<f32>()?;
+    // d p0 / d xs in f64: p0 * (1 - p0) on the diagonal, -p0 * pj elsewhere, with 1 - p0 computed
+    // as s / (1 + s) rather than by subtraction.
+    let pj = (-18f64).exp();
+    let s = 2. * pj;
+    let grad_ref = [s / (1. + s).powi(2), -pj / (1. + s).powi(2)];
+    for (g, g_ref) in grad.iter().zip([grad_ref[0], grad_ref[1], grad_ref[1]]) {
+        assert!(
+            (*g as f64 - g_ref).abs() <= 1e-4 * g_ref.abs(),
+            "got {grad:?}, expected {grad_ref:?}"
+        );
+    }
+    let sum = grad.iter().map(|&g| g as f64).sum::<f64>().abs();
+    assert!(sum <= 1e-4 * grad_ref[0], "gradient sums to {sum:e}");
+    Ok(())
+}
+
+// Log-probabilities when the largest probability is close to one or rounds to one, where
+// `log(1 + s)` loses the mass `s` of the other entries.
+fn log_softmax_saturated(device: &Device) -> Result<()> {
+    let rows = [
+        [10f32, 0., 0.],
+        [15., 0., 0.],
+        [0., 17., 0.],
+        [20., 0., 0.],
+        [0., 40., 3.],
+        [5., 5., 0.],
+        [-60., -60., 0.],
+    ];
+    let log_sm = candle_nn::ops::log_softmax(&Tensor::new(&rows, device)?, 1)?.to_vec2::<f32>()?;
+    for (row, log_sm) in rows.iter().zip(&log_sm) {
+        // f64 reference, using log1p on the mass outside of the (first) largest entry.
+        let z = row.map(|v| v as f64);
+        let a = (0..z.len()).fold(0, |a, i| if z[i] > z[a] { i } else { a });
+        let s: f64 = (0..z.len())
+            .filter(|&j| j != a)
+            .map(|j| (z[j] - z[a]).exp())
+            .sum();
+        for (&v, &z_j) in log_sm.iter().zip(&z) {
+            let v_ref = z_j - z[a] - s.ln_1p();
+            assert!(
+                (v as f64 - v_ref).abs() <= 1e-5 * v_ref.abs(),
+                "{row:?}: got {v:e}, expected {v_ref:e}"
+            );
+        }
+    }
+    // Same thing along another dimension.
+    let xs = Tensor::new(&rows, device)?.t()?;
+    let t = candle_nn::ops::log_softmax(&xs, 0)?.t()?.to_vec2::<f32>()?;
+    assert_eq!(t, log_sm);
+    Ok(())
+}
+
+// Every dimension of contiguous, non-contiguous, and rank one inputs, compared to the log of the
+// softmax.
+fn log_softmax_dims(device: &Device) -> Result<()> {
+    let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
+    let tensor = Tensor::new(data, device)?;
+    for xs in [tensor.clone(), tensor.t()?, tensor.flatten_all()?] {
+        for dim in 0..xs.rank() {
+            let log_sm = candle_nn::ops::log_softmax(&xs, dim)?;
+            let expected = candle_nn::ops::softmax(&xs, dim)?.log()?;
+            assert_eq!(log_sm.dims(), xs.dims());
+            let diff = (log_sm - expected)?.abs()?.flatten_all()?.max(0)?;
+            let diff = diff.to_vec0::<f32>()?;
+            assert!(diff < 1e-5, "{:?} dim {dim}: {diff}", xs.dims());
+        }
+    }
+    Ok(())
+}
+
 fn ropei(device: &Device) -> Result<()> {
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -369,6 +448,24 @@ test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
 test_device!(rope, rope_cpu, rope_gpu, rope_metal);
 test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
 test_device!(softmax, softmax_cpu, softmax_gpu, softmax_metal);
+test_device!(
+    softmax_saturated_grad,
+    softmax_saturated_grad_cpu,
+    softmax_saturated_grad_gpu,
+    softmax_saturated_grad_metal
+);
+test_device!(
+    log_softmax_saturated,
+    log_softmax_saturated_cpu,
+    log_softmax_saturated_gpu,
+    log_softmax_saturated_metal
+);
+test_device!(
+    log_softmax_dims,
+    log_softmax_dims_cpu,
+    log_softmax_dims_gpu,
+    log_softmax_dims_metal
+);
 test_device!(rms_norm, rms_norm_cpu, rms_norm_gpu, rms_norm_metal);
 test_device!(rms_norml, rms_norml_cpu, rms_norml_gpu, rms_norml_metal);
 test_device!(
