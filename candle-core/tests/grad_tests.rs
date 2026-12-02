@@ -167,6 +167,30 @@ fn unary_grad(device: &Device) -> Result<()> {
         test_utils::to_vec1_round(grad_x, 4)?,
         [20.0855, 2.7183, 54.5982, 1.1618]
     );
+    let y = x.log1p()?;
+    let grads = y.backward()?;
+    let grad_x = grads.get(x).context("no grad for x")?;
+    assert_eq!(
+        test_utils::to_vec1_round(&y, 4)?,
+        [1.3863, 0.6931, 1.6094, 0.1398]
+    );
+    // 1 / (1 + x)
+    assert_eq!(
+        test_utils::to_vec1_round(grad_x, 4)?,
+        [0.25, 0.5, 0.2, 0.8696]
+    );
+    let y = x.expm1()?;
+    let grads = y.backward()?;
+    let grad_x = grads.get(x).context("no grad for x")?;
+    assert_eq!(
+        test_utils::to_vec1_round(&y, 4)?,
+        [19.0855, 1.7183, 53.5982, 0.1618]
+    );
+    // exp(x)
+    assert_eq!(
+        test_utils::to_vec1_round(grad_x, 4)?,
+        [20.0855, 2.7183, 54.5982, 1.1618]
+    );
     let y = x.exp()?.sqr()?;
     let grads = y.backward()?;
     let grad_x = grads.get(x).context("no grad for x")?;

@@ -560,6 +560,16 @@ impl Tensor {
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&(&grad * *node)?)?
                     }
+                    Op::Unary(arg, UnaryOp::Log1p) => {
+                        // d/dx log1p(x) = 1 / (1 + x)
+                        let sum_grad = grads.or_insert(arg)?;
+                        *sum_grad = sum_grad.add(&grad.div(&arg.affine(1., 1.)?)?)?
+                    }
+                    Op::Unary(arg, UnaryOp::Expm1) => {
+                        // d/dx expm1(x) = exp(x) = expm1(x) + 1
+                        let sum_grad = grads.or_insert(arg)?;
+                        *sum_grad = sum_grad.add(&grad.mul(&node.affine(1., 1.)?)?)?
+                    }
                     Op::Unary(arg, UnaryOp::Neg) => {
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.sub(&grad)?

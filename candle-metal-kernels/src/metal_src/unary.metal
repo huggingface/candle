@@ -164,6 +164,46 @@ template <typename T> METAL_FUNC T recip(T x) {
 template <typename T> METAL_FUNC T sigmoid(T x) {
     return static_cast<T>(recip(1 + exp(-x)));
 }
+// The Metal standard library has no log1p or expm1, and log(1 + x) and exp(x) - 1 lose all the
+// digits of x below the float epsilon, which gets worse with fast-math. Both are computed in
+// float, with a series close to zero that only uses multiplications and additions, and the
+// standard functions further away where there is no cancellation.
+template <typename T> METAL_FUNC T log1p(T in) {
+    float x = static_cast<float>(in);
+    // log(1 + x) = 2 atanh(w) with w = x / (2 + x), summed for |w| < 0.2, i.e. x in (-1/3, 1/2).
+    // The truncation error w^13 / 13 is below the float epsilon.
+    float w = x / (2.0f + x);
+    if (fabs(w) < 0.2f) {
+        float w2 = w * w;
+        float series = 1.0f / 11.0f;
+        series = series * w2 + 1.0f / 9.0f;
+        series = series * w2 + 1.0f / 7.0f;
+        series = series * w2 + 1.0f / 5.0f;
+        series = series * w2 + 1.0f / 3.0f;
+        series = series * w2 + 1.0f;
+        return static_cast<T>(2.0f * w * series);
+    }
+    return static_cast<T>(log(1.0f + x));
+}
+template <typename T> METAL_FUNC T expm1(T in) {
+    float x = static_cast<float>(in);
+    // exp(x) - 1 = x (1 + x / 2! + x^2 / 3! + ...), summed for |x| < 0.5 where the truncation
+    // error x^10 / 11! is below the float epsilon.
+    if (fabs(x) < 0.5f) {
+        float series = 1.0f / 3628800.0f;
+        series = series * x + 1.0f / 362880.0f;
+        series = series * x + 1.0f / 40320.0f;
+        series = series * x + 1.0f / 5040.0f;
+        series = series * x + 1.0f / 720.0f;
+        series = series * x + 1.0f / 120.0f;
+        series = series * x + 1.0f / 24.0f;
+        series = series * x + 1.0f / 6.0f;
+        series = series * x + 1.0f / 2.0f;
+        series = series * x + 1.0f;
+        return static_cast<T>(x * series);
+    }
+    return static_cast<T>(exp(x) - 1.0f);
+}
 
 // Define unary ops
 #define define_unary_op(name, op)   \
@@ -187,6 +227,8 @@ define_unary_op(ucos, cos(x));
 define_unary_op(usin, sin(x));
 define_unary_op(uexp, exp(x));
 define_unary_op(ulog, log(x));
+define_unary_op(ulog1p, log1p(x));
+define_unary_op(uexpm1, expm1(x));
 define_unary_op(uabs, abs(static_cast<float>(x)));
 define_unary_op(uceil, ceil(x));
 define_unary_op(ufloor, floor(x));
@@ -238,6 +280,8 @@ init_unary_float(cos, ucos);
 init_unary_float(sin, usin);
 init_unary_float(exp, uexp);
 init_unary_float(log, ulog);
+init_unary_float(log1p, ulog1p);
+init_unary_float(expm1, uexpm1);
 init_unary_float(abs, uabs);
 init_unary_float(ceil, uceil);
 init_unary_float(floor, ufloor);

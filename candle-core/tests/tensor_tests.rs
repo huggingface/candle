@@ -311,6 +311,35 @@ fn unary_op(device: &Device) -> Result<()> {
         tensor.sign()?.to_vec1::<f32>()?,
         [-1., -1., -1., 0., 0., 1., 1., 1., 1.]
     );
+    // log1p and expm1 have to stay accurate close to zero, where log(1 + x) and exp(x) - 1 lose
+    // the digits of x below the float epsilon and return exactly zero once 1 + x rounds to one.
+    let xs = [-0.9f32, -0.5, -1e-3, -1e-7, 0., 1e-7, 1e-3, 0.5, 3.];
+    let check = |got: &Tensor, reference: &[f32], tol: f32| -> Result<()> {
+        for (g, r) in got.to_vec1::<f32>()?.iter().zip(reference) {
+            assert!((g - r).abs() <= tol * r.abs(), "got {g}, expected {r}");
+        }
+        Ok(())
+    };
+    let tensor = Tensor::new(&xs, device)?;
+    let log1p_ref: Vec<f32> = xs.iter().map(|&x| (x as f64).ln_1p() as f32).collect();
+    let expm1_ref: Vec<f32> = xs.iter().map(|&x| (x as f64).exp_m1() as f32).collect();
+    check(&tensor.log1p()?, &log1p_ref, 1e-6)?;
+    check(&tensor.expm1()?, &expm1_ref, 1e-6)?;
+    // Non-contiguous input.
+    let tensor_t = Tensor::new(&[xs, xs], device)?.t()?;
+    let log1p_t = tensor_t.log1p()?.t()?.contiguous()?.i(0)?;
+    let expm1_t = tensor_t.expm1()?.t()?.contiguous()?.i(0)?;
+    check(&log1p_t, &log1p_ref, 1e-6)?;
+    check(&expm1_t, &expm1_ref, 1e-6)?;
+    // Half precision inputs, compared to a reference computed from the rounded inputs.
+    for dtype in [DType::F16, DType::BF16] {
+        let tensor_h = tensor.to_dtype(dtype)?;
+        let xs_h = tensor_h.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let log1p_ref: Vec<f32> = xs_h.iter().map(|&x| (x as f64).ln_1p() as f32).collect();
+        let expm1_ref: Vec<f32> = xs_h.iter().map(|&x| (x as f64).exp_m1() as f32).collect();
+        check(&tensor_h.log1p()?.to_dtype(DType::F32)?, &log1p_ref, 1e-2)?;
+        check(&tensor_h.expm1()?.to_dtype(DType::F32)?, &expm1_ref, 1e-2)?;
+    }
     let tensor = Tensor::new(&[-1.0f32, 0., -2., 3.], device)?;
     let y = tensor.elu(2.)?;
     assert_eq!(
