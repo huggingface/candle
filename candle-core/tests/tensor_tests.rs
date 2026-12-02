@@ -186,6 +186,12 @@ fn clamp(device: &Device) -> Result<()> {
 }
 
 fn asort(device: &Device) -> Result<()> {
+    for shape in [(2, 0), (0, 3)] {
+        let empty = Tensor::zeros(shape, DType::F32, device)?;
+        let indices = empty.arg_sort_last_dim(true)?;
+        assert_eq!(indices.shape(), empty.shape());
+        assert_eq!(indices.dtype(), DType::U32);
+    }
     let data = &[[3f32, 1., 4., 1.1, 5.], [2.1, 1., 7., 8., 2.]];
     let tensor = Tensor::new(data, device)?;
     let indexes = tensor.arg_sort_last_dim(true)?;
