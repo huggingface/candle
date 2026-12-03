@@ -258,7 +258,11 @@ impl BertSelfAttention {
         let attention_scores = attention_scores.broadcast_add(attention_mask)?;
         let attention_probs = {
             let _enter_sm = self.span_softmax.enter();
-            candle_nn::ops::softmax(&attention_scores, candle::D::Minus1)?
+            if attention_scores.track_op() {
+                candle_nn::ops::softmax(&attention_scores, candle::D::Minus1)?
+            } else {
+                candle_nn::ops::softmax_last_dim(&attention_scores)?
+            }
         };
         let attention_probs = self.dropout.forward(&attention_probs)?;
 
@@ -626,5 +630,58 @@ impl BertForMaskedLM {
             .bert
             .forward(input_ids, token_type_ids, attention_mask)?;
         self.cls.forward(&sequence_output)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_nn::VarMap;
+
+    #[test]
+    fn bert_attention_softmax_inference_and_grad() -> Result<()> {
+        let device = Device::Cpu;
+        let config = Config {
+            hidden_size: 16,
+            num_attention_heads: 4,
+            ..Default::default()
+        };
+
+        let varmap = VarMap::new();
+        let vb_train = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let attn_train = BertSelfAttention::load(vb_train, &config)?;
+
+        let hidden_states = Tensor::randn(0f32, 1.0, (2, 4, 16), &device)?;
+        let attention_mask = Tensor::new(&[[[[0.0f32, 0.0, 0.0, -1e9]]]], &device)?;
+
+        // 1. Gradient-tracking forward + backward pass (ops::softmax fallback)
+        let out_train = attn_train.forward(&hidden_states, &attention_mask)?;
+        let grads = out_train.sum_all()?.backward()?;
+        let query_weight = varmap
+            .data()
+            .lock()
+            .unwrap()
+            .get("query.weight")
+            .unwrap()
+            .clone();
+        assert!(grads.get(&query_weight).is_some());
+
+        // 2. Inference forward pass without grad tracking (fused softmax_last_dim)
+        let tensors = varmap
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_tensor().clone()))
+            .collect();
+        let vb_infer = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let attn_infer = BertSelfAttention::load(vb_infer, &config)?;
+        let out_infer = attn_infer.forward(&hidden_states, &attention_mask)?;
+
+        let max_diff = (&out_train - &out_infer)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(max_diff < 1e-6, "max_diff = {max_diff}");
+        Ok(())
     }
 }
