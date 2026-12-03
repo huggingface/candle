@@ -196,13 +196,8 @@ fn softmax_numerical_stability() -> Result<()> {
     Ok(())
 }
 
-// When the largest probability rounds to one (margin above ~16.6 in f32), the analytical softmax
-// gradient does not sum to zero anymore, see https://arxiv.org/abs/2610.31642. This checks that
-// the gradient obtained by backprop does not have this issue, and has to keep passing if softmax
-// gets a dedicated kernel or backward implementation.
 fn softmax_saturated_grad(device: &Device) -> Result<()> {
-    // d p0 / d xs in f64: p0 * (1 - p0) on the diagonal, -p0 * pj elsewhere, with 1 - p0 computed
-    // as s / (1 + s) rather than by subtraction.
+    // d p0 / d xs, with 1 - p0 computed as s / (1 + s) rather than by subtraction.
     let pj = (-18f64).exp();
     let s = 2. * pj;
     let grad_ref = [s / (1. + s).powi(2), -pj / (1. + s).powi(2)];
@@ -231,8 +226,6 @@ fn softmax_saturated_grad(device: &Device) -> Result<()> {
     Ok(())
 }
 
-// Log-probabilities when the largest probability is close to one or rounds to one, where
-// `log(1 + s)` loses the mass `s` of the other entries (margin above ~16.6 in f32, ~5.5 in bf16).
 fn log_softmax_saturated(device: &Device) -> Result<()> {
     let rows = [
         [10f32, 0., 0.],
@@ -249,7 +242,6 @@ fn log_softmax_saturated(device: &Device) -> Result<()> {
         .to_dtype(DType::F32)?
         .to_vec2::<f32>()?;
     for (row, (log_sm, log_sm_bf16)) in rows.iter().zip(log_sm.iter().zip(&log_sm_bf16)) {
-        // f64 reference, using log1p on the mass outside of the (first) largest entry.
         let z = row.map(|v| v as f64);
         let a = (0..z.len()).fold(0, |a, i| if z[i] > z[a] { i } else { a });
         let s: f64 = (0..z.len())
@@ -266,15 +258,12 @@ fn log_softmax_saturated(device: &Device) -> Result<()> {
             }
         }
     }
-    // Same thing along another dimension.
     let xs = Tensor::new(&rows, device)?.t()?;
     let t = candle_nn::ops::log_softmax(&xs, 0)?.t()?.to_vec2::<f32>()?;
     assert_eq!(t, log_sm);
     Ok(())
 }
 
-// Every dimension of contiguous, non-contiguous, and rank one inputs, compared to the log of the
-// softmax.
 fn log_softmax_dims(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
     let tensor = Tensor::new(data, device)?;
