@@ -312,11 +312,11 @@ __device__ void softmax(const T * x, T * dst, const int ncols) {
     const int block_size = blockDim.y;
     const int tid = threadIdx.y;
 
-    T max_val = -INFINITY;
+    ACC max_val = -INFINITY;
 
     for (int col = tid; col < ncols; col += block_size) {
         const int i = row*ncols + col;
-        max_val = maxg(max_val, x[i]);
+        max_val = maxg(max_val, static_cast<ACC>(x[i]));
     }
 
     // find the max value in the block
@@ -329,9 +329,7 @@ __device__ void softmax(const T * x, T * dst, const int ncols) {
 
     for (int col = tid; col < ncols; col += block_size) {
         const int i = row*ncols + col;
-        const T val = expg(x[i] - max_val);
-        tmp += static_cast<ACC>(val);
-        dst[i] = val;
+        tmp += expg(static_cast<ACC>(x[i]) - max_val);
     }
 
     // sum up partial sums
@@ -344,7 +342,7 @@ __device__ void softmax(const T * x, T * dst, const int ncols) {
 
     for (int col = tid; col < ncols; col += block_size) {
         const int i = row*ncols + col;
-        dst[i] *= inv_tmp;
+        dst[i] = static_cast<T>(expg(static_cast<ACC>(x[i]) - max_val) * inv_tmp);
     }
 }
 
