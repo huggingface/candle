@@ -509,7 +509,16 @@ impl Content {
             let value_type = reader.read_u32::<LittleEndian>()?;
             let value_type = ValueType::from_u32(value_type)?;
             let value = Value::read(reader, value_type, &magic, 0, file_size)?;
-            metadata.insert(key, value);
+            // A repeated key would silently replace the earlier value; llama.cpp and gguf-py
+            // reject such files.
+            match metadata.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    crate::bail!("gguf: duplicate metadata key '{}'", e.key())
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(value);
+                }
+            }
         }
         let mut tensor_infos = HashMap::new();
         for _idx in 0..tensor_count {
@@ -538,14 +547,18 @@ impl Content {
             let ggml_dtype = reader.read_u32::<LittleEndian>()?;
             let ggml_dtype = GgmlDType::from_u32(ggml_dtype)?;
             let offset = reader.read_u64::<LittleEndian>()?;
-            tensor_infos.insert(
-                tensor_name,
-                TensorInfo {
-                    shape: crate::Shape::from(dimensions),
-                    offset,
-                    ggml_dtype,
-                },
-            );
+            match tensor_infos.entry(tensor_name) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    crate::bail!("gguf: duplicate tensor name '{}'", e.key())
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(TensorInfo {
+                        shape: crate::Shape::from(dimensions),
+                        offset,
+                        ggml_dtype,
+                    });
+                }
+            }
         }
         let position = reader.stream_position()?;
         let alignment = match metadata.get("general.alignment") {
