@@ -164,14 +164,10 @@ template <typename T> METAL_FUNC T recip(T x) {
 template <typename T> METAL_FUNC T sigmoid(T x) {
     return static_cast<T>(recip(1 + exp(-x)));
 }
-// The Metal standard library has no log1p or expm1, and log(1 + x) and exp(x) - 1 lose all the
-// digits of x below the float epsilon, which gets worse with fast-math. Both are computed in
-// float, with a series close to zero that only uses multiplications and additions, and the
-// standard functions further away where there is no cancellation.
+// Metal has no log1p or expm1, use a series close to zero where log(1 + x) and exp(x) - 1 cancel.
 template <typename T> METAL_FUNC T log1p(T in) {
     float x = static_cast<float>(in);
-    // log(1 + x) = 2 atanh(w) with w = x / (2 + x), summed for |w| < 0.2, i.e. x in (-1/3, 1/2).
-    // The truncation error w^13 / 13 is below the float epsilon.
+    // log(1 + x) = 2 atanh(x / (2 + x))
     float w = x / (2.0f + x);
     if (fabs(w) < 0.2f) {
         float w2 = w * w;
@@ -187,8 +183,6 @@ template <typename T> METAL_FUNC T log1p(T in) {
 }
 template <typename T> METAL_FUNC T expm1(T in) {
     float x = static_cast<float>(in);
-    // exp(x) - 1 = x (1 + x / 2! + x^2 / 3! + ...), summed for |x| < 0.5 where the truncation
-    // error x^10 / 11! is below the float epsilon.
     if (fabs(x) < 0.5f) {
         float series = 1.0f / 3628800.0f;
         series = series * x + 1.0f / 362880.0f;
