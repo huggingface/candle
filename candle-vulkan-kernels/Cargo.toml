@@ -17,7 +17,7 @@ default = []
 thiserror = "2"
 bytemuck = "1"
 half = "2.5.0"
-vulkano = { git = "https://github.com/amejia1/vulkano.git", rev = "82fed2cd2af1155e14e3136f1c13be910ade61bf" }
+vulkano = { git = "https://github.com/amejia1/vulkano.git", rev = "555445ab1f0019867e54ee91cc209f418a798537", default-features = false, features = ["macros"] }
 parking_lot = "0.12"
 
 [build-dependencies]

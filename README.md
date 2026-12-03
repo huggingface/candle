@@ -75,15 +75,13 @@ Slang shader compiler from source) and a few system libraries. On Ubuntu,
 install:
 
 ```sh
-sudo apt install build-essential cmake pkg-config git libvulkan-dev libx11-dev
+sudo apt install build-essential cmake pkg-config git libvulkan-dev
 ```
 
 - `build-essential`, `cmake`, `pkg-config`, `git` — a C/C++ toolchain and
   build tools, needed to build the Slang shader compiler (see below) and to
   link the native dependencies.
 - `libvulkan-dev` — the Vulkan loader (`libvulkan1`) and development headers.
-- `libx11-dev` — pulls in `libxcb1-dev`, needed to link the X11 window-system
-  bindings that the `vulkano` wrapper depends on.
 
 To actually run on a GPU you also need a Vulkan driver (the ICD) and the
 loader:
