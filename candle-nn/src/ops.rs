@@ -656,6 +656,32 @@ impl candle::CustomOp2 for RmsNorm {
         let newstorage = candle::MetalStorage::new(output, device.clone(), elem_count, s1.dtype());
         Ok((newstorage, l1.shape().clone()))
     }
+
+    /// `y = w * x / sqrt(mean(x^2) + eps)` differentiated with the statistics
+    /// in f32 (the forward kernel's accumulation dtype) for the half types.
+    fn bwd(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        _res: &Tensor,
+        dy: &Tensor,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let d = x.dim(D::Minus1)?;
+        let internal = match x.dtype() {
+            DType::F16 | DType::BF16 => DType::F32,
+            dt => dt,
+        };
+        let x32 = x.to_dtype(internal)?;
+        let dy32 = dy.to_dtype(internal)?;
+        let w32 = w.to_dtype(internal)?;
+        let r = ((x32.sqr()?.sum_keepdim(D::Minus1)? / d as f64)? + self.eps as f64)?.sqrt()?;
+        let xhat = x32.broadcast_div(&r)?;
+        let dxhat = dy32.broadcast_mul(&w32)?;
+        let m = (dxhat.mul(&xhat)?.sum_keepdim(D::Minus1)? / d as f64)?;
+        let dx = (dxhat - xhat.broadcast_mul(&m)?)?.broadcast_div(&r)?;
+        let dw = dy32.mul(&xhat)?.reshape(((), d))?.sum(0)?;
+        Ok((Some(dx.to_dtype(x.dtype())?), Some(dw.to_dtype(w.dtype())?)))
+    }
 }
 
 pub fn rms_norm_slow(x: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
@@ -681,7 +707,7 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
             alpha.shape()
         )
     }
-    xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
+    xs.apply_op2(alpha, RmsNorm { eps })
 }
 
 #[derive(Debug, Clone)]
