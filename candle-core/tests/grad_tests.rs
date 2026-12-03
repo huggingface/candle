@@ -191,6 +191,15 @@ fn unary_grad(device: &Device) -> Result<()> {
         test_utils::to_vec1_round(grad_x, 4)?,
         [20.0855, 2.7183, 54.5982, 1.1618]
     );
+    // expm1(x) rounds to -1 here; the gradient exp(x) must still be nonzero.
+    let xn = Var::new(&[-20f32, -8., -1.], device)?;
+    let y = xn.expm1()?;
+    let grads = y.backward()?;
+    let grad_x = grads.get(&xn).context("no grad for x")?;
+    let expected = [2.0611537e-9f32, 3.3546262e-4, 0.36787945];
+    for (g, e) in grad_x.to_vec1::<f32>()?.iter().zip(expected) {
+        assert!((g - e).abs() <= e * 1e-5, "grad {g} vs exp {e}");
+    }
     let y = x.exp()?.sqr()?;
     let grads = y.backward()?;
     let grad_x = grads.get(x).context("no grad for x")?;

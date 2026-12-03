@@ -566,9 +566,9 @@ impl Tensor {
                         *sum_grad = sum_grad.add(&grad.div(&arg.affine(1., 1.)?)?)?
                     }
                     Op::Unary(arg, UnaryOp::Expm1) => {
-                        // d/dx expm1(x) = exp(x) = expm1(x) + 1
+                        // d/dx expm1(x) = exp(x); expm1(x) + 1 rounds to 0 for large negative x
                         let sum_grad = grads.or_insert(arg)?;
-                        *sum_grad = sum_grad.add(&grad.mul(&node.affine(1., 1.)?)?)?
+                        *sum_grad = sum_grad.add(&grad.mul(&arg.exp()?)?)?
                     }
                     Op::Unary(arg, UnaryOp::Neg) => {
                         let sum_grad = grads.or_insert(arg)?;
