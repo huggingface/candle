@@ -119,6 +119,59 @@ extern "C" __global__ void FN_NAME(  \
     const size_t right_size \
 ) { gather(numel, ids, inp, out, left_size, src_dim_size, ids_dim_size, right_size); } \
 
+// Atomic accumulation.  Several source elements may target the same destination element, so
+// kernels that run one thread per source element must add atomically.
+__device__ __forceinline__ void atomic_add(float *dst, float v) { atomicAdd(dst, v); }
+__device__ __forceinline__ void atomic_add(double *dst, double v) { atomicAdd(dst, v); }
+__device__ __forceinline__ void atomic_add(uint32_t *dst, uint32_t v) { atomicAdd(dst, v); }
+__device__ __forceinline__ void atomic_add(int64_t *dst, int64_t v) {
+    // Two's complement addition is the same for signed and unsigned operands.
+    atomicAdd(reinterpret_cast<unsigned long long *>(dst), static_cast<unsigned long long>(v));
+}
+
+// CUDA has no atomics narrower than 32 bits, so 8 and 16 bit elements are updated with a
+// compare-and-swap on the aligned 32-bit word that holds them (as PyTorch's gpuAtomicAdd does).
+// The other bytes of the word are written back unchanged.  The word never crosses a page, and
+// device allocations start on an aligned address, so it only ever spans this allocation and its
+// trailing padding.
+template <typename T, typename F>
+__device__ __forceinline__ void atomic_update_narrow(T *dst, F update) {
+    const size_t addr = reinterpret_cast<size_t>(dst);
+    unsigned int *word = reinterpret_cast<unsigned int *>(addr & ~static_cast<size_t>(3));
+    const unsigned int shift = static_cast<unsigned int>(addr & 3) * 8;
+    const unsigned int mask = ((1u << (sizeof(T) * 8)) - 1u) << shift;
+    unsigned int seen = *word;
+    unsigned int assumed;
+    do {
+        assumed = seen;
+        const unsigned int cur_bits = (assumed & mask) >> shift;
+        T cur;
+        memcpy(&cur, &cur_bits, sizeof(T));
+        const T next = update(cur);
+        unsigned int next_bits = 0;
+        memcpy(&next_bits, &next, sizeof(T));
+        seen = atomicCAS(word, assumed, (assumed & ~mask) | (next_bits << shift));
+    } while (seen != assumed);
+}
+
+template <typename T>
+__device__ __forceinline__ void atomic_add_narrow(T *dst, T v) {
+    atomic_update_narrow(dst, [v](T cur) { return static_cast<T>(cur + v); });
+}
+__device__ __forceinline__ void atomic_add(uint8_t *dst, uint8_t v) { atomic_add_narrow(dst, v); }
+__device__ __forceinline__ void atomic_add(__half *dst, __half v) { atomic_add_narrow(dst, v); }
+__device__ __forceinline__ void atomic_add(__nv_bfloat16 *dst, __nv_bfloat16 v) { atomic_add_narrow(dst, v); }
+#if __CUDA_ARCH__ >= 890
+#define F8E4M3_TO_FLOAT(x) __half2float(__nv_cvt_fp8_to_halfraw(x.__x, __NV_E4M3))
+__device__ __forceinline__ void atomic_add(__nv_fp8_e4m3 *dst, __nv_fp8_e4m3 v) {
+    atomic_update_narrow(dst, [v](__nv_fp8_e4m3 cur) {
+        return __nv_fp8_e4m3(F8E4M3_TO_FLOAT(cur) + F8E4M3_TO_FLOAT(v));
+    });
+}
+#endif
+
+// One thread per source element.  Duplicate ids accumulate through atomic adds, so the order
+// in which floating point values are summed into a destination element is unspecified.
 template<typename T, typename I>
 __device__ void index_add(
     const I *ids,
@@ -130,72 +183,21 @@ __device__ void index_add(
     const size_t dst_dim_size,
     const size_t right_size
 ) {
-      const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-          const size_t pre = i / right_size;
-          const size_t post = i % right_size;
-          for (unsigned int j = 0; j < ids_dim_size; ++j) {
-              const I idx = ids[j];
-              const size_t src_i = (pre * ids_dim_size + j) * right_size + post;
-              if (idx < max_value<I>()) {
-                assert(idx < dst_dim_size);
-                const size_t dst_i = (pre * dst_dim_size + idx) * right_size + post;
-                out[dst_i] += inp[src_i];
-              }
+      const size_t numel = left_size * ids_dim_size * right_size;
+      const size_t start = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+      const size_t step = (size_t)blockDim.x * gridDim.x;
+      for (size_t src_i = start; src_i < numel; src_i += step) {
+          const size_t post = src_i % right_size;
+          const size_t j = (src_i / right_size) % ids_dim_size;
+          const size_t pre = src_i / (right_size * ids_dim_size);
+          const I idx = ids[j];
+          if (idx < max_value<I>()) {
+            assert(idx < dst_dim_size);
+            const size_t dst_i = (pre * dst_dim_size + idx) * right_size + post;
+            atomic_add(out + dst_i, inp[src_i]);
           }
       }
 }
-
-#if __CUDA_ARCH__ >= 890
-#define F8E4M3_TO_FLOAT(x) __half2float(__nv_cvt_fp8_to_halfraw(x.__x, __NV_E4M3))
-
-template<typename I>
-__device__ void scatter_add_f8(
-    const I *ids,
-    const __nv_fp8_e4m3 *inp,
-    __nv_fp8_e4m3 *out,
-    const size_t left_size,
-    const size_t src_dim_size,
-    const size_t dst_dim_size,
-    const size_t right_size
-) {
-      const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-          const size_t pre = i / right_size;
-          const size_t post = i % right_size;
-          for (unsigned int j = 0; j < src_dim_size; ++j) {
-              const size_t src_i = (pre * src_dim_size + j) * right_size + post;
-              const size_t idx = ids[src_i];
-              const size_t dst_i = (pre * dst_dim_size + idx) * right_size + post;
-              out[dst_i] = __nv_fp8_e4m3(F8E4M3_TO_FLOAT(out[dst_i]) + F8E4M3_TO_FLOAT(inp[src_i]));
-          }
-      }
-}
-
-template<typename I>
-__device__ void index_add_f8(
-    const I *ids,
-    const size_t ids_dim_size,
-    const __nv_fp8_e4m3 *inp,
-    __nv_fp8_e4m3 *out,
-    const size_t left_size,
-    const size_t src_dim_size,
-    const size_t dst_dim_size,
-    const size_t right_size
-) {
-      const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-          const size_t pre = i / right_size;
-          const size_t post = i % right_size;
-          for (unsigned int j = 0; j < ids_dim_size; ++j) {
-              const size_t idx = ids[j];
-              const size_t src_i = (pre * ids_dim_size + j) * right_size + post;
-              const size_t dst_i = (pre * dst_dim_size + idx) * right_size + post;
-              out[dst_i] = __nv_fp8_e4m3(F8E4M3_TO_FLOAT(out[dst_i]) + F8E4M3_TO_FLOAT(inp[src_i]));
-          }
-      }
-}
-#endif
 
 #define IA_OP(TYPENAME, INDEX_TYPENAME, FN_NAME) \
 extern "C" __global__ void FN_NAME(  \
@@ -208,18 +210,6 @@ extern "C" __global__ void FN_NAME(  \
     const size_t dst_dim_size, \
     const size_t right_size \
 ) { index_add(ids, ids_dim_size, inp, out, left_size, src_dim_size, dst_dim_size, right_size); } \
-
-#define IA_OP_F8(TYPENAME, INDEX_TYPENAME, FN_NAME) \
-extern "C" __global__ void FN_NAME(  \
-    const INDEX_TYPENAME *ids, \
-    const size_t ids_dim_size, \
-    const TYPENAME *inp, \
-    TYPENAME *out, \
-    const size_t left_size, \
-    const size_t src_dim_size, \
-    const size_t dst_dim_size, \
-    const size_t right_size \
-) { index_add_f8(ids, ids_dim_size, inp, out, left_size, src_dim_size, dst_dim_size, right_size); } \
 
 template<typename T, typename I>
 __device__ void scatter(
@@ -247,6 +237,7 @@ __device__ void scatter(
       }
 }
 
+// One thread per source element; see index_add.
 template<typename T, typename I>
 __device__ void scatter_add(
     const I *ids,
@@ -257,18 +248,17 @@ __device__ void scatter_add(
     const size_t dst_dim_size,
     const size_t right_size
 ) {
-      const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-          const size_t pre = i / right_size;
-          const size_t post = i % right_size;
-          for (unsigned int j = 0; j < src_dim_size; ++j) {
-              const size_t src_i = (pre * src_dim_size + j) * right_size + post;
-              const I idx = ids[src_i];
-              if (idx < max_value<I>()) {
-                assert(idx < dst_dim_size);
-                const size_t dst_i = (pre * dst_dim_size + idx) * right_size + post;
-                out[dst_i] += inp[src_i];
-              }
+      const size_t numel = left_size * src_dim_size * right_size;
+      const size_t start = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+      const size_t step = (size_t)blockDim.x * gridDim.x;
+      for (size_t src_i = start; src_i < numel; src_i += step) {
+          const size_t post = src_i % right_size;
+          const size_t pre = src_i / (right_size * src_dim_size);
+          const I idx = ids[src_i];
+          if (idx < max_value<I>()) {
+            assert(idx < dst_dim_size);
+            const size_t dst_i = (pre * dst_dim_size + idx) * right_size + post;
+            atomic_add(out + dst_i, inp[src_i]);
           }
       }
 }
@@ -294,17 +284,6 @@ extern "C" __global__ void FN_NAME(  \
     const size_t dst_dim_size, \
     const size_t right_size \
 ) { scatter_add(ids, inp, out, left_size, src_dim_size, dst_dim_size, right_size); } \
-
-#define SA_OP_F8(TYPENAME, INDEX_TYPENAME, FN_NAME) \
-extern "C" __global__ void FN_NAME(  \
-    const INDEX_TYPENAME *ids, \
-    const TYPENAME *inp, \
-    TYPENAME *out, \
-    const size_t left_size, \
-    const size_t src_dim_size, \
-    const size_t dst_dim_size, \
-    const size_t right_size \
-) { scatter_add_f8(ids, inp, out, left_size, src_dim_size, dst_dim_size, right_size); } \
 
 
 #if __CUDA_ARCH__ >= 800
@@ -336,16 +315,16 @@ GATHER_OP(__nv_fp8_e4m3, int32_t, gather_i32_f8_e4m3)
 GATHER_OP(__nv_fp8_e4m3, int64_t, gather_i64_f8_e4m3)
 GATHER_OP(__nv_fp8_e4m3, uint32_t, gather_u32_f8_e4m3)
 GATHER_OP(__nv_fp8_e4m3, uint8_t, gather_u8_f8_e4m3)
-IA_OP_F8(__nv_fp8_e4m3, int16_t, ia_i16_f8_e4m3)
-IA_OP_F8(__nv_fp8_e4m3, int32_t, ia_i32_f8_e4m3)
-IA_OP_F8(__nv_fp8_e4m3, int64_t, ia_i64_f8_e4m3)
-IA_OP_F8(__nv_fp8_e4m3, uint32_t, ia_u32_f8_e4m3)
-IA_OP_F8(__nv_fp8_e4m3, uint8_t, ia_u8_f8_e4m3)
-SA_OP_F8(__nv_fp8_e4m3, int16_t, sa_i16_f8_e4m3)
-SA_OP_F8(__nv_fp8_e4m3, int32_t, sa_i32_f8_e4m3)
-SA_OP_F8(__nv_fp8_e4m3, int64_t, sa_i64_f8_e4m3)
-SA_OP_F8(__nv_fp8_e4m3, uint32_t, sa_u32_f8_e4m3)
-SA_OP_F8(__nv_fp8_e4m3, uint8_t, sa_u8_f8_e4m3)
+IA_OP(__nv_fp8_e4m3, int16_t, ia_i16_f8_e4m3)
+IA_OP(__nv_fp8_e4m3, int32_t, ia_i32_f8_e4m3)
+IA_OP(__nv_fp8_e4m3, int64_t, ia_i64_f8_e4m3)
+IA_OP(__nv_fp8_e4m3, uint32_t, ia_u32_f8_e4m3)
+IA_OP(__nv_fp8_e4m3, uint8_t, ia_u8_f8_e4m3)
+SA_OP(__nv_fp8_e4m3, int16_t, sa_i16_f8_e4m3)
+SA_OP(__nv_fp8_e4m3, int32_t, sa_i32_f8_e4m3)
+SA_OP(__nv_fp8_e4m3, int64_t, sa_i64_f8_e4m3)
+SA_OP(__nv_fp8_e4m3, uint32_t, sa_u32_f8_e4m3)
+SA_OP(__nv_fp8_e4m3, uint8_t, sa_u8_f8_e4m3)
 #endif
 
 #if __CUDA_ARCH__ >= 530
