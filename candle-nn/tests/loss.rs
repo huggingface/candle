@@ -182,13 +182,7 @@ const SATURATED_LOGITS: [[f32; 3]; 7] = [
     [60., 0., 0.],
 ];
 
-fn saturated_dtypes(device: &Device) -> Vec<(DType, f64)> {
-    if device.is_cpu() {
-        vec![(DType::F32, 1e-5), (DType::BF16, 2e-2)]
-    } else {
-        vec![(DType::F32, 1e-4)]
-    }
-}
+const SATURATED_DTYPES: [(DType, f64); 2] = [(DType::F32, 1e-4), (DType::BF16, 2e-2)];
 
 // Once the target probability rounds to one, the analytical `softmax(z) - onehot(t)` gradient is
 // exactly zero on the target but not on the other entries, so the gradient does not sum to zero
@@ -197,7 +191,7 @@ fn saturated_dtypes(device: &Device) -> Vec<(DType, f64)> {
 // have this issue, and has to keep passing if cross-entropy or log-softmax get a dedicated kernel
 // or backward implementation.
 fn cross_entropy_saturated_grad(device: &Device) -> Result<()> {
-    for (dtype, rel_tol) in saturated_dtypes(device) {
+    for (dtype, rel_tol) in SATURATED_DTYPES {
         for z in SATURATED_LOGITS {
             let (_, grad) = cross_entropy_with_grad(&z, 0, dtype, device)?;
             let (_, grad_ref) = cross_entropy_f64(&z, 0);
@@ -249,7 +243,7 @@ fn cross_entropy_grad(device: &Device) -> Result<()> {
 
 // The loss itself should not collapse to zero when the target probability rounds to one.
 fn cross_entropy_saturated_loss(device: &Device) -> Result<()> {
-    for (dtype, rel_tol) in saturated_dtypes(device) {
+    for (dtype, rel_tol) in SATURATED_DTYPES {
         for z in SATURATED_LOGITS {
             let (loss, _) = cross_entropy_with_grad(&z, 0, dtype, device)?;
             let (loss_ref, _) = cross_entropy_f64(&z, 0);

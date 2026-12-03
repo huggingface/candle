@@ -4,7 +4,7 @@ extern crate intel_mkl_src;
 #[cfg(feature = "accelerate")]
 extern crate accelerate_src;
 
-use candle::{test_device, test_utils::to_vec3_round, Device, IndexOp, Result, Tensor};
+use candle::{test_device, test_utils::to_vec3_round, DType, Device, IndexOp, Result, Tensor};
 
 fn softmax(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
@@ -201,28 +201,38 @@ fn softmax_numerical_stability() -> Result<()> {
 // the gradient obtained by backprop does not have this issue, and has to keep passing if softmax
 // gets a dedicated kernel or backward implementation.
 fn softmax_saturated_grad(device: &Device) -> Result<()> {
-    let xs = candle::Var::new(&[9f32, -9., -9.], device)?;
-    let p0 = candle_nn::ops::softmax(&xs, 0)?.i(0)?;
-    let grads = p0.backward()?;
-    let grad = grads.get(&xs).unwrap().to_vec1::<f32>()?;
     // d p0 / d xs in f64: p0 * (1 - p0) on the diagonal, -p0 * pj elsewhere, with 1 - p0 computed
     // as s / (1 + s) rather than by subtraction.
     let pj = (-18f64).exp();
     let s = 2. * pj;
     let grad_ref = [s / (1. + s).powi(2), -pj / (1. + s).powi(2)];
-    for (g, g_ref) in grad.iter().zip([grad_ref[0], grad_ref[1], grad_ref[1]]) {
+    for (dtype, rel_tol) in [(DType::F32, 1e-4), (DType::BF16, 2e-2)] {
+        let xs = Tensor::new(&[9f32, -9., -9.], device)?.to_dtype(dtype)?;
+        let xs = candle::Var::from_tensor(&xs)?;
+        let p0 = candle_nn::ops::softmax(&xs, 0)?.i(0)?;
+        let grads = p0.backward()?;
+        let grad = grads
+            .get(&xs)
+            .unwrap()
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        for (g, g_ref) in grad.iter().zip([grad_ref[0], grad_ref[1], grad_ref[1]]) {
+            assert!(
+                (*g as f64 - g_ref).abs() <= rel_tol * g_ref.abs(),
+                "{dtype:?}: got {grad:?}, expected {grad_ref:?}"
+            );
+        }
+        let sum = grad.iter().map(|&g| g as f64).sum::<f64>().abs();
         assert!(
-            (*g as f64 - g_ref).abs() <= 1e-4 * g_ref.abs(),
-            "got {grad:?}, expected {grad_ref:?}"
+            sum <= rel_tol * grad_ref[0],
+            "{dtype:?}: gradient sums to {sum:e}"
         );
     }
-    let sum = grad.iter().map(|&g| g as f64).sum::<f64>().abs();
-    assert!(sum <= 1e-4 * grad_ref[0], "gradient sums to {sum:e}");
     Ok(())
 }
 
 // Log-probabilities when the largest probability is close to one or rounds to one, where
-// `log(1 + s)` loses the mass `s` of the other entries.
+// `log(1 + s)` loses the mass `s` of the other entries (margin above ~16.6 in f32, ~5.5 in bf16).
 fn log_softmax_saturated(device: &Device) -> Result<()> {
     let rows = [
         [10f32, 0., 0.],
@@ -233,8 +243,12 @@ fn log_softmax_saturated(device: &Device) -> Result<()> {
         [5., 5., 0.],
         [-60., -60., 0.],
     ];
-    let log_sm = candle_nn::ops::log_softmax(&Tensor::new(&rows, device)?, 1)?.to_vec2::<f32>()?;
-    for (row, log_sm) in rows.iter().zip(&log_sm) {
+    let xs = Tensor::new(&rows, device)?;
+    let log_sm = candle_nn::ops::log_softmax(&xs, 1)?.to_vec2::<f32>()?;
+    let log_sm_bf16 = candle_nn::ops::log_softmax(&xs.to_dtype(DType::BF16)?, 1)?
+        .to_dtype(DType::F32)?
+        .to_vec2::<f32>()?;
+    for (row, (log_sm, log_sm_bf16)) in rows.iter().zip(log_sm.iter().zip(&log_sm_bf16)) {
         // f64 reference, using log1p on the mass outside of the (first) largest entry.
         let z = row.map(|v| v as f64);
         let a = (0..z.len()).fold(0, |a, i| if z[i] > z[a] { i } else { a });
@@ -242,12 +256,14 @@ fn log_softmax_saturated(device: &Device) -> Result<()> {
             .filter(|&j| j != a)
             .map(|j| (z[j] - z[a]).exp())
             .sum();
-        for (&v, &z_j) in log_sm.iter().zip(&z) {
+        for (j, &z_j) in z.iter().enumerate() {
             let v_ref = z_j - z[a] - s.ln_1p();
-            assert!(
-                (v as f64 - v_ref).abs() <= 1e-5 * v_ref.abs(),
-                "{row:?}: got {v:e}, expected {v_ref:e}"
-            );
+            for (v, rel_tol) in [(log_sm[j], 1e-5), (log_sm_bf16[j], 2e-2)] {
+                assert!(
+                    (v as f64 - v_ref).abs() <= rel_tol * v_ref.abs(),
+                    "{row:?}: got {v:e}, expected {v_ref:e}"
+                );
+            }
         }
     }
     // Same thing along another dimension.
