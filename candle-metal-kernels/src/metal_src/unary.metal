@@ -164,6 +164,40 @@ template <typename T> METAL_FUNC T recip(T x) {
 template <typename T> METAL_FUNC T sigmoid(T x) {
     return static_cast<T>(recip(1 + exp(-x)));
 }
+// Metal has no log1p or expm1, use a series close to zero where log(1 + x) and exp(x) - 1 cancel.
+template <typename T> METAL_FUNC T log1p(T in) {
+    float x = static_cast<float>(in);
+    // log(1 + x) = 2 atanh(x / (2 + x))
+    float w = x / (2.0f + x);
+    if (fabs(w) < 0.2f) {
+        float w2 = w * w;
+        float series = 1.0f / 11.0f;
+        series = series * w2 + 1.0f / 9.0f;
+        series = series * w2 + 1.0f / 7.0f;
+        series = series * w2 + 1.0f / 5.0f;
+        series = series * w2 + 1.0f / 3.0f;
+        series = series * w2 + 1.0f;
+        return static_cast<T>(2.0f * w * series);
+    }
+    return static_cast<T>(log(1.0f + x));
+}
+template <typename T> METAL_FUNC T expm1(T in) {
+    float x = static_cast<float>(in);
+    if (fabs(x) < 0.5f) {
+        float series = 1.0f / 3628800.0f;
+        series = series * x + 1.0f / 362880.0f;
+        series = series * x + 1.0f / 40320.0f;
+        series = series * x + 1.0f / 5040.0f;
+        series = series * x + 1.0f / 720.0f;
+        series = series * x + 1.0f / 120.0f;
+        series = series * x + 1.0f / 24.0f;
+        series = series * x + 1.0f / 6.0f;
+        series = series * x + 1.0f / 2.0f;
+        series = series * x + 1.0f;
+        return static_cast<T>(x * series);
+    }
+    return static_cast<T>(exp(x) - 1.0f);
+}
 
 // Define unary ops
 #define define_unary_op(name, op)   \
@@ -187,6 +221,8 @@ define_unary_op(ucos, cos(x));
 define_unary_op(usin, sin(x));
 define_unary_op(uexp, exp(x));
 define_unary_op(ulog, log(x));
+define_unary_op(ulog1p, log1p(x));
+define_unary_op(uexpm1, expm1(x));
 define_unary_op(uabs, abs(static_cast<float>(x)));
 define_unary_op(uceil, ceil(x));
 define_unary_op(ufloor, floor(x));
@@ -238,6 +274,8 @@ init_unary_float(cos, ucos);
 init_unary_float(sin, usin);
 init_unary_float(exp, uexp);
 init_unary_float(log, ulog);
+init_unary_float(log1p, ulog1p);
+init_unary_float(expm1, uexpm1);
 init_unary_float(abs, uabs);
 init_unary_float(ceil, uceil);
 init_unary_float(floor, ufloor);

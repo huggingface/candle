@@ -5,7 +5,7 @@ extern crate intel_mkl_src;
 extern crate accelerate_src;
 
 use candle::test_utils::to_vec0_round;
-use candle::{Device, Result, Tensor};
+use candle::{test_device, DType, Device, Result, Tensor, Var};
 /* Equivalent python code:
 import torch
 import torch.nn.functional as F
@@ -132,3 +132,133 @@ fn huber_loss() -> Result<()> {
     assert_eq!(to_vec0_round(&loss, 4)?, 0.4483);
     Ok(())
 }
+
+fn cross_entropy_f64(z: &[f32], t: u32) -> (f64, Vec<f64>) {
+    let (z, t) = (z.iter().map(|&v| v as f64).collect::<Vec<_>>(), t as usize);
+    let a = (0..z.len()).fold(0, |a, i| if z[i] > z[a] { i } else { a });
+    let s: f64 = (0..z.len())
+        .filter(|&j| j != a)
+        .map(|j| (z[j] - z[a]).exp())
+        .sum();
+    let loss = z[a] - z[t] + s.ln_1p();
+    let mut grad: Vec<f64> = z.iter().map(|v| (v - z[a]).exp() / (1.0 + s)).collect();
+    if t == a {
+        grad[a] = -s / (1.0 + s)
+    } else {
+        grad[t] -= 1.0
+    }
+    (loss, grad)
+}
+
+fn cross_entropy_with_grad(
+    z: &[f32],
+    t: u32,
+    dtype: DType,
+    device: &Device,
+) -> Result<(f64, Vec<f64>)> {
+    let z = Var::from_tensor(&Tensor::new(z, device)?.unsqueeze(0)?.to_dtype(dtype)?)?;
+    let loss = candle_nn::loss::cross_entropy(&z, &Tensor::new(&[t], device)?)?;
+    let grads = loss.backward()?;
+    let grad = grads.get(&z).unwrap().flatten_all()?;
+    let to_f64 = |t: &Tensor| {
+        t.to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F64)
+    };
+    Ok((to_f64(&loss)?.to_scalar()?, to_f64(&grad)?.to_vec1()?))
+}
+
+const SATURATED_LOGITS: [[f32; 3]; 7] = [
+    [9., -9., -9.],
+    [10., 0., 0.],
+    [15., 0., 0.],
+    [17., 0., 0.],
+    [20., 0., 0.],
+    [40., 0., 3.],
+    [60., 0., 0.],
+];
+
+const SATURATED_DTYPES: [(DType, f64); 2] = [(DType::F32, 1e-4), (DType::BF16, 2e-2)];
+
+fn cross_entropy_saturated_grad(device: &Device) -> Result<()> {
+    for (dtype, rel_tol) in SATURATED_DTYPES {
+        for z in SATURATED_LOGITS {
+            let (_, grad) = cross_entropy_with_grad(&z, 0, dtype, device)?;
+            let (_, grad_ref) = cross_entropy_f64(&z, 0);
+            for (g, g_ref) in grad.iter().zip(&grad_ref) {
+                assert!(
+                    (g - g_ref).abs() <= rel_tol * g_ref.abs(),
+                    "{dtype:?} {z:?}: got {grad:?}, expected {grad_ref:?}"
+                );
+            }
+            let sum = grad.iter().sum::<f64>().abs();
+            assert!(
+                sum <= rel_tol * grad[0].abs(),
+                "{dtype:?} {z:?}: the gradient {grad:?} sums to {sum:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cross_entropy_grad(device: &Device) -> Result<()> {
+    let cases: [(&[f32], u32); 9] = [
+        (&[5., 5., 0.], 0),
+        (&[5., 5., 0.], 1),
+        (&[5., 5., 0.], 2),
+        (&[30., 30., 0.], 1),
+        (&[0., 0., 0.], 1),
+        (&[1.3, -0.2, 2.1, 0.7], 3),
+        (&[-40., 3., 2.9, 0.], 0),
+        (&[20., -1., 0.5, 3.], 2),
+        (&[20., -1., 0.5, 3.], 0),
+    ];
+    for (z, t) in cases {
+        let (loss, grad) = cross_entropy_with_grad(z, t, DType::F32, device)?;
+        let (loss_ref, grad_ref) = cross_entropy_f64(z, t);
+        assert!(
+            (loss - loss_ref).abs() <= 1e-5 * (1. + loss_ref),
+            "{z:?} {t}: got {loss}, expected {loss_ref}"
+        );
+        for (g, g_ref) in grad.iter().zip(&grad_ref) {
+            assert!(
+                (g - g_ref).abs() <= 1e-6,
+                "{z:?} {t}: got {grad:?}, expected {grad_ref:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cross_entropy_saturated_loss(device: &Device) -> Result<()> {
+    for (dtype, rel_tol) in SATURATED_DTYPES {
+        for z in SATURATED_LOGITS {
+            let (loss, _) = cross_entropy_with_grad(&z, 0, dtype, device)?;
+            let (loss_ref, _) = cross_entropy_f64(&z, 0);
+            assert!(
+                (loss - loss_ref).abs() <= rel_tol * loss_ref,
+                "{dtype:?} {z:?}: got {loss:e}, expected {loss_ref:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+test_device!(
+    cross_entropy_saturated_grad,
+    cross_entropy_saturated_grad_cpu,
+    cross_entropy_saturated_grad_gpu,
+    cross_entropy_saturated_grad_metal
+);
+test_device!(
+    cross_entropy_grad,
+    cross_entropy_grad_cpu,
+    cross_entropy_grad_gpu,
+    cross_entropy_grad_metal
+);
+test_device!(
+    cross_entropy_saturated_loss,
+    cross_entropy_saturated_loss_cpu,
+    cross_entropy_saturated_loss_gpu,
+    cross_entropy_saturated_loss_metal
+);

@@ -50,6 +50,10 @@ mod ffi {
         pub fn vvcos(dst: *mut c_double, src: *const c_double, len: *const c_int);
         pub fn vvlogf(dst: *mut c_float, src: *const c_float, len: *const c_int);
         pub fn vvlog(dst: *mut c_double, src: *const c_double, len: *const c_int);
+        pub fn vvlog1pf(dst: *mut c_float, src: *const c_float, len: *const c_int);
+        pub fn vvlog1p(dst: *mut c_double, src: *const c_double, len: *const c_int);
+        pub fn vvexpm1f(dst: *mut c_float, src: *const c_float, len: *const c_int);
+        pub fn vvexpm1(dst: *mut c_double, src: *const c_double, len: *const c_int);
         pub fn vvtanhf(dst: *mut c_float, src: *const c_float, len: *const c_int);
         pub fn vvtanh(dst: *mut c_double, src: *const c_double, len: *const c_int);
 
@@ -348,6 +352,46 @@ pub fn vd_ln(a: &[f64], y: &mut [f64]) {
         panic!("a and y have different lengths {a_len} <> {y_len}")
     }
     unsafe { ffi::vvlog(y.as_mut_ptr(), a.as_ptr(), &(a_len as i32)) }
+}
+
+#[inline]
+pub fn vs_log1p(a: &[f32], y: &mut [f32]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vvlog1pf(y.as_mut_ptr(), a.as_ptr(), &(a_len as i32)) }
+}
+
+#[inline]
+pub fn vd_log1p(a: &[f64], y: &mut [f64]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vvlog1p(y.as_mut_ptr(), a.as_ptr(), &(a_len as i32)) }
+}
+
+#[inline]
+pub fn vs_expm1(a: &[f32], y: &mut [f32]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vvexpm1f(y.as_mut_ptr(), a.as_ptr(), &(a_len as i32)) }
+}
+
+#[inline]
+pub fn vd_expm1(a: &[f64], y: &mut [f64]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vvexpm1(y.as_mut_ptr(), a.as_ptr(), &(a_len as i32)) }
 }
 
 #[inline]
