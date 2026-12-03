@@ -53,6 +53,8 @@ pub enum BinaryOp {
 pub enum UnaryOp {
     Exp,
     Log,
+    Log1p,
+    Expm1,
     Sin,
     Cos,
     Abs,
@@ -368,6 +370,8 @@ pub struct Maximum;
 pub struct Minimum;
 pub struct Exp;
 pub struct Log;
+pub struct Log1p;
+pub struct Expm1;
 pub struct Sin;
 pub struct Cos;
 pub struct Abs;
@@ -583,6 +587,8 @@ macro_rules! unary_op {
 
 unary_op!(Exp, "exp", v, v.exp(), vs_exp, vd_exp);
 unary_op!(Log, "log", v, v.ln(), vs_ln, vd_ln);
+unary_op!(Log1p, "log1p", v, v.ln_1p(), vs_log1p, vd_log1p);
+unary_op!(Expm1, "expm1", v, v.exp_m1(), vs_expm1, vd_expm1);
 unary_op!(Sin, "sin", v, v.sin(), vs_sin, vd_sin);
 unary_op!(Cos, "cos", v, v.cos(), vs_cos, vd_cos);
 unary_op!(Tanh, "tanh", v, v.tanh(), vs_tanh, vd_tanh);
