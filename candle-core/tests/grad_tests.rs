@@ -200,6 +200,17 @@ fn unary_grad(device: &Device) -> Result<()> {
     for (g, e) in grad_x.to_vec1::<f32>()?.iter().zip(expected) {
         assert!((g - e).abs() <= e * 1e-5, "grad {g} vs exp {e}");
     }
+    // Same in bf16, where expm1(x) already rounds to -1 at x = -7.
+    let xn = Var::from_tensor(&xn.to_dtype(DType::BF16)?)?;
+    let y = xn.expm1()?;
+    let grads = y.backward()?;
+    let grad_x = grads
+        .get(&xn)
+        .context("no grad for x")?
+        .to_dtype(DType::F32)?;
+    for (g, e) in grad_x.to_vec1::<f32>()?.iter().zip(expected) {
+        assert!((g - e).abs() <= e * 1e-2, "bf16 grad {g} vs exp {e}");
+    }
     let y = x.exp()?.sqr()?;
     let grads = y.backward()?;
     let grad_x = grads.get(x).context("no grad for x")?;
