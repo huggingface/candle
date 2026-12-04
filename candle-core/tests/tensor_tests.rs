@@ -2067,6 +2067,60 @@ fn cumsum() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn cumsum_metal() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        // An offset and a partial final threadgroup chunk exercise the row boundaries.
+        let columns = 1027;
+        let data: Vec<f32> = (0..2 * (columns + 2))
+            .map(|i| (i % 7) as f32 - 3.)
+            .collect();
+        let rows = Tensor::from_vec(data, (2, columns + 2), &device)?
+            .to_dtype(dtype)?
+            .narrow(1, 1, columns)?;
+        let expected: Vec<Vec<f32>> = rows
+            .to_dtype(DType::F32)?
+            .to_vec2::<f32>()?
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .scan(0., |total, value| {
+                        *total += value;
+                        Some(*total)
+                    })
+                    .collect()
+            })
+            .collect();
+        let input = rows.transpose(0, 1)?;
+        assert_eq!(
+            input
+                .cumsum(0)?
+                .transpose(0, 1)?
+                .to_dtype(DType::F32)?
+                .to_vec2::<f32>()?,
+            expected
+        );
+        let ones = Tensor::ones(4097, dtype, &device)?;
+        let expected = Tensor::arange(1., 4098., &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        assert_eq!(
+            ones.cumsum(0)?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            expected
+        );
+    }
+    let input = candle_core::Var::from_slice(&[1f32, 2., 3., 4.], 4, &device)?;
+    let gradients = input.cumsum(0)?.sum_all()?.backward()?;
+    assert_eq!(
+        gradients.get(&input).unwrap().to_vec1::<f32>()?,
+        [4., 3., 2., 1.]
+    );
+    Ok(())
+}
+
 /// A helper function for floating point comparison. Both a and b must be 1D Tensor and contains the same amount of data.
 /// Assertion passes if the difference of all pairs of a and b is smaller than epsilon.
 fn assert_close(a: &Tensor, b: &Tensor, epsilon: f64) -> Result<()> {
