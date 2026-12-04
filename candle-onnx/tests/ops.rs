@@ -7346,3 +7346,51 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_batched_recurrent_sequences() -> Result<()> {
+    for (op, gates) in [("RNN", 1), ("LSTM", 4)] {
+        let model = create_model_proto_with_graph(Some(GraphProto {
+            node: vec![NodeProto {
+                op_type: op.into(),
+                input: ["x", "w", "r"].map(String::from).into(),
+                output: vec!["y".into()],
+                attribute: vec![AttributeProto {
+                    name: "hidden_size".into(),
+                    r#type: AttributeType::Int.into(),
+                    i: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: "y".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let run = |x: Tensor| -> Result<Tensor> {
+            let inputs = HashMap::from([
+                ("x".into(), x),
+                (
+                    "w".into(),
+                    Tensor::ones((1, gates, 1), DType::F32, &Device::Cpu)?,
+                ),
+                (
+                    "r".into(),
+                    Tensor::zeros((1, gates, 1), DType::F32, &Device::Cpu)?,
+                ),
+            ]);
+            Ok(simple_eval(&model, inputs)?.remove("y").unwrap())
+        };
+        let x = Tensor::from_vec(vec![0.1f32, 1., 0.2, 2., 0.3, 3.], (3, 2, 1), &Device::Cpu)?;
+        let together = run(x.clone())?;
+        assert_eq!(together.dims(), &[3, 1, 2, 1]);
+        for batch in 0..2 {
+            let separate = run(x.narrow(1, batch, 1)?.contiguous()?)?;
+            let delta = together.narrow(2, batch, 1)?.sub(&separate)?.abs()?;
+            assert!(delta.max_all()?.to_scalar::<f32>()? < 1e-6, "{op}");
+        }
+    }
+    Ok(())
+}
