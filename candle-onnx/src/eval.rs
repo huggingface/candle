@@ -570,19 +570,21 @@ fn simple_eval_(
             }
             "Squeeze" => {
                 let xs = get(&node.input[0])?;
-                let mut axes = if node.input.len() <= 1 {
-                    // contract all the dimensions with size 1 except the batch dim.
-                    xs.dims()
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(idx, &s)| if s == 1 && idx > 0 { Some(idx) } else { None })
-                        .collect()
-                } else {
-                    get(&node.input[1])?
-                        .to_vec1::<i64>()?
+                let axes = match get_opt(1) {
+                    Some(axes) => Some(axes?.to_vec1::<i64>()?),
+                    None => get_attr_opt::<[i64]>(node, "axes")?.map(<[i64]>::to_vec),
+                };
+                let mut axes = match axes {
+                    Some(axes) => axes
                         .iter()
                         .map(|&i| xs.normalize_axis(i))
-                        .collect::<Result<Vec<_>>>()?
+                        .collect::<Result<Vec<_>>>()?,
+                    None => xs
+                        .dims()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, &size)| (size == 1).then_some(idx))
+                        .collect(),
                 };
                 axes.sort();
                 let mut xs = xs.clone();
