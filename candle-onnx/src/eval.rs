@@ -2361,9 +2361,19 @@ fn simple_eval_(
                     );
                 }
 
-                let h = output_dims[2];
-                let w = output_dims[3];
-                let output = input.upsample_nearest2d(h, w)?;
+                let scale_values = scales.map(|t| t.to_vec1::<f32>()).transpose()?;
+                let mut output = input.clone();
+                for (axis, &count) in output_dims.iter().enumerate() {
+                    let before = input.dim(axis)?;
+                    let indexes: Vec<u32> = (0..count)
+                        .map(|j| match &scale_values {
+                            Some(ss) => ((j as f64 / ss[axis] as f64).floor() as usize).min(before - 1) as u32,
+                            None => (j * before / count) as u32,
+                        })
+                        .collect();
+                    let indexes = Tensor::from_vec(indexes, count, input.device())?;
+                    output = output.index_select(&indexes, axis)?;
+                }
 
                 values.insert(node.output[0].clone(), output);
             }
