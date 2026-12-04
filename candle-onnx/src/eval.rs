@@ -244,12 +244,16 @@ pub fn simple_eval(
         None => bail!("no graph defined in proto"),
         Some(graph) => graph,
     };
-    simple_eval_(graph, &mut inputs)
+    let opset = model.opset_import.iter()
+        .find(|opset| opset.domain.is_empty() || opset.domain == "ai.onnx")
+        .map_or(1, |opset| opset.version);
+    simple_eval_(graph, &mut inputs, opset)
 }
 
 fn simple_eval_(
     graph: &onnx::GraphProto,
     values: &mut HashMap<String, Value>,
+    opset: i64,
 ) -> Result<HashMap<String, Value>> {
     for t in graph.initializer.iter() {
         let tensor = get_tensor(t, t.name.as_str())?;
@@ -1178,7 +1182,7 @@ fn simple_eval_(
                         node.output.len()
                     );
                 }
-                let branch_out = simple_eval_(sub_graph, values)?;
+                let branch_out = simple_eval_(sub_graph, values, opset)?;
                 for (i, out) in node.output.iter().enumerate() {
                     values.insert(
                         out.clone(),
@@ -2258,10 +2262,10 @@ fn simple_eval_(
                 }
 
                 let indices = indices.flatten_all()?;
-                let indices_vec = indices.to_vec1::<i64>()?;
+                let indices_vec = indices.to_dtype(DType::I64)?.to_vec1::<i64>()?;
                 let mut out = vec![off_value; depth * indices.elem_count()];
                 for (i, &index) in indices_vec.iter().enumerate() {
-                    let idx = if index < 0 {
+                    let idx = if opset >= 11 && index < 0 {
                         (index + depth as i64) as usize
                     } else {
                         index as usize
