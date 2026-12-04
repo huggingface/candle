@@ -642,11 +642,15 @@ fn simple_eval_(
                 let xs = get(&node.input[0])?;
                 let xs = if let Some(mins) = get_opt(1) {
                     xs.broadcast_maximum(mins?)?
+                } else if let Some(&bound) = get_attr_opt::<f32>(node, "min")? {
+                    xs.maximum(bound)?
                 } else {
                     xs.clone()
                 };
                 let xs = if let Some(maxs) = get_opt(2) {
                     xs.broadcast_minimum(maxs?)?
+                } else if let Some(&bound) = get_attr_opt::<f32>(node, "max")? {
+                    xs.minimum(bound)?
                 } else {
                     xs.clone()
                 };

@@ -7346,3 +7346,44 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_legacy_clip_bounds() -> Result<()> {
+    for (name, want) in [("min", [0., 0., 3.]), ("max", [-2., 0., 0.])] {
+        let attr = AttributeProto {
+            name: name.into(),
+            r#type: AttributeType::Float as i32,
+            f: 0.,
+            ..Default::default()
+        };
+
+        let model = ModelProto {
+            opset_import: vec![candle_onnx::onnx::OperatorSetIdProto {
+                version: 10,
+                ..Default::default()
+            }],
+            graph: Some(GraphProto {
+                node: vec![NodeProto {
+                    op_type: "Clip".into(),
+                    input: vec!["x".into()],
+                    output: vec!["y".into()],
+                    attribute: vec![attr],
+                    ..Default::default()
+                }],
+                output: vec![ValueInfoProto {
+                    name: "y".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let inputs = HashMap::from([(
+            "x".to_string(),
+            Tensor::new(&[-2_f32, 0., 3.], &Device::Cpu)?,
+        )]);
+        let output = simple_eval(&model, inputs)?["y"].to_vec1::<f32>()?;
+        assert_eq!(output, want);
+    }
+    Ok(())
+}
