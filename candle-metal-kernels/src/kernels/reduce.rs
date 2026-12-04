@@ -17,6 +17,10 @@ pub fn call_reduce_contiguous(
     input: BufferOffset,
     output: &Buffer,
 ) -> Result<(), MetalKernelError> {
+    // Nothing to write when the kept dims are empty, and `length / out_length` would divide by zero.
+    if out_length == 0 {
+        return Ok(());
+    }
     let length: usize = shape.iter().product();
     let num_dims = shape.len();
     let work_per_threadgroup = length / out_length;
@@ -75,6 +79,10 @@ pub fn call_reduce_strided(
     input: BufferOffset,
     output: &Buffer,
 ) -> Result<(), MetalKernelError> {
+    // Nothing to write when the kept dims are empty, and `length / out_length` would divide by zero.
+    if out_length == 0 {
+        return Ok(());
+    }
     let length: usize = shape.iter().product();
     let num_dims = shape.len();
     let work_per_threadgroup = length / out_length;
