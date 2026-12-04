@@ -8,14 +8,13 @@ use candle_metal_kernels::{
     metal::{Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
 };
-use objc2_foundation::NSRange;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_foundation::NSString;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_metal::MTLCommandQueue;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
+use std::sync::{Arc, PoisonError, RwLock, TryLockError};
 
 mod device;
 pub use device::{DeviceId, MetalDevice};
@@ -2038,7 +2037,7 @@ impl BackendDevice for MetalDevice {
         #[cfg(feature = "metal-debug-labels")]
         seed_buf.set_label("rng_seed");
         residency_set.insert(&seed_buf);
-        let seed = Arc::new(Mutex::new(seed_buf));
+        let seed = Arc::new(seed_buf);
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
         Ok(Self {
             id: DeviceId::new(),
@@ -2294,7 +2293,7 @@ impl BackendDevice for MetalDevice {
             min as f32,
             max as f32,
             shape.elem_count(),
-            &self.seed.lock().unwrap(),
+            &self.seed,
             &buffer,
         )
         .map_err(MetalError::from)?;
@@ -2334,7 +2333,7 @@ impl BackendDevice for MetalDevice {
             mean as f32,
             stddev as f32,
             shape.elem_count(),
-            &self.seed.lock().unwrap(),
+            &self.seed,
             &buffer,
         )
         .map_err(MetalError::from)?;
@@ -2348,14 +2347,13 @@ impl BackendDevice for MetalDevice {
     }
 
     fn set_seed(&self, seed: u64) -> Result<()> {
-        *self.seed_value.write().unwrap() = seed;
-
-        let seed_buffer = self.seed.try_lock().map_err(MetalError::from)?;
-        let contents = seed_buffer.data();
-        unsafe {
-            std::ptr::copy_nonoverlapping([seed].as_ptr(), contents as *mut u64, 1);
-        }
-        seed_buffer.did_modify_range(NSRange::new(0, 8));
+        let upload = self.new_buffer_with_data(&[seed])?;
+        // Queue the reset between random dispatches instead of changing memory
+        // that an earlier GPU dispatch may still be reading or writing.
+        let mut encoder = self.blit_command_encoder()?;
+        let mut seed_value = self.seed_value.write().map_err(MetalError::from)?;
+        encoder.copy_from_buffer(&upload, 0, &self.seed, 0, std::mem::size_of::<u64>());
+        *seed_value = seed;
 
         Ok(())
     }
