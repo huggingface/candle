@@ -69,3 +69,43 @@ fn safetensors() -> Result<()> {
     assert_eq!(diff, 0f32);
     Ok(())
 }
+
+fn check_load_dtype(source: DType, target: DType) -> Result<()> {
+    let tmp = TmpFile::create(&format!("st-load-dtype-{source:?}-{target:?}"));
+    let data = vec![-2.5f32, -1., -0.25, 0., 0.5, 1., 2.75, 10.];
+    let t = Tensor::from_vec(data, (2, 4), &candle_core::Device::Cpu)?.to_dtype(source)?;
+    t.save_safetensors("t", &tmp)?;
+    let st = unsafe { candle_core::safetensors::MmapedSafetensors::new(&tmp)? };
+    let actual = st.load_dtype("t", target, &candle_core::Device::Cpu)?;
+    let expected = st.load("t", &candle_core::Device::Cpu)?.to_dtype(target)?;
+    assert_eq!(actual.dtype(), target);
+    assert_eq!(actual.shape(), expected.shape());
+    let actual = actual
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let expected = expected
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let max_diff = actual
+        .iter()
+        .zip(expected.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        max_diff < 1e-6,
+        "{source:?} -> {target:?} max difference {max_diff}"
+    );
+    Ok(())
+}
+
+#[test]
+fn safetensors_load_dtype() -> Result<()> {
+    for source in [DType::BF16, DType::F16, DType::F32] {
+        for target in [DType::BF16, DType::F16, DType::F32] {
+            check_load_dtype(source, target)?;
+        }
+    }
+    Ok(())
+}
