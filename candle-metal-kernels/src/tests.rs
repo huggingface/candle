@@ -555,13 +555,12 @@ fn run_affine<T: Clone>(v: &[T], mul: f64, add: f64) -> Vec<T> {
         &device,
         &encoder,
         &kernels,
-        "affine_f32",
-        size_of::<T>(),
+        DType::F32,
         size,
         BufferOffset::zero_offset(&input),
         &output,
-        mul as f32,
-        add as f32,
+        mul,
+        add,
     )
     .unwrap();
     drop(encoder);
@@ -589,13 +588,13 @@ fn run_affine_strided<T: Clone>(
         &device,
         &encoder,
         &kernels,
-        "affine_f32_strided",
+        DType::F32,
         shape,
         BufferOffset::zero_offset(&input),
         strides,
         &output,
-        mul as f32,
-        add as f32,
+        mul,
+        add,
     )
     .unwrap();
     drop(encoder);
