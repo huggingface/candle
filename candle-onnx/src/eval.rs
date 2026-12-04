@@ -244,12 +244,18 @@ pub fn simple_eval(
         None => bail!("no graph defined in proto"),
         Some(graph) => graph,
     };
-    simple_eval_(graph, &mut inputs)
+    let opset = model
+        .opset_import
+        .iter()
+        .find(|entry| entry.domain.is_empty() || entry.domain == "ai.onnx")
+        .map(|entry| entry.version);
+    simple_eval_(graph, &mut inputs, opset)
 }
 
 fn simple_eval_(
     graph: &onnx::GraphProto,
     values: &mut HashMap<String, Value>,
+    opset: Option<i64>,
 ) -> Result<HashMap<String, Value>> {
     for t in graph.initializer.iter() {
         let tensor = get_tensor(t, t.name.as_str())?;
@@ -1178,7 +1184,7 @@ fn simple_eval_(
                         node.output.len()
                     );
                 }
-                let branch_out = simple_eval_(sub_graph, values)?;
+                let branch_out = simple_eval_(sub_graph, values, opset)?;
                 for (i, out) in node.output.iter().enumerate() {
                     values.insert(
                         out.clone(),
@@ -2213,12 +2219,16 @@ fn simple_eval_(
             // https://onnx.ai/onnx/operators/onnx__Selu.html
             "Selu" => {
                 let input = get(&node.input[0])?;
+                let (default_alpha, default_gamma) = match opset {
+                    Some(1..=5) => (1.6732, 1.0507),
+                    _ => (1.6732632, 1.050701),
+                };
                 let alpha = get_attr_opt::<f32>(node, "alpha")?
                     .copied()
-                    .unwrap_or(1.6732632);
+                    .unwrap_or(default_alpha);
                 let gamma = get_attr_opt::<f32>(node, "gamma")?
                     .copied()
-                    .unwrap_or(1.050701);
+                    .unwrap_or(default_gamma);
                 let out = candle_nn::ops::selu(input, alpha as f32, gamma as f32)?;
                 values.insert(node.output[0].clone(), out);
             }

@@ -7346,3 +7346,34 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_selu_opset_defaults() -> Result<()> {
+    for (version, alpha, gamma) in [(5, 1.6732_f32, 1.0507_f32), (6, 1.6732632, 1.050701)] {
+        let model = ModelProto {
+            opset_import: vec![candle_onnx::onnx::OperatorSetIdProto {
+                version,
+                ..Default::default()
+            }],
+            graph: Some(GraphProto {
+                node: vec![NodeProto {
+                    op_type: "Selu".into(),
+                    input: vec!["x".into()],
+                    output: vec!["y".into()],
+                    ..Default::default()
+                }],
+                output: vec![ValueInfoProto {
+                    name: "y".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let inputs = HashMap::from([("x".to_string(), Tensor::new(&[-2_f32, 1.], &Device::Cpu)?)]);
+        let output = simple_eval(&model, inputs)?["y"].to_vec1::<f32>()?;
+        assert!((output[0] - gamma * alpha * (-2_f32).exp_m1()).abs() < 3e-7);
+        assert!((output[1] - gamma).abs() < 3e-7);
+    }
+    Ok(())
+}
