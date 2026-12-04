@@ -659,3 +659,78 @@ test_device!(
     index_select_strided_ids_grad_gpu,
     index_select_strided_ids_grad_metal
 );
+
+fn assert_grad_close(a: &Tensor, b: &Tensor) -> Result<()> {
+    let a = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let b = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    assert_eq!(a.len(), b.len());
+    let max_diff = a
+        .iter()
+        .zip(b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(max_diff < 1e-5, "max gradient difference {max_diff}");
+    Ok(())
+}
+
+fn affine_matmul_grad_case(
+    device: &Device,
+    lhs_shape: &[usize],
+    rhs_shape: &[usize],
+) -> Result<()> {
+    let lhs_count: usize = lhs_shape.iter().product();
+    let rhs_count: usize = rhs_shape.iter().product();
+    let n = rhs_shape[rhs_shape.len() - 1];
+    let lhs_data: Vec<f32> = (0..lhs_count).map(|i| (i as f32 + 1.) * 0.05).collect();
+    let rhs_data: Vec<f32> = (0..rhs_count).map(|i| (i as f32 - 2.) * 0.03).collect();
+    let bias_data: Vec<f32> = (0..n).map(|i| i as f32 * 0.1 - 0.2).collect();
+
+    let lhs = Var::from_vec(lhs_data.clone(), lhs_shape.to_vec(), device)?;
+    let rhs = Var::from_vec(rhs_data.clone(), rhs_shape.to_vec(), device)?;
+    let bias = Var::from_vec(bias_data.clone(), n, device)?;
+    let out = lhs.affine_matmul(&rhs, &bias)?;
+    let weight_data: Vec<f32> = (0..out.elem_count())
+        .map(|i| (i % 7) as f32 * 0.1 - 0.3)
+        .collect();
+    let weights = Tensor::from_vec(weight_data, out.shape().clone(), device)?;
+    let grads = out.mul(&weights)?.sum_all()?.backward()?;
+
+    let lhs_ref = Var::from_vec(lhs_data, lhs_shape.to_vec(), device)?;
+    let rhs_ref = Var::from_vec(rhs_data, rhs_shape.to_vec(), device)?;
+    let bias_ref = Var::from_vec(bias_data, n, device)?;
+    let rhs_for_matmul = if lhs_shape.len() == 3 && rhs_shape.len() == 2 {
+        rhs_ref.broadcast_left(lhs_shape[0])?
+    } else {
+        rhs_ref.as_tensor().clone()
+    };
+    let expected = lhs_ref.matmul(&rhs_for_matmul)?.broadcast_add(&bias_ref)?;
+    let grads_ref = expected.mul(&weights)?.sum_all()?.backward()?;
+
+    assert_grad_close(
+        grads.get(&lhs).context("no grad for lhs")?,
+        grads_ref.get(&lhs_ref).context("no ref grad for lhs")?,
+    )?;
+    assert_grad_close(
+        grads.get(&rhs).context("no grad for rhs")?,
+        grads_ref.get(&rhs_ref).context("no ref grad for rhs")?,
+    )?;
+    assert_grad_close(
+        grads.get(&bias).context("no grad for bias")?,
+        grads_ref.get(&bias_ref).context("no ref grad for bias")?,
+    )?;
+    Ok(())
+}
+
+fn affine_matmul_grad(device: &Device) -> Result<()> {
+    affine_matmul_grad_case(device, &[2, 3], &[3, 4])?;
+    affine_matmul_grad_case(device, &[2, 2, 3], &[3, 4])?;
+    affine_matmul_grad_case(device, &[2, 2, 3], &[2, 3, 4])?;
+    Ok(())
+}
+
+test_device!(
+    affine_matmul_grad,
+    affine_matmul_grad_cpu,
+    affine_matmul_grad_gpu,
+    affine_matmul_grad_metal
+);

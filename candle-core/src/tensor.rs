@@ -5,7 +5,7 @@ use crate::op::{BackpropOp, BinaryOp, CmpOp, Op, ReduceOp, UnaryOp};
 use crate::scalar::TensorOrScalar;
 use crate::shape::{Dim, Dims, ShapeWithOneHole};
 use crate::storage::{StorageMutRef, StorageRef};
-use crate::{bail, storage::Storage, DType, Device, Error, Layout, Result, Shape};
+use crate::{bail, storage::Storage, DType, Device, Error, Layout, Result, Shape, D};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -1458,6 +1458,156 @@ impl Tensor {
         self.sqr().and_then(|x| x.sum_all()).and_then(|x| x.sqrt())
     }
 
+    // RMSNorm over the last dimension, computed with the same dtype
+    // promotion as candle-nn's rms_norm_slow.
+    fn rms_norm_last_dim(&self, alpha: &Self, eps: f32) -> Result<Self> {
+        let x_dtype = self.dtype();
+        let internal_dtype = match x_dtype {
+            DType::F16 | DType::BF16 => DType::F32,
+            d => d,
+        };
+        let x = self.to_dtype(internal_dtype)?;
+        let norm_x = x.sqr()?.mean_keepdim(D::Minus1)?;
+        let inv = (norm_x + eps as f64)?.sqrt()?.recip()?;
+        let x_normed = x.broadcast_mul(&inv)?;
+        x_normed.to_dtype(x_dtype)?.broadcast_mul(alpha)
+    }
+
+    /// Fused add + RMSNorm over the last dimension.
+    ///
+    /// Returns `(residual, norm)` where `residual = self + h` and
+    /// `norm = RMSNorm(residual) * alpha`. Backends may override this
+    /// with a fused kernel; the default is the composed implementation.
+    pub fn fused_add_rms_norm(&self, h: &Self, alpha: &Self, eps: f32) -> Result<(Self, Self)> {
+        if self.dims() != h.dims() {
+            bail!(
+                "fused_add_rms_norm: shape mismatch: self {:?}, h {:?}",
+                self.dims(),
+                h.dims()
+            );
+        }
+        let residual = self.add(h)?;
+        let norm = residual.rms_norm_last_dim(alpha, eps)?;
+        Ok((residual, norm))
+    }
+
+    /// Fused RMSNorm + residual add over the last dimension.
+    ///
+    /// Returns `self + RMSNorm(h) * alpha`. Backends may override this
+    /// with a fused kernel; the default is the composed implementation.
+    pub fn fused_post_norm_add(&self, h: &Self, alpha: &Self, eps: f32) -> Result<Self> {
+        if self.dims() != h.dims() {
+            bail!(
+                "fused_post_norm_add: shape mismatch: self {:?}, h {:?}",
+                self.dims(),
+                h.dims()
+            );
+        }
+        let norm = h.rms_norm_last_dim(alpha, eps)?;
+        self.add(&norm)
+    }
+
+    /// Fused single-query decode attention.
+    ///
+    /// `self` is the query `(num_heads, head_dim)`, `k`/`v` are the
+    /// `(num_kv_heads, kv_len, head_dim)` cache views (contiguous rows;
+    /// `strides (kv_stride, head_dim, 1)` are accepted), and `scale` is
+    /// applied to the attention scores. Query head `h` attends to KV head
+    /// `h * num_kv_heads / num_heads`, matching `repeat_kv`. The default
+    /// implementation materializes the `(num_heads, 1, kv_len)` score
+    /// matrix; it is a correctness-oriented fallback rather than a
+    /// flash-attention replacement.
+    pub fn fused_decode_attention(
+        &self,
+        k: &Self,
+        v: &Self,
+        scale: f32,
+        num_kv_heads: usize,
+    ) -> Result<Self> {
+        let (num_heads, head_dim) = self.dims2()?;
+        let (k_heads, kv_len, k_dim) = k.dims3()?;
+        let (v_heads, v_len, v_dim) = v.dims3()?;
+        if k_dim != head_dim
+            || v_dim != head_dim
+            || v_len != kv_len
+            || v_heads != k_heads
+            || k_heads != num_kv_heads
+        {
+            bail!(
+                "fused_decode_attention: shape mismatch: q {:?}, k {:?}, v {:?}",
+                self.dims(),
+                k.dims(),
+                v.dims()
+            );
+        }
+        if num_heads == 0 || num_kv_heads == 0 {
+            bail!("fused_decode_attention: num_heads and num_kv_heads must be non-zero");
+        }
+        if kv_len == 0 {
+            return Self::zeros((num_heads, head_dim), self.dtype(), self.device());
+        }
+        // Materialize the cache views (they may be strided) and expand the
+        // KV heads to the query heads using the repeat_kv mapping.
+        let k = k.contiguous()?;
+        let v = v.contiguous()?;
+        let kv_head_ids: Vec<u32> = (0..num_heads)
+            .map(|h| (h * num_kv_heads / num_heads) as u32)
+            .collect();
+        let kv_head_ids = Self::new(kv_head_ids, k.device())?;
+        let k = k.index_select(&kv_head_ids, 0)?;
+        let v = v.index_select(&kv_head_ids, 0)?;
+        let q = self.unsqueeze(1)?;
+        let scores = q.matmul(&k.transpose(1, 2)?)?;
+        let scores = (scale as f64 * scores)?;
+        let max = scores.max_keepdim(D::Minus1)?;
+        let exp = scores.broadcast_sub(&max)?.exp()?;
+        let sum = exp.sum_keepdim(D::Minus1)?;
+        let probs = exp.broadcast_div(&sum)?;
+        probs.matmul(&v)?.reshape((num_heads, head_dim))
+    }
+
+    /// Append rows to a pre-allocated key/value cache.
+    ///
+    /// `self` and `v` are the `(num_kv_heads, head_dim)` key/value rows,
+    /// and `dst_k`/`dst_v` are the `(num_kv_heads, max_len, head_dim)`
+    /// caches. Row `row` of both caches is overwritten.
+    pub fn kv_cache_append_rows(
+        &self,
+        v: &Self,
+        dst_k: &Self,
+        dst_v: &Self,
+        row: usize,
+    ) -> Result<()> {
+        let (n_heads, head_dim) = self.dims2()?;
+        let (v_heads, v_dim) = v.dims2()?;
+        let (dk_heads, max_len, dk_dim) = dst_k.dims3()?;
+        let (dv_heads, dv_len, dv_dim) = dst_v.dims3()?;
+        if v_heads != n_heads
+            || v_dim != head_dim
+            || dk_heads != n_heads
+            || dk_dim != head_dim
+            || dv_heads != n_heads
+            || dv_dim != head_dim
+            || dv_len != max_len
+        {
+            bail!(
+                "kv_cache_append_rows: shape mismatch: k {:?}, v {:?}, dst_k {:?}, dst_v {:?}",
+                self.dims(),
+                v.dims(),
+                dst_k.dims(),
+                dst_v.dims()
+            );
+        }
+        if row >= max_len {
+            bail!("kv_cache_append_rows: row {row} out of range for cache length {max_len}");
+        }
+        let src_k = self.unsqueeze(1)?.contiguous()?;
+        let src_v = v.unsqueeze(1)?.contiguous()?;
+        dst_k.slice_set(&src_k, 1, row)?;
+        dst_v.slice_set(&src_v, 1, row)?;
+        Ok(())
+    }
+
     /// Performs strict matrix-vector multiplication (`[m, n] * [n] = [m]`).
     ///
     /// - If `self` is a matrix (`[m, n]`) and `rhs` is a vector (`[n]`), returns a vector (`[m]`).
@@ -1547,6 +1697,82 @@ impl Tensor {
             rhs.layout(),
         )?;
         let op = BackpropOp::new2(self, rhs, Op::Matmul);
+        Ok(from_storage(storage, c_shape, op, false))
+    }
+
+    /// Returns the affine matrix product `self @ rhs + bias`.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - A tensor with dimensions `m, k` or `b, m, k`.
+    /// * `rhs` - A tensor with dimensions `k, n` or `b, k, n` (the batch
+    ///   dimension, when present, must match `self`'s).
+    /// * `bias` - A 1D tensor with `n` elements, added to every row of the
+    ///   product.
+    ///
+    /// The resulting tensor has dimensions `m, n` or `b, m, n`. Backends
+    /// with a fused kernel compute the product and the bias addition in a
+    /// single dispatch; otherwise this is the `matmul` followed by the
+    /// broadcast add.
+    pub fn affine_matmul(&self, rhs: &Self, bias: &Self) -> Result<Self> {
+        let a_dims = self.dims();
+        let b_dims = rhs.dims();
+        let bias_dims = bias.dims();
+        let (m, k, n, bsz) = match (a_dims.len(), b_dims.len()) {
+            (2, 2) => (a_dims[0], a_dims[1], b_dims[1], 1),
+            (3, 2) => (a_dims[1], a_dims[2], b_dims[1], a_dims[0]),
+            (3, 3) if a_dims[0] == b_dims[0] => (a_dims[1], a_dims[2], b_dims[2], a_dims[0]),
+            _ => {
+                return Err(Error::ShapeMismatchBinaryOp {
+                    lhs: self.shape().clone(),
+                    rhs: rhs.shape().clone(),
+                    op: "affine_matmul",
+                }
+                .bt())
+            }
+        };
+        if b_dims[b_dims.len() - 2] != k || bias_dims.len() != 1 || bias_dims[0] != n {
+            return Err(Error::ShapeMismatchBinaryOp {
+                lhs: self.shape().clone(),
+                rhs: rhs.shape().clone(),
+                op: "affine_matmul",
+            }
+            .bt());
+        }
+        let c_shape = if a_dims.len() == 2 {
+            Shape::from((m, n))
+        } else {
+            Shape::from((a_dims[0], m, n))
+        };
+        let op = BackpropOp::new3(self, rhs, bias, Op::AffineMatmul);
+        if c_shape.elem_count() == 0 {
+            let lhs_storage = self.storage();
+            let rhs_storage = rhs.storage();
+            let bias_storage = bias.storage();
+            lhs_storage.same_device(&rhs_storage, "affine_matmul")?;
+            lhs_storage.same_dtype(&rhs_storage, "affine_matmul")?;
+            lhs_storage.same_device(&bias_storage, "affine_matmul")?;
+            lhs_storage.same_dtype(&bias_storage, "affine_matmul")?;
+            let storage = self.device().zeros(&c_shape, self.dtype())?;
+            return Ok(from_storage(storage, c_shape, op, false));
+        }
+        if k == 0 {
+            // matmul with a zero-sized reduction dimension is the zero
+            // tensor; only the broadcast bias contributes.
+            let zeros = self.device().zeros(&c_shape, self.dtype())?;
+            let out_l = Layout::contiguous(c_shape.clone());
+            let bias_l = bias.layout().broadcast_as(c_shape.clone())?;
+            let storage = zeros.binary_impl::<crate::op::Add>(&bias.storage(), &out_l, &bias_l)?;
+            return Ok(from_storage(storage, c_shape, op, false));
+        }
+        let storage = self.storage().affine_matmul(
+            &rhs.storage(),
+            &bias.storage(),
+            (bsz, m, n, k),
+            self.layout(),
+            rhs.layout(),
+            bias.layout(),
+        )?;
         Ok(from_storage(storage, c_shape, op, false))
     }
 
