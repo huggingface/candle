@@ -334,28 +334,28 @@ fn simple_eval_(
 
         // TODO: Validate node.input for each operator.
         match node.op_type.as_str() {
-            "Add" => {
-                let input0 = get(&node.input[0])?;
-                let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_add(input1)?;
-                values.insert(node.output[0].clone(), output);
-            }
-            "Sub" => {
-                let input0 = get(&node.input[0])?;
-                let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_sub(input1)?;
-                values.insert(node.output[0].clone(), output);
-            }
-            "Mul" => {
-                let input0 = get(&node.input[0])?;
-                let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_mul(input1)?;
-                values.insert(node.output[0].clone(), output);
-            }
-            "Div" => {
-                let input0 = get(&node.input[0])?;
-                let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_div(input1)?;
+            op @ ("Add" | "Sub" | "Mul" | "Div") => {
+                let lhs = get(&node.input[0])?;
+                let rhs = get(&node.input[1])?;
+                let mut aligned = rhs.clone();
+                if get_attr_opt::<i64>(node, "broadcast")? == Some(&1) {
+                    if let Some(&axis) = get_attr_opt::<i64>(node, "axis")? {
+                        let start = usize::try_from(axis)?;
+                        let rank = lhs.rank();
+                        if start > rank || rhs.rank() > rank - start {
+                            bail!("invalid broadcast axis {axis} for {op}")
+                        }
+                        let mut shape = vec![1; rank];
+                        shape[start..start + rhs.rank()].copy_from_slice(rhs.dims());
+                        aligned = rhs.reshape(shape)?;
+                    }
+                }
+                let output = match op {
+                    "Add" => lhs.broadcast_add(&aligned)?,
+                    "Sub" => lhs.broadcast_sub(&aligned)?,
+                    "Mul" => lhs.broadcast_mul(&aligned)?,
+                    _ => lhs.broadcast_div(&aligned)?,
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "Pow" => {

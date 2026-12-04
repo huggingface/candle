@@ -80,6 +80,65 @@ fn test_add_operation() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_binary_broadcast_axis() -> Result<()> {
+    let int_attr = |name: &str, i| AttributeProto {
+        name: name.into(),
+        r#type: AttributeType::Int as i32,
+        i,
+        ..Default::default()
+    };
+    for (op, a, b) in [
+        ("Add", 10., 12.),
+        ("Sub", 6., 4.),
+        ("Mul", 16., 32.),
+        ("Div", 4., 2.),
+    ] {
+        for (version, axis) in [(6, Some(0)), (6, Some(1)), (6, None), (7, None)] {
+            let mut attribute = Vec::new();
+            if version == 6 {
+                attribute.push(int_attr("broadcast", 1));
+                if let Some(axis) = axis {
+                    attribute.push(int_attr("axis", axis));
+                }
+            }
+            let model = ModelProto {
+                opset_import: vec![candle_onnx::onnx::OperatorSetIdProto {
+                    version,
+                    ..Default::default()
+                }],
+                graph: Some(GraphProto {
+                    node: vec![NodeProto {
+                        op_type: op.into(),
+                        input: vec!["x".into(), "w".into()],
+                        output: vec!["y".into()],
+                        attribute,
+                        ..Default::default()
+                    }],
+                    output: vec![ValueInfoProto {
+                        name: "y".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let inputs = HashMap::from([
+                ("x".into(), Tensor::new(&[[8f32; 2]; 2], &Device::Cpu)?),
+                ("w".into(), Tensor::new(&[2f32, 4.], &Device::Cpu)?),
+            ]);
+            let actual = simple_eval(&model, inputs)?["y"].to_vec2::<f32>()?;
+            let expected = if axis == Some(0) {
+                [[a, a], [b, b]]
+            } else {
+                [[a, b], [a, b]]
+            };
+            assert_eq!(actual, expected, "{op} opset {version} axis {axis:?}");
+        }
+    }
+    Ok(())
+}
+
 // "Sub"
 #[test]
 fn test_sub_operation() -> Result<()> {
