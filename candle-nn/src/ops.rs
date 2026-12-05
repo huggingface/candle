@@ -731,7 +731,7 @@ impl candle::CustomOp3 for LayerNorm {
         &self,
         arg1: &Tensor,
         arg2: &Tensor,
-        _arg3: &Tensor,
+        arg3: &Tensor,
         _res: &Tensor,
         grad_res: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
@@ -762,7 +762,7 @@ impl candle::CustomOp3 for LayerNorm {
             .reshape(((), hidden))?
             .sum(0)?
             .to_dtype(arg2.dtype())?;
-        let d_beta = dy.reshape(((), hidden))?.sum(0)?.to_dtype(arg2.dtype())?;
+        let d_beta = dy.reshape(((), hidden))?.sum(0)?.to_dtype(arg3.dtype())?;
         Ok((Some(dx), Some(d_gamma), Some(d_beta)))
     }
 
