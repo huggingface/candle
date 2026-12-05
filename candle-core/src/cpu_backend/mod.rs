@@ -1425,7 +1425,8 @@ impl MatMul {
             [stride, _] if lhs_l.dims()[1] == 1 => stride,
             [stride] => stride,
             [] => m * k,
-            _ => Err(self.striding_error(lhs_l, rhs_l, "non-contiguous lhs"))?,
+            _ => batch_skip(&lhs_l.dims()[..rank - 2], &lhs_stride[..rank - 2], m * k)
+                .ok_or_else(|| self.striding_error(lhs_l, rhs_l, "non-contiguous lhs"))?,
         };
         let b_skip: usize = match rhs_stride[..rank - 2] {
             [s1, stride] if s1 == stride * rhs_l.dims()[1] => stride,
@@ -1433,10 +1434,29 @@ impl MatMul {
             [stride, _] if rhs_l.dims()[1] == 1 => stride,
             [stride] => stride,
             [] => n * k,
-            _ => Err(self.striding_error(lhs_l, rhs_l, "non-contiguous rhs"))?,
+            _ => batch_skip(&rhs_l.dims()[..rank - 2], &rhs_stride[..rank - 2], n * k)
+                .ok_or_else(|| self.striding_error(lhs_l, rhs_l, "non-contiguous rhs"))?,
         };
         Ok((a_skip, b_skip))
     }
+}
+
+/// The step between consecutive matrices when the batch dims can be walked as one flat
+/// dimension, i.e. each dim of size > 1 strides over exactly the next such dim. Returns
+/// `None` when they can't, and `default` when there is only a single matrix.
+fn batch_skip(dims: &[usize], strides: &[usize], default: usize) -> Option<usize> {
+    let mut batch = dims.iter().zip(strides).filter(|(&d, _)| d != 1).rev();
+    let Some((&inner_dim, &inner_stride)) = batch.next() else {
+        return Some(default);
+    };
+    let mut expected = inner_stride * inner_dim;
+    for (&d, &s) in batch {
+        if s != expected {
+            return None;
+        }
+        expected = s * d;
+    }
+    Some(inner_stride)
 }
 
 impl Map2 for MatMul {
