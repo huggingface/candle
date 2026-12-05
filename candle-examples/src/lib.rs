@@ -11,8 +11,17 @@ use candle::{Device, Result, Tensor};
 
 pub fn device(cpu: bool) -> Result<Device> {
     if cpu {
-        Ok(Device::Cpu)
-    } else if cuda_is_available() {
+        return Ok(Device::Cpu);
+    }
+    if let Ok(backend) = std::env::var("CANDLE_BACKEND") {
+        return match backend.as_str() {
+            "cpu" => Ok(Device::Cpu),
+            "cuda" => Device::new_cuda(0),
+            "metal" => Device::new_metal(0),
+            _ => candle::bail!("CANDLE_BACKEND must be one of: cpu, cuda, metal (got {backend:?})"),
+        };
+    }
+    if cuda_is_available() {
         Ok(Device::new_cuda(0)?)
     } else if metal_is_available() {
         Ok(Device::new_metal(0)?)
