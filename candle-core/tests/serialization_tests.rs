@@ -69,3 +69,77 @@ fn safetensors() -> Result<()> {
     assert_eq!(diff, 0f32);
     Ok(())
 }
+
+fn sub_byte_storage_bytes(tensor: &Tensor, dtype: DType) -> Result<Vec<u8>> {
+    use candle_core::backend::BackendStorage;
+
+    let (storage, _layout) = tensor.storage_and_layout();
+    let cpu = match &*storage {
+        candle_core::Storage::Cpu(cpu) => cpu,
+        _ => candle_core::bail!("expected cpu storage"),
+    };
+    let cpu = cpu.to_cpu_storage()?;
+    let bytes = match (dtype, &cpu) {
+        (DType::F6E2M3, candle_core::CpuStorage::F6E2M3(data)) => {
+            data.iter().map(|v| v.to_bits()).collect()
+        }
+        (DType::F6E3M2, candle_core::CpuStorage::F6E3M2(data)) => {
+            data.iter().map(|v| v.to_bits()).collect()
+        }
+        (DType::F4, candle_core::CpuStorage::F4(data)) => {
+            data.iter().map(|v| v.to_bits()).collect()
+        }
+        (DType::F8E8M0, candle_core::CpuStorage::F8E8M0(data)) => {
+            data.iter().map(|v| v.to_bits()).collect()
+        }
+        _ => candle_core::bail!("unexpected storage for {dtype:?}"),
+    };
+    Ok(bytes)
+}
+
+#[test]
+fn sub_byte_raw_roundtrip() -> Result<()> {
+    let cases = [
+        (DType::F4, (0u8..16).collect::<Vec<_>>()),
+        (DType::F6E2M3, (0u8..64).collect::<Vec<_>>()),
+        (DType::F6E3M2, (0u8..64).collect::<Vec<_>>()),
+        (DType::F8E8M0, (0u8..=u8::MAX).collect::<Vec<_>>()),
+    ];
+    for (dtype, bytes) in cases {
+        let tensor =
+            Tensor::from_raw_buffer(&bytes, dtype, &[bytes.len()], &candle_core::Device::Cpu)?;
+        assert_eq!(tensor.dtype(), dtype);
+        assert_eq!(tensor.dims(), &[bytes.len()]);
+        assert_eq!(sub_byte_storage_bytes(&tensor, dtype)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn sub_byte_safetensors_roundtrip() -> Result<()> {
+    use candle_core::safetensors::Load;
+    use safetensors::tensor::{SafeTensors, TensorView};
+
+    let cases = [
+        (DType::F4, (0u8..16).collect::<Vec<_>>(), 32),
+        (DType::F6E2M3, (0u8..48).collect::<Vec<_>>(), 64),
+        (DType::F6E3M2, (0u8..48).collect::<Vec<_>>(), 64),
+        (DType::F8E8M0, (0u8..=u8::MAX).collect::<Vec<_>>(), 256),
+    ];
+    for (dtype, bytes, elem_count) in cases {
+        let st_dtype = match dtype {
+            DType::F6E2M3 => safetensors::tensor::Dtype::F6_E2M3,
+            DType::F6E3M2 => safetensors::tensor::Dtype::F6_E3M2,
+            DType::F4 => safetensors::tensor::Dtype::F4,
+            DType::F8E8M0 => safetensors::tensor::Dtype::F8_E8M0,
+            _ => unreachable!(),
+        };
+        let view = TensorView::new(st_dtype, vec![elem_count], &bytes)?;
+        let buffer = safetensors::tensor::serialize([("t", view)], None)?;
+        let st = SafeTensors::deserialize(&buffer)?;
+        let tensor = st.tensor("t")?.load(&candle_core::Device::Cpu)?;
+        assert_eq!(tensor.dtype(), dtype);
+        assert_eq!(sub_byte_storage_bytes(&tensor, dtype)?, bytes);
+    }
+    Ok(())
+}

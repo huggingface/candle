@@ -224,14 +224,34 @@ impl Tensor {
             DType::F64 => convert_slice::<f64>(data, shape, device),
             DType::F8E4M3 => convert_slice::<microfloat::f8e4m3>(data, shape, device),
             DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
-                // For dummy types, create storage with raw bytes
+                // For sub-byte types, create storage with typed values.
                 let storage = match device {
                     Device::Cpu => {
                         let cpu_storage = match dtype {
-                            DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(data.to_vec()),
-                            DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(data.to_vec()),
-                            DType::F4 => crate::cpu_backend::CpuStorage::F4(data.to_vec()),
-                            DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(data.to_vec()),
+                            DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f6e2m3fn::from_bits)
+                                    .collect(),
+                            ),
+                            DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f6e3m2fn::from_bits)
+                                    .collect(),
+                            ),
+                            DType::F4 => crate::cpu_backend::CpuStorage::F4(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f4e2m1fn::from_bits)
+                                    .collect(),
+                            ),
+                            DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f8e8m0fnu::from_bits)
+                                    .collect(),
+                            ),
                             _ => unreachable!(),
                         };
                         Storage::Cpu(cpu_storage)
@@ -332,10 +352,30 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
     let storage = match device {
         Device::Cpu => {
             let cpu_storage = match dtype {
-                DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(data.to_vec()),
-                DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(data.to_vec()),
-                DType::F4 => crate::cpu_backend::CpuStorage::F4(data.to_vec()),
-                DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(data.to_vec()),
+                DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f6e2m3fn::from_bits)
+                        .collect(),
+                ),
+                DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f6e3m2fn::from_bits)
+                        .collect(),
+                ),
+                DType::F4 => crate::cpu_backend::CpuStorage::F4(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f4e2m1fn::from_bits)
+                        .collect(),
+                ),
+                DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f8e8m0fnu::from_bits)
+                        .collect(),
+                ),
                 _ => unreachable!(),
             };
             Storage::Cpu(cpu_storage)

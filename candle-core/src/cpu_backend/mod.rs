@@ -31,11 +31,11 @@ pub enum CpuStorage {
     F32(Vec<f32>),
     F64(Vec<f64>),
     F8E4M3(Vec<f8e4m3>),
-    // Dummy types that store raw bytes
-    F6E2M3(Vec<u8>),
-    F6E3M2(Vec<u8>),
-    F4(Vec<u8>),
-    F8E8M0(Vec<u8>),
+    // Sub-byte float types.
+    F6E2M3(Vec<microfloat::f6e2m3fn>),
+    F6E3M2(Vec<microfloat::f6e3m2fn>),
+    F4(Vec<microfloat::f4e2m1fn>),
+    F8E8M0(Vec<microfloat::f8e8m0fnu>),
 }
 
 #[derive(Debug, Clone)]
@@ -50,11 +50,11 @@ pub enum CpuStorageRef<'a> {
     F32(&'a [f32]),
     F64(&'a [f64]),
     F8E4M3(&'a [f8e4m3]),
-    // Dummy types that store raw bytes
-    F6E2M3(&'a [u8]),
-    F6E3M2(&'a [u8]),
-    F4(&'a [u8]),
-    F8E8M0(&'a [u8]),
+    // Sub-byte float types.
+    F6E2M3(&'a [microfloat::f6e2m3fn]),
+    F6E3M2(&'a [microfloat::f6e3m2fn]),
+    F4(&'a [microfloat::f4e2m1fn]),
+    F8E8M0(&'a [microfloat::f8e8m0fnu]),
 }
 
 #[derive(Debug, Clone)]
