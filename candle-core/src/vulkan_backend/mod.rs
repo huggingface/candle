@@ -571,8 +571,11 @@ impl BackendStorage for VulkanStorage {
             DType::I16 => CpuStorage::I16(transmute_bytes(&raw, self.numel)),
             DType::I32 => CpuStorage::I32(transmute_bytes(&raw, self.numel)),
             DType::I64 => CpuStorage::I64(transmute_bytes(&raw, self.numel)),
+            DType::BF16 => CpuStorage::BF16(transmute_bytes(&raw, self.numel)),
+            DType::F16 => CpuStorage::F16(transmute_bytes(&raw, self.numel)),
             DType::F32 => CpuStorage::F32(transmute_bytes(&raw, self.numel)),
             DType::F64 => CpuStorage::F64(transmute_bytes(&raw, self.numel)),
+            DType::F8E4M3 => CpuStorage::F8E4M3(transmute_bytes(&raw, self.numel)),
             _ => {
                 return Err(Error::Msg(format!(
                     "vulkan to_cpu_storage: dtype {:?} not supported in M1",
@@ -1065,8 +1068,11 @@ impl BackendDevice for VulkanDevice {
             CpuStorage::I16(v) => VulkanStorage::from_vec(v.clone(), self),
             CpuStorage::I32(v) => VulkanStorage::from_vec(v.clone(), self),
             CpuStorage::I64(v) => VulkanStorage::from_vec(v.clone(), self),
+            CpuStorage::BF16(v) => VulkanStorage::from_vec(v.clone(), self),
+            CpuStorage::F16(v) => VulkanStorage::from_vec(v.clone(), self),
             CpuStorage::F32(v) => VulkanStorage::from_vec(v.clone(), self),
             CpuStorage::F64(v) => VulkanStorage::from_vec(v.clone(), self),
+            CpuStorage::F8E4M3(v) => VulkanStorage::from_vec(v.clone(), self),
             _ => Err(Error::Msg(format!(
                 "vulkan storage_from_cpu_storage: dtype {:?} not supported in M1",
                 dtype
@@ -1457,6 +1463,47 @@ mod tests {
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!((g - w).abs() < 1e-4, "mismatch at {i}: got {g}, want {w}");
         }
+        Ok(())
+    }
+    #[test]
+    #[ignore]
+    fn vulkan_half_dtype_roundtrips() -> crate::Result<()> {
+        let dev = match crate::VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping vulkan dtype round-trip: {e}");
+                return Ok(());
+            }
+        };
+        let dev = Device::Vulkan(dev);
+        let cpu = Device::Cpu;
+
+        let f16s = vec![half::f16::from_f32(1.5), half::f16::from_f32(-2.)];
+        assert_eq!(
+            Tensor::from_vec(f16s.clone(), (2,), &dev)?
+                .to_device(&cpu)?
+                .to_vec1::<half::f16>()?,
+            f16s
+        );
+        let bf16s = vec![half::bf16::from_f32(1.5), half::bf16::from_f32(-2.)];
+        assert_eq!(
+            Tensor::from_vec(bf16s.clone(), (2,), &dev)?
+                .to_device(&cpu)?
+                .to_vec1::<half::bf16>()?,
+            bf16s
+        );
+        let f8s = vec![float8::F8E4M3::from_f32(1.), float8::F8E4M3::from_f32(-2.)];
+        assert_eq!(
+            Tensor::from_vec(f8s.clone(), (2,), &dev)?
+                .to_device(&cpu)?
+                .to_vec1::<float8::F8E4M3>()?,
+            f8s
+        );
+        let zeros = Tensor::zeros((2,), crate::DType::F16, &dev)?.to_device(&cpu)?;
+        assert_eq!(
+            zeros.to_vec1::<half::f16>()?,
+            vec![half::f16::ZERO, half::f16::ZERO]
+        );
         Ok(())
     }
 }
