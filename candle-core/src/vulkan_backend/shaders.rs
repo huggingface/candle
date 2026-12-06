@@ -751,6 +751,9 @@ pub fn run_reduce_last_dim(
     op: ReduceLastDimOp,
 ) -> Result<VulkanStorage> {
     if rows == 0 {
+        if op == ReduceLastDimOp::Max {
+            return Err(Error::EmptyTensor { op: "reduce" }.bt());
+        }
         return unsafe { dev.alloc_buffer(0, crate::DType::F32, 0) };
     }
     // An empty row has no well-defined max (and the CPU path errors); keep the

@@ -1506,4 +1506,19 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    #[ignore]
+    fn vulkan_empty_reduce_max_matches_cpu() -> crate::Result<()> {
+        let dev = match crate::VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping vulkan empty reduce regression: {e}");
+                return Ok(());
+            }
+        };
+        let dev = Device::Vulkan(dev);
+        let empty = Tensor::zeros((0, 3), crate::DType::F32, &dev)?;
+        assert!(empty.max(1).is_err());
+        Ok(())
+    }
 }
