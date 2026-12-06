@@ -193,6 +193,10 @@ pub trait UnaryOpT {
     const NAME: &'static str;
     const KERNEL: &'static str;
     const V: Self;
+    /// Whether this op has an implementation for integer dtypes. Ops that are only
+    /// defined for floating point values set this to `false` so that callers get an
+    /// error rather than a panic when applying them to integer tensors.
+    const SUPPORTS_INT: bool = true;
     fn bf16(v1: bf16) -> bf16;
     fn f16(v1: f16) -> f16;
     fn f32(v1: f32) -> f32;
@@ -467,6 +471,7 @@ macro_rules! unary_op {
             const NAME: &'static str = $name;
             const KERNEL: &'static str = concat!("u", $name);
             const V: Self = $op;
+            const SUPPORTS_INT: bool = false;
             #[inline(always)]
             fn bf16($a: bf16) -> bf16 {
                 $e
@@ -515,6 +520,7 @@ macro_rules! unary_op {
             const NAME: &'static str = $name;
             const KERNEL: &'static str = concat!("u", $name);
             const V: Self = $op;
+            const SUPPORTS_INT: bool = false;
             #[inline(always)]
             fn bf16($a: bf16) -> bf16 {
                 $e
