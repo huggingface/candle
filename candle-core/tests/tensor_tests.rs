@@ -486,6 +486,10 @@ fn var(device: &Device) -> Result<()> {
         test_utils::to_vec2_round(&tensor.var_keepdim(1)?, 4)?,
         &[[1.0631], [0.559], [1.4893], [0.8258]]
     );
+    // The variance over an empty dim used to underflow `dim - 1` and panic.
+    let empty = Tensor::zeros((0, 3), DType::F32, device)?;
+    assert!(empty.var(0).is_err());
+    assert!(empty.var_keepdim(0).is_err());
     Ok(())
 }
 
