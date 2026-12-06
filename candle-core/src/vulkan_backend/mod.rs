@@ -53,6 +53,7 @@ struct VulkanContext {
     /// HOST_VISIBLE|HOST_COHERENT type that is *also* set in each resource's
     /// `memory_type_bits` (compatibility is per-resource, not global).
     memory_properties: vk::PhysicalDeviceMemoryProperties,
+    max_compute_work_group_count: [u32; 3],
     #[allow(dead_code)]
     min_uniform_alignment: vk::DeviceSize,
     seed: std::sync::atomic::AtomicU64,
@@ -220,6 +221,7 @@ fn init_vulkan(gpu_id: usize) -> Result<VulkanDevice> {
             queue_family,
             queue_lock: std::sync::Mutex::new(()),
             memory_properties: mem_props,
+            max_compute_work_group_count: props.limits.max_compute_work_group_count,
             min_uniform_alignment: 0,
             seed: std::sync::atomic::AtomicU64::new(0),
         }),
@@ -264,6 +266,10 @@ impl VulkanDevice {
 
     pub(crate) fn queue_family(&self) -> u32 {
         self.inner.queue_family
+    }
+
+    pub(crate) fn max_compute_work_group_count(&self) -> [u32; 3] {
+        self.inner.max_compute_work_group_count
     }
 
     /// The HOST_VISIBLE|HOST_COHERENT memory-type index (exposed for the shader

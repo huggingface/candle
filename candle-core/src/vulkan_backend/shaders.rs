@@ -438,6 +438,14 @@ impl Dispatch {
         global: (u32, u32, u32),
         push: &[u8],
     ) -> Result<()> {
+        let limits = dev.max_compute_work_group_count();
+        let requested = [global.0, global.1, global.2];
+        if requested.iter().zip(limits).any(|(&got, max)| got > max) {
+            return Err(Error::Msg(format!(
+                "vulkan dispatch {:?} exceeds maxComputeWorkGroupCount {:?}",
+                requested, limits
+            )));
+        }
         let ash_dev = &self.device;
         // Descriptor set (layout 0).
         let dls = &self._descriptor_set_layout;
