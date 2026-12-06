@@ -133,6 +133,23 @@ jobs:
           cargo test --workspace --lib --bins --tests
           cargo test --workspace --doc
 
+
+  vulkan:
+    permissions:
+      contents: read
+    name: Vulkan (lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249  # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
+      - name: Install lavapipe
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Run Vulkan parity tests
+        run: |
+          export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json | head -n1)
+          cargo test -p candle-core --features vulkan --lib vulkan -- --ignored --nocapture
+
   fmt:
     permissions:
       contents: read
