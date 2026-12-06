@@ -360,6 +360,10 @@ impl VulkanDevice {
                     Error::Msg(format!("vulkan map_memory failed: {e:?}"))
                 })
         }?;
+        // Vulkan does not initialize allocated memory. Clear the logical
+        // backing once so fallbacks that copy through the destination never
+        // read uninitialized bytes, even for freshly allocated output buffers.
+        unsafe { std::ptr::write_bytes(mapped, 0, backing) };
 
         Ok(VulkanStorage {
             buffer,
