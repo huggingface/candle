@@ -471,6 +471,59 @@ fn native_ok(layout: &Layout, numel: usize) -> bool {
         && numel <= VULKAN_NATIVE_MAX_DIM
 }
 
+/// Return the constant flattened batch stride for a batched matrix layout.
+/// `0` means that every batch reuses the same matrix. Non-uniform batch
+/// layouts return `None` so callers can fall back instead of indexing the
+/// wrong matrix.
+fn uniform_batch_stride(dims: &[usize], strides: &[usize], matrix_elems: usize) -> Option<usize> {
+    let effective = dims
+        .iter()
+        .zip(strides.iter())
+        .filter(|(&d, _)| d != 1)
+        .map(|(&d, &s)| (d, s))
+        .collect::<Vec<_>>();
+    if effective.is_empty() || effective.iter().all(|(_, s)| *s == 0) {
+        return Some(0);
+    }
+    if effective.iter().any(|(_, s)| *s == 0) {
+        return None;
+    }
+    let inner = effective[effective.len() - 1].1;
+    if inner != matrix_elems {
+        return None;
+    }
+    for w in effective.windows(2) {
+        let (_, stride) = w[0];
+        let (next_dim, next_stride) = w[1];
+        if stride != next_dim * next_stride {
+            return None;
+        }
+    }
+    Some(inner)
+}
+
+fn rhs_batch_stride(lhs_l: &Layout, rhs_l: &Layout, matrix_elems: usize) -> Option<usize> {
+    let rd = rhs_l.dims().len();
+    if rd < 2 {
+        return None;
+    }
+    if rd == 2 {
+        return Some(0);
+    }
+    let lhs_rank = lhs_l.dims().len();
+    if lhs_rank != rd {
+        return None;
+    }
+    if lhs_l.dims()[..lhs_rank - 2] != rhs_l.dims()[..rd - 2] {
+        return None;
+    }
+    uniform_batch_stride(
+        &rhs_l.dims()[..rd - 2],
+        &rhs_l.stride()[..rd - 2],
+        matrix_elems,
+    )
+}
+
 impl BackendStorage for VulkanStorage {
     type Device = VulkanDevice;
 
@@ -820,38 +873,30 @@ impl BackendStorage for VulkanStorage {
                     // first axis's stride. LHS is contiguous (native_ok), so its
                     // matrices are laid out linearly at m*k.
                     let ba = m * k;
-                    // RHS: accept native only when its batch is linear — the
-                    // innermost batch-axis stride equals the k*n matrix size
-                    // (contiguous / transposed storage both satisfy this). A
-                    // broadcast batch gives 0. Any other layout falls back to CPU
-                    // rather than indexing the wrong matrix.
-                    let bb = if rd >= 3 {
-                        let inner = rstride[rd - 3];
-                        if inner == k * n {
-                            inner
-                        } else {
-                            0
+                    // RHS: accept native only when its batch sequence can be
+                    // indexed by one constant flattened stride. In particular,
+                    // a view whose batch stride still refers to the parent
+                    // matrix size must fall back rather than be mistaken for a
+                    // broadcast.
+                    if let Some(bb) = rhs_batch_stride(lhs_l, rhs_l, k * n) {
+                        let bo = m * n;
+                        match shaders::run_matmul(
+                            &self.device,
+                            self,
+                            rhs,
+                            (batch, m, n, k),
+                            bsk,
+                            bsn,
+                            ba,
+                            bb,
+                            bo,
+                        ) {
+                            Ok(out) => {
+                                shaders::note_native_exec();
+                                return Ok(out);
+                            }
+                            Err(e) => shaders::log_native_fallback("matmul", &e),
                         }
-                    } else {
-                        0 // 2D RHS broadcast across all batch groups
-                    };
-                    let bo = m * n;
-                    match shaders::run_matmul(
-                        &self.device,
-                        self,
-                        rhs,
-                        (batch, m, n, k),
-                        bsk,
-                        bsn,
-                        ba,
-                        bb,
-                        bo,
-                    ) {
-                        Ok(out) => {
-                            shaders::note_native_exec();
-                            return Ok(out);
-                        }
-                        Err(e) => shaders::log_native_fallback("matmul", &e),
                     }
                 }
             }
@@ -1375,6 +1420,33 @@ mod tests {
         }
 
         eprintln!("vulkan parity: all wired ops OK");
+        Ok(())
+    }
+    #[test]
+    #[ignore]
+    fn vulkan_matmul_strided_rhs_batch_matches_cpu() -> crate::Result<()> {
+        let dev = match crate::VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping vulkan matmul stride regression: {e}");
+                return Ok(());
+            }
+        };
+        let dev = Device::Vulkan(dev);
+        let cpu = Device::Cpu;
+        let av = (0..2 * 2 * 2).map(|v| v as f32 * 0.1).collect::<Vec<_>>();
+        let bv = (0..2 * 4 * 3).map(|v| v as f32 * 0.01).collect::<Vec<_>>();
+        let a_cpu = Tensor::from_vec(av.clone(), (2, 2, 2), &cpu)?;
+        let a_dev = Tensor::from_vec(av, (2, 2, 2), &dev)?;
+        let b_cpu = Tensor::from_vec(bv.clone(), (2, 4, 3), &cpu)?.narrow(1, 0, 2)?;
+        let b_dev = Tensor::from_vec(bv, (2, 4, 3), &dev)?.narrow(1, 0, 2)?;
+        let want = a_cpu.matmul(&b_cpu)?;
+        let got = a_dev.matmul(&b_dev)?.to_device(&cpu)?;
+        let want = want.flatten_all()?.to_vec1::<f32>()?;
+        let got = got.flatten_all()?.to_vec1::<f32>()?;
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() < 1e-4, "mismatch at {i}: got {g}, want {w}");
+        }
         Ok(())
     }
 }
