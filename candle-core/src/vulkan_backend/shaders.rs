@@ -521,17 +521,12 @@ impl Dispatch {
         unsafe { ash_dev.cmd_dispatch(cmd, global.0, global.1, global.2) };
         let memory_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(
-                vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::HOST_READ
-                    | vk::AccessFlags::HOST_WRITE,
-            );
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
         unsafe {
             ash_dev.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
                 &[memory_barrier],
                 &[],
