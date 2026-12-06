@@ -512,20 +512,13 @@ fn uniform_batch_stride(dims: &[usize], strides: &[usize], matrix_elems: usize) 
     Some(inner)
 }
 
-fn rhs_batch_stride(lhs_l: &Layout, rhs_l: &Layout, matrix_elems: usize) -> Option<usize> {
+fn rhs_batch_stride(rhs_l: &Layout, matrix_elems: usize) -> Option<usize> {
     let rd = rhs_l.dims().len();
     if rd < 2 {
         return None;
     }
     if rd == 2 {
         return Some(0);
-    }
-    let lhs_rank = lhs_l.dims().len();
-    if lhs_rank != rd {
-        return None;
-    }
-    if lhs_l.dims()[..lhs_rank - 2] != rhs_l.dims()[..rd - 2] {
-        return None;
     }
     uniform_batch_stride(
         &rhs_l.dims()[..rd - 2],
@@ -891,7 +884,7 @@ impl BackendStorage for VulkanStorage {
                     // a view whose batch stride still refers to the parent
                     // matrix size must fall back rather than be mistaken for a
                     // broadcast.
-                    if let Some(bb) = rhs_batch_stride(lhs_l, rhs_l, k * n) {
+                    if let Some(bb) = rhs_batch_stride(rhs_l, k * n) {
                         let bo = m * n;
                         match shaders::run_matmul(
                             &self.device,
@@ -1519,6 +1512,37 @@ mod tests {
         let dev = Device::Vulkan(dev);
         let empty = Tensor::zeros((0, 3), crate::DType::F32, &dev)?;
         assert!(empty.max(1).is_err());
+        Ok(())
+    }
+    #[test]
+    #[ignore]
+    fn vulkan_matmul_regrouped_batch_matches_manual() -> crate::Result<()> {
+        let dev = match crate::VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping vulkan regrouped batch regression: {e}");
+                return Ok(());
+            }
+        };
+        let dev = Device::Vulkan(dev);
+        let av = (0..12).map(|v| v as f32).collect::<Vec<_>>();
+        let bv = (0..24).map(|v| v as f32).collect::<Vec<_>>();
+        let a = Tensor::from_vec(av.clone(), (2, 3, 1, 2), &dev)?;
+        let b = Tensor::from_vec(bv.clone(), (6, 1, 2, 2), &dev)?;
+        let got = a
+            .matmul(&b)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut want = Vec::with_capacity(12);
+        for batch in 0..6 {
+            let a0 = av[batch * 2];
+            let a1 = av[batch * 2 + 1];
+            let r = &bv[batch * 4..batch * 4 + 4];
+            want.push(a0 * r[0] + a1 * r[2]);
+            want.push(a0 * r[1] + a1 * r[3]);
+        }
+        assert_eq!(got, want);
         Ok(())
     }
 }
