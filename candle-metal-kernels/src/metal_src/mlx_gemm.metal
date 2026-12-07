@@ -11,6 +11,14 @@
 
 using namespace metal;
 
+// MSL 4.1 no longer treats `this` as implicitly `thread`; member functions
+// that hand out thread references to members must say so explicitly.
+#if __METAL_VERSION__ >= 410
+#define METAL_THIS_THREAD thread
+#else
+#define METAL_THIS_THREAD
+#endif
+
 // https://github.com/ml-explore/mlx/blob/02efb310cac667bc547d1b96f21596c221f84fe7/mlx/backend/metal/kernels/steel/gemm/params.h#L1
 ///////////////////////////////////////////////////////////////////////////////
 // GEMM param classes
@@ -110,7 +118,7 @@ struct BlockLoader {
       const int src_ld_,
       threadgroup T* dst_,
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
-      ushort simd_lane_id [[thread_index_in_simdgroup]])
+      ushort simd_lane_id [[thread_index_in_simdgroup]]) METAL_THIS_THREAD
       : src_ld(src_ld_),
         tile_stride(reduction_dim ? BCOLS : BROWS * src_ld),
         thread_idx(simd_group_id * 32 + simd_lane_id),
@@ -121,7 +129,8 @@ struct BlockLoader {
 
   /* Apply operation to threadgroup without bound checking */
   template <typename UnaryOp>
-  METAL_FUNC void apply_inplace_op(thread const UnaryOp& op) const {
+  METAL_FUNC void apply_inplace_op(thread const UnaryOp& op) const
+      METAL_THIS_THREAD {
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < BROWS; i += TROWS) {
       STEEL_PRAGMA_UNROLL
@@ -132,7 +141,7 @@ struct BlockLoader {
   }
 
   /* Load from device memory into threadgroup memory - without bound checking */
-  METAL_FUNC void load_unsafe() const {
+  METAL_FUNC void load_unsafe() const METAL_THIS_THREAD {
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < BROWS; i += TROWS) {
       *((threadgroup ReadVector*)(&dst[i * dst_ld])) =
@@ -141,7 +150,7 @@ struct BlockLoader {
   }
 
   /* Load from device memory into threadgroup memory - with bound checking */
-  METAL_FUNC void load_safe(short2 src_tile_dim) const {
+  METAL_FUNC void load_safe(short2 src_tile_dim) const METAL_THIS_THREAD {
     src_tile_dim = src_tile_dim - short2(bj, bi);
 
     // Skip loading if thread has no valid reads
@@ -189,7 +198,7 @@ struct BlockLoader {
   }
 
   /* Iteration helper */
-  METAL_FUNC void next() {
+  METAL_FUNC void next() METAL_THIS_THREAD {
     src += tile_stride;
   }
 };
@@ -212,7 +221,7 @@ struct TransformNone {
 
 template <typename OutT, typename InT>
 struct TransformAdd {
-  TransformAdd(const float, const float) {}
+  TransformAdd(const float, const float) METAL_THIS_THREAD {}
 
   static METAL_FUNC OutT apply(InT x) {
     return static_cast<OutT>(x);
@@ -228,14 +237,14 @@ struct TransformAxpby {
   const float alpha;
   const float beta;
 
-  TransformAxpby(const float alpha_, const float beta_)
+  TransformAxpby(const float alpha_, const float beta_) METAL_THIS_THREAD
       : alpha(alpha_), beta(beta_) {}
 
   static METAL_FUNC OutT apply(InT x) {
     return static_cast<OutT>(x);
   }
 
-  METAL_FUNC OutT apply(InT x, OutT c) const {
+  METAL_FUNC OutT apply(InT x, OutT c) const METAL_THIS_THREAD {
     return static_cast<OutT>(x * alpha + (beta * c));
   }
 };
@@ -317,7 +326,7 @@ struct BlockMMA {
   /* Constructor */
   METAL_FUNC BlockMMA(
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
-      ushort simd_lane_id [[thread_index_in_simdgroup]])
+      ushort simd_lane_id [[thread_index_in_simdgroup]]) METAL_THIS_THREAD
       : tm(8 * (simd_group_id / WN)), tn(8 * (simd_group_id % WN)) {
     // Determine thread position in simdgroup matrix
     short qid = simd_lane_id / 4;
@@ -332,7 +341,8 @@ struct BlockMMA {
   }
 
   /* (BM, BK) X (BK, BN) multiply accumulate function */
-  METAL_FUNC void mma(const threadgroup T* As, const threadgroup T* Bs) {
+  METAL_FUNC void mma(const threadgroup T* As, const threadgroup T* Bs)
+      METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     As += As_offset;
     Bs += Bs_offset;
@@ -386,7 +396,9 @@ struct BlockMMA {
   }
 
   /* Store results from simdgroup_matrix results into device memory */
-  METAL_FUNC void store_result(device U* D, const int ldd) const {
+  METAL_FUNC void store_result(
+      device U* D,
+      const int ldd) const METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     D += (sm + tm) * ldd + tn + sn;
 
@@ -409,8 +421,10 @@ struct BlockMMA {
     }
   }
 
-  METAL_FUNC void
-  store_result_safe(device U* D, const int ldd, short2 dst_tile_dims) const {
+  METAL_FUNC void store_result_safe(
+      device U* D,
+      const int ldd,
+      short2 dst_tile_dims) const METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     D += (sm + tm) * ldd + (tn + sn);
     dst_tile_dims -= short2(tn + sn, sm + tm);
@@ -442,7 +456,8 @@ struct BlockMMA {
 
   /* Apply epilogue */
   template <typename UnaryEpilogue>
-  METAL_FUNC void apply_epilogue(thread const UnaryEpilogue& epilogue_op) {
+  METAL_FUNC void apply_epilogue(
+      thread const UnaryEpilogue& epilogue_op) METAL_THIS_THREAD {
     // Loop over all simdgroup tiles
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < TM; i++) {
@@ -464,7 +479,7 @@ struct BlockMMA {
       const device U* C,
       const int ldc,
       const int fdc,
-      thread const BinaryEpilogue& epilogue_op) {
+      thread const BinaryEpilogue& epilogue_op) METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     C += (sm + tm) * ldc + (tn + sn) * fdc;
 
@@ -491,7 +506,7 @@ struct BlockMMA {
       const int ldc,
       const int fdc,
       short2 dst_tile_dims,
-      thread const BinaryEpilogue& epilogue_op) {
+      thread const BinaryEpilogue& epilogue_op) METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     C += (sm + tm) * ldc + (tn + sn) * fdc;
     dst_tile_dims -= short2(tn + sn, sm + tm);
@@ -532,7 +547,7 @@ struct BlockMMA {
       const device U* C,
       const int ldc,
       const int fdc,
-      thread const Epilogue& epilogue_op) const {
+      thread const Epilogue& epilogue_op) const METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     C += (sm + tm) * ldc + (tn + sn) * fdc;
     D += (sm + tm) * ldd + tn + sn;
@@ -566,7 +581,7 @@ struct BlockMMA {
       const int ldc,
       const int fdc,
       short2 dst_tile_dims,
-      thread const Epilogue& epilogue_op) const {
+      thread const Epilogue& epilogue_op) const METAL_THIS_THREAD {
     // Adjust for simdgroup and thread location
     C += (sm + tm) * ldc + (tn + sn) * fdc;
     D += (sm + tm) * ldd + tn + sn;
