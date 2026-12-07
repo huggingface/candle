@@ -932,6 +932,7 @@ impl QTensor {
                 _ => crate::bail!("Metal indexed MoE requires Metal input and expert ids"),
             },
             QStorage::Cpu(_) => self.cpu_indexed_moe_forward(x, ids),
+            QStorage::Vulkan(_) => self.vulkan_moe_forward(x, ids),
             _ => {
                 crate::bail!("indexed_moe_forward is not implemented on this backend");
             }
@@ -1120,6 +1121,76 @@ impl QTensor {
         ))
     }
 
+    /// Vulkan routed quantized MoE projection: for the quantized dtypes
+    /// that have a fused on-the-fly dequant+GEMM kernel (Q2_K, Q4_K,
+    /// Q6_K, Q8_0), run the fused kernel (no f32 materialization of the
+    /// expert weights); otherwise fall back to the generic
+    /// dequant+gather+matmul path. `x` is `[tokens, slots, k]`, `ids` is
+    /// `[tokens, topk]` (u32), the weights are `[experts, n, k]`, and the
+    /// result is `[tokens, topk, n]`.
+    fn vulkan_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let (experts, out_dim, in_dim) = self.shape().dims3()?;
+        let (tokens, slots, x_k) = x.dims3()?;
+        let (id_tokens, topk) = ids.dims2()?;
+        if x_k != in_dim {
+            crate::bail!("indexed_moe_forward: input width {x_k} != weight in-dim {in_dim}");
+        }
+        if tokens != id_tokens {
+            crate::bail!("indexed_moe_forward: token mismatch ({tokens} vs {id_tokens})");
+        }
+        if slots != 1 && slots != topk {
+            crate::bail!("indexed_moe_forward: slots {slots} must be 1 or match topk {topk}");
+        }
+        if !x.is_contiguous() || !ids.is_contiguous() {
+            crate::bail!("indexed_moe_forward: input and ids must be contiguous");
+        }
+        let s = match &self.storage {
+            QStorage::Vulkan(s) => s,
+            _ => return self.generic_indexed_moe_forward(x, ids),
+        };
+        if !in_dim.is_multiple_of(s.dtype().block_size()) {
+            return self.generic_indexed_moe_forward(x, ids);
+        }
+        let num_routes = tokens * topk;
+        // The fused kernel reads the lhs as `(num_routes, k)`: broadcast the
+        // slots==1 case (one input shared by all routes of a token) to a
+        // per-route row.
+        let lhs_t = if slots == 1 {
+            x.broadcast_as((tokens, topk, in_dim))?.contiguous()?
+        } else {
+            x.contiguous()?
+        };
+        let lhs = if lhs_t.dtype() == DType::F32 {
+            lhs_t.to_owned()
+        } else {
+            lhs_t.to_dtype(DType::F32)?
+        };
+        let ids_t = if ids.dtype() == DType::U32 {
+            ids.to_owned()
+        } else {
+            ids.to_dtype(DType::U32)?
+        };
+        let out_storage = match (&*lhs.storage(), &*ids_t.storage()) {
+            (Storage::Vulkan(lhs_storage), Storage::Vulkan(ids_storage)) => s.fused_moe_gemm(
+                lhs_storage,
+                ids_storage,
+                experts,
+                out_dim,
+                in_dim,
+                num_routes,
+            )?,
+            _ => {
+                crate::bail!("vulkan indexed_moe_forward: lhs and ids must be on the Vulkan device")
+            }
+        };
+        Ok(crate::tensor::from_storage(
+            Storage::Vulkan(out_storage),
+            (tokens, topk, out_dim),
+            crate::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
     pub fn device_ptr(&self) -> Result<*const u8> {
         match &self.storage {
             QStorage::Cuda(storage) => storage.device_ptr(),
@@ -1171,6 +1242,151 @@ thread_local! {
     }
 }
 
+impl QTensor {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn storage_ref(&self) -> &dyn QuantizedType {
+        match &self.storage {
+            QStorage::Cpu(s) => s.as_ref(),
+            _ => unreachable!("cpu-only path"),
+        }
+    }
+
+    /// Fused m==1 matmul over same-dtype tensors sharing one lhs (e.g. qkv or gate+up in
+    /// decode): one lhs quantization and one parallel region. None when unsupported.
+    pub fn gemv_fused_shared_lhs(ts: &[&Self], lhs: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if ts.is_empty() || !lhs.device().is_cpu() || lhs.dtype() != crate::DType::F32 {
+                return Ok(None);
+            }
+            if !lhs.is_contiguous() {
+                return Ok(None);
+            }
+            let dims = lhs.dims();
+            let Some((&k, batch)) = dims.split_last() else {
+                return Ok(None);
+            };
+            if batch.iter().product::<usize>() != 1 {
+                return Ok(None);
+            }
+            let mut ns = Vec::with_capacity(ts.len());
+            let mut parts: Vec<(&dyn QuantizedType, &repack::PackedCache)> =
+                Vec::with_capacity(ts.len());
+            for t in ts {
+                let (n, tk) = t.shape.dims2()?;
+                if tk != k {
+                    return Ok(None);
+                }
+                let QStorage::Cpu(s) = &t.storage else {
+                    return Ok(None);
+                };
+                ns.push(n);
+                parts.push((s.as_ref(), &t.repacked_qs));
+            }
+            let storage = lhs.storage();
+            let crate::Storage::Cpu(cpu) = &*storage else {
+                return Ok(None);
+            };
+            let slice = cpu.as_slice::<f32>()?;
+            let offset = lhs.layout().start_offset();
+            let slice = &slice[offset..offset + k];
+            let mut dsts: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n]).collect();
+            if !repack::try_gemv_fused(k, slice, &parts, &mut dsts)? {
+                return Ok(None);
+            }
+            drop(storage);
+            let outs = dsts
+                .into_iter()
+                .zip(&ns)
+                .map(|(d, &n)| {
+                    let mut shape = dims.to_vec();
+                    *shape.last_mut().unwrap() = n;
+                    Tensor::from_vec(d, shape, &crate::Device::Cpu)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(outs))
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // the fused kernel is 512-bit only; downlevel tiers fall through to
+            // per-matmul calls which dispatch to the 256-bit kernels
+            if repack_x86::level() != Some(repack_x86::X86Level::Avx512Vnni) {
+                return Ok(None);
+            }
+            if ts.is_empty() || !lhs.device().is_cpu() || lhs.dtype() != crate::DType::F32 {
+                return Ok(None);
+            }
+            if !lhs.is_contiguous() {
+                return Ok(None);
+            }
+            let dims = lhs.dims();
+            let Some((&k, batch)) = dims.split_last() else {
+                return Ok(None);
+            };
+            let m: usize = batch.iter().product();
+            if m == 0 {
+                return Ok(None);
+            }
+            let dtype = ts[0].dtype();
+            let mut shapes = Vec::with_capacity(ts.len());
+            for t in ts {
+                let Ok((n, tk)) = t.shape.dims2() else {
+                    return Ok(None);
+                };
+                if tk != k
+                    || t.dtype() != dtype
+                    || !matches!(&t.storage, QStorage::Cpu(_))
+                    || !repack_x86::select(dtype, m, n, k)
+                {
+                    return Ok(None);
+                }
+                shapes.push(n);
+            }
+            let guard = lhs.storage();
+            let crate::Storage::Cpu(cpu) = &*guard else {
+                return Ok(None);
+            };
+            let slice = cpu.as_slice::<f32>()?;
+            let offset = lhs.layout().start_offset();
+            let lhs_data = &slice[offset..offset + m * k];
+            let lhs_q = repack_x86::quantize_lhs(lhs_data, m, k);
+            let packs: Vec<&repack_x86::PackedX86> = ts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let n = shapes[i];
+                    t.repacked_qs
+                        .x86_get_or_init(|| repack_x86::pack(dtype, t.storage_ref(), n, k))
+                })
+                .collect();
+            let parts: Vec<(&repack_x86::PackedX86, usize)> = packs
+                .iter()
+                .zip(shapes.iter())
+                .map(|(p, &n)| (*p, n))
+                .collect();
+            let mut dsts: Vec<Vec<f32>> = shapes.iter().map(|&n| vec![0f32; m * n]).collect();
+            repack_x86::gemv_fused(&parts, &lhs_q, m, k, &mut dsts);
+            drop(guard);
+            let mut out = Vec::with_capacity(ts.len());
+            let mut out_dims = dims.to_vec();
+            for (dst, &n) in dsts.into_iter().zip(shapes.iter()) {
+                *out_dims.last_mut().unwrap() = n;
+                out.push(Tensor::from_vec(
+                    dst,
+                    out_dims.clone(),
+                    &crate::Device::Cpu,
+                )?);
+            }
+            Ok(Some(out))
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (ts, lhs);
+            Ok(None)
+        }
+    }
+}
 impl QMatMul {
     pub fn from_arc(qtensor: std::sync::Arc<QTensor>) -> Result<Self> {
         let dequantize = match qtensor.dtype() {

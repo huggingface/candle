@@ -412,9 +412,6 @@ test_device!(
     sigmoid_metal,
     sigmoid_vulkan
 );
-test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
-test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
-test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
 
 fn assert_tensor_close(a: &Tensor, b: &Tensor, tol: f32) -> Result<()> {
     let a = a
@@ -460,7 +457,8 @@ test_device!(
     fused_add_rms_norm,
     fused_add_rms_norm_cpu,
     fused_add_rms_norm_gpu,
-    fused_add_rms_norm_metal
+    fused_add_rms_norm_metal,
+    fused_add_rms_norm_vulkan
 );
 
 fn fused_post_norm_add(device: &Device) -> Result<()> {
@@ -486,7 +484,8 @@ test_device!(
     fused_post_norm_add,
     fused_post_norm_add_cpu,
     fused_post_norm_add_gpu,
-    fused_post_norm_add_metal
+    fused_post_norm_add_metal,
+    fused_post_norm_add_vulkan
 );
 
 fn naive_gqa(
@@ -551,7 +550,8 @@ test_device!(
     fused_decode_attention,
     fused_decode_attention_cpu,
     fused_decode_attention_gpu,
-    fused_decode_attention_metal
+    fused_decode_attention_metal,
+    fused_decode_attention_vulkan
 );
 
 fn linear_fused_biases(device: &Device) -> Result<()> {
@@ -604,5 +604,6 @@ test_device!(
     linear_fused_biases,
     linear_fused_biases_cpu,
     linear_fused_biases_gpu,
-    linear_fused_biases_metal
+    linear_fused_biases_metal,
+    linear_fused_biases_vulkan
 );

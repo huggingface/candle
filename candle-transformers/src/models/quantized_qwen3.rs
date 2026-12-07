@@ -311,9 +311,13 @@ impl AttentionWeights {
                 num_kv_heads,
                 MAX_KV_CACHE_LEN,
                 head_dim,
-                // Keep the cache in f32; the attention path converts to the
-                // activation dtype when needed.
-                DType::F32,
+                // f16 on Vulkan: halves the per-token KV read bandwidth of
+                // the fused decode (the kernel loads f16, accumulates in f32).
+                if device.is_vulkan() {
+                    DType::F16
+                } else {
+                    DType::F32
+                },
                 device,
             )?)
         };
@@ -469,6 +473,24 @@ impl AttentionWeights {
         } else {
             // Standard matmul attention (no flash)
             let (k, v) = self.kv_cache.as_mut().unwrap().append(&k, &v)?;
+
+            // Fused single-query decode attention (Vulkan): one kernel instead
+            // of repeat_kv + matmul + softmax + matmul. GQA uses the same
+            // block grouping as repeat_kv (query head h -> kv head
+            // h * num_kv_heads / num_heads). Falls back to the decomposed path
+            // when the shapes/dtype don't match the kernel's contract.
+            if b == 1 && l == 1 && attn_mask.is_none() && q.dtype() == DType::F32 {
+                let q2 = q.reshape((self.num_heads, self.head_dim))?.contiguous()?;
+                // k2/v2 keep the pre-allocated cache's row stride
+                // (MAX_KV_CACHE_LEN * head_dim); the kernel consumes it via
+                // its kv_stride parameter.
+                let k2 = k.squeeze(0)?;
+                let v2 = v.squeeze(0)?;
+                let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+                let ctx = q2.fused_decode_attention(&k2, &v2, scale, self.num_kv_heads)?;
+                let reshaped_ctx = ctx.reshape((b, l, self.hidden_size))?;
+                return self.o_proj.forward(&reshaped_ctx);
+            }
 
             // The cache may have a different dtype than the activations;
             // convert the views back if needed.

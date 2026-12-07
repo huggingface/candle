@@ -751,5 +751,6 @@ test_device!(
     affine_matmul_grad,
     affine_matmul_grad_cpu,
     affine_matmul_grad_gpu,
-    affine_matmul_grad_metal
+    affine_matmul_grad_metal,
+    affine_matmul_grad_vulkan
 );

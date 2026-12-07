@@ -1487,6 +1487,26 @@ impl Tensor {
                 h.dims()
             );
         }
+        if self.device().is_vulkan() && self.dtype() == DType::F32 {
+            let shape = self.shape().clone();
+            let (xs, xl) = self.storage_and_layout();
+            let (hs, hl) = h.storage_and_layout();
+            let (as_, al) = alpha.storage_and_layout();
+            let (residual, norm) = match (&*xs, &*hs, &*as_) {
+                (Storage::Vulkan(xv), Storage::Vulkan(hv), Storage::Vulkan(av)) => {
+                    xv.fused_add_rms_norm(xl, hv, hl, av, al, eps as f64)?
+                }
+                _ => bail!("fused_add_rms_norm: requires f32 Vulkan tensors"),
+            };
+            let residual_t = from_storage(
+                Storage::Vulkan(residual),
+                shape.clone(),
+                BackpropOp::none(),
+                false,
+            );
+            let norm_t = from_storage(Storage::Vulkan(norm), shape, BackpropOp::none(), false);
+            return Ok((residual_t, norm_t));
+        }
         let residual = self.add(h)?;
         let norm = residual.rms_norm_last_dim(alpha, eps)?;
         Ok((residual, norm))
@@ -1503,6 +1523,24 @@ impl Tensor {
                 self.dims(),
                 h.dims()
             );
+        }
+        if self.device().is_vulkan() && self.dtype() == DType::F32 {
+            let shape = self.shape().clone();
+            let (xs, xl) = self.storage_and_layout();
+            let (hs, hl) = h.storage_and_layout();
+            let (as_, al) = alpha.storage_and_layout();
+            let out = match (&*xs, &*hs, &*as_) {
+                (Storage::Vulkan(xv), Storage::Vulkan(hv), Storage::Vulkan(av)) => {
+                    xv.fused_post_norm_add(xl, hv, hl, av, al, eps as f64)?
+                }
+                _ => bail!("fused_post_norm_add: requires f32 Vulkan tensors"),
+            };
+            return Ok(from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            ));
         }
         let norm = h.rms_norm_last_dim(alpha, eps)?;
         self.add(&norm)
@@ -1546,6 +1584,55 @@ impl Tensor {
         }
         if kv_len == 0 {
             return Self::zeros((num_heads, head_dim), self.dtype(), self.device());
+        }
+        if self.device().is_vulkan() && self.dtype() == DType::F32 {
+            let (qs, ql) = self.storage_and_layout();
+            let (ks, kl) = k.storage_and_layout();
+            let (vs, vl) = v.storage_and_layout();
+            if let (Storage::Vulkan(qv), Storage::Vulkan(kv), Storage::Vulkan(vv)) =
+                (&*qs, &*ks, &*vs)
+            {
+                let k_strides = kl.stride();
+                let v_strides = vl.stride();
+                let kv_stride = *k_strides.first().unwrap_or(&0);
+                if k_strides.len() != 3
+                    || v_strides.len() != 3
+                    || k_strides[2] != 1
+                    || v_strides[2] != 1
+                    || k_strides[1] != head_dim
+                    || v_strides[1] != head_dim
+                    || v_strides[0] != kv_stride
+                    || kv_stride < kv_len * head_dim
+                {
+                    bail!(
+                        "fused_decode_attention: k/v must have contiguous rows \
+                         (strides (kv_stride, head_dim, 1)): k strides {k_strides:?}, \
+                         v strides {v_strides:?}"
+                    );
+                }
+                if head_dim > 512 {
+                    bail!("fused_decode_attention: head_dim {head_dim} exceeds the kernel limit of 512");
+                }
+                let out = qv.fused_decode_attention(
+                    ql,
+                    kv,
+                    kl,
+                    vv,
+                    vl,
+                    scale,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_len,
+                    kv_stride,
+                )?;
+                return Ok(from_storage(
+                    Storage::Vulkan(out),
+                    (num_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                ));
+            }
         }
         // Materialize the cache views (they may be strided) and expand the
         // KV heads to the query heads using the repeat_kv mapping.
@@ -1601,6 +1688,19 @@ impl Tensor {
         }
         if row >= max_len {
             bail!("kv_cache_append_rows: row {row} out of range for cache length {max_len}");
+        }
+        let (ks, kl) = self.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        let (dks, dkl) = dst_k.storage_and_layout();
+        let (dvs, dvl) = dst_v.storage_and_layout();
+        if let (
+            Storage::Vulkan(kx),
+            Storage::Vulkan(vx),
+            Storage::Vulkan(kdx),
+            Storage::Vulkan(vdx),
+        ) = (&*ks, &*vs, &*dks, &*dvs)
+        {
+            return kx.kv_cache_append_rows(kl, vx, vl, kdx, dkl, vdx, dvl, row);
         }
         let src_k = self.unsqueeze(1)?.contiguous()?;
         let src_v = v.unsqueeze(1)?.contiguous()?;

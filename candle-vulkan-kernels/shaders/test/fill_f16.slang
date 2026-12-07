@@ -7,7 +7,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     // The total number of possible 16-bit combinations is 65,536
     uint threadIdx = dispatchThreadID.x;
-    
+
     if (threadIdx >= 65536)
         return;
 

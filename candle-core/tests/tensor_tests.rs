@@ -2406,7 +2406,8 @@ test_device!(
     affine_matmul,
     affine_matmul_cpu,
     affine_matmul_gpu,
-    affine_matmul_metal
+    affine_matmul_metal,
+    affine_matmul_vulkan
 );
 
 fn kv_cache_append_rows(device: &Device) -> Result<()> {
@@ -2447,5 +2448,6 @@ test_device!(
     kv_cache_append_rows,
     kv_cache_append_rows_cpu,
     kv_cache_append_rows_gpu,
-    kv_cache_append_rows_metal
+    kv_cache_append_rows_metal,
+    kv_cache_append_rows_vulkan
 );

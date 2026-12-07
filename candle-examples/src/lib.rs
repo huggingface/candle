@@ -6,6 +6,7 @@ pub mod hub;
 pub mod imagenet;
 pub mod token_output_stream;
 pub mod wav;
+use candle::utils::{cuda_is_available, metal_is_available};
 use candle::{Device, Result, Tensor};
 
 pub fn device(cpu: bool) -> Result<Device> {
@@ -15,9 +16,25 @@ pub fn device(cpu: bool) -> Result<Device> {
     if let Ok(backend) = std::env::var("CANDLE_BACKEND") {
         return match backend.as_str() {
             "cpu" => Ok(Device::Cpu),
-            "cuda" => Device::new_cuda(0),
-            "metal" => Device::new_metal(0),
-            _ => candle::bail!("CANDLE_BACKEND must be one of: cpu, cuda, metal (got {backend:?})"),
+            "cuda" => {
+                println!("Running the example using the cuda backend");
+                Device::new_cuda(0)
+            }
+            "metal" => {
+                println!("Running the example using the metal backend");
+                Device::new_metal(0)
+            }
+            "vulkan" => {
+                println!("Running the example using the vulkan backend");
+                let ordinal = std::env::var("CANDLE_VULKAN_TEST_GPU")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                Device::new_vulkan(ordinal)
+            }
+            other => candle::bail!(
+                "CANDLE_BACKEND must be one of: cpu, cuda, metal, vulkan (got {other:?})"
+            ),
         };
     }
     if cuda_is_available() {
@@ -31,26 +48,11 @@ pub fn device(cpu: bool) -> Result<Device> {
                 "Running on CPU, to run on GPU(metal), build this example with `--features metal`"
             );
         }
-        "cuda" => {
-            println!("Running the example using the cuda backend");
-            Device::new_cuda(0)
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            println!("Running on CPU, to run on GPU, build this example with `--features cuda`");
         }
-        "metal" => {
-            println!("Running the example using the metal backend");
-            Device::new_metal(0)
-        }
-        "vulkan" => {
-            println!("Running the example using the vulkan backend");
-            let ordinal = std::env::var("CANDLE_VULKAN_TEST_GPU")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            Device::new_vulkan(ordinal)
-        }
-        other => candle::bail!(
-            "CANDLE_BACKEND environment variable must be set to one of: cpu, cuda, metal, \
-             vulkan (got {other:?})"
-        ),
+        Ok(Device::Cpu)
     }
 }
 

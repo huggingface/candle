@@ -987,6 +987,11 @@ impl Storage {
                     lhs.affine_matmul(rhs, bias, bmnk, lhs_layout, rhs_layout, bias_layout)?;
                 Ok(Self::Metal(storage))
             }
+            (Self::Vulkan(lhs), Self::Vulkan(rhs), Self::Vulkan(bias)) => {
+                let storage =
+                    lhs.affine_matmul(rhs, bias, bmnk, lhs_layout, rhs_layout, bias_layout)?;
+                Ok(Self::Vulkan(storage))
+            }
             (lhs, rhs, _) => Err(Error::DeviceMismatchBinaryOp {
                 lhs: lhs.device().location(),
                 rhs: rhs.device().location(),
