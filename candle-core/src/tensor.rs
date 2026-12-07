@@ -1585,7 +1585,11 @@ impl Tensor {
         if kv_len == 0 {
             return Self::zeros((num_heads, head_dim), self.dtype(), self.device());
         }
-        if self.device().is_vulkan() && self.dtype() == DType::F32 {
+        if self.device().is_vulkan()
+            && self.dtype() == DType::F32
+            && k.dtype() == DType::F16
+            && v.dtype() == DType::F16
+        {
             let (qs, ql) = self.storage_and_layout();
             let (ks, kl) = k.storage_and_layout();
             let (vs, vl) = v.storage_and_layout();
@@ -1635,15 +1639,23 @@ impl Tensor {
             }
         }
         // Materialize the cache views (they may be strided) and expand the
-        // KV heads to the query heads using the repeat_kv mapping.
+        // KV heads to the query heads using the repeat_kv mapping. Flatten
+        // to 2D for index_select: the Vulkan backend only supports 2D
+        // sources there.
         let k = k.contiguous()?;
         let v = v.contiguous()?;
         let kv_head_ids: Vec<u32> = (0..num_heads)
             .map(|h| (h * num_kv_heads / num_heads) as u32)
             .collect();
         let kv_head_ids = Self::new(kv_head_ids, k.device())?;
-        let k = k.index_select(&kv_head_ids, 0)?;
-        let v = v.index_select(&kv_head_ids, 0)?;
+        let k = k
+            .reshape((num_kv_heads, kv_len * head_dim))?
+            .index_select(&kv_head_ids, 0)?
+            .reshape((num_heads, kv_len, head_dim))?;
+        let v = v
+            .reshape((num_kv_heads, kv_len * head_dim))?
+            .index_select(&kv_head_ids, 0)?
+            .reshape((num_heads, kv_len, head_dim))?;
         let q = self.unsqueeze(1)?;
         let scores = q.matmul(&k.transpose(1, 2)?)?;
         let scores = (scale as f64 * scores)?;
@@ -1689,18 +1701,22 @@ impl Tensor {
         if row >= max_len {
             bail!("kv_cache_append_rows: row {row} out of range for cache length {max_len}");
         }
-        let (ks, kl) = self.storage_and_layout();
-        let (vs, vl) = v.storage_and_layout();
-        let (dks, dkl) = dst_k.storage_and_layout();
-        let (dvs, dvl) = dst_v.storage_and_layout();
-        if let (
-            Storage::Vulkan(kx),
-            Storage::Vulkan(vx),
-            Storage::Vulkan(kdx),
-            Storage::Vulkan(vdx),
-        ) = (&*ks, &*vs, &*dks, &*dvs)
         {
-            return kx.kv_cache_append_rows(kl, vx, vl, kdx, dkl, vdx, dvl, row);
+            let (ks, kl) = self.storage_and_layout();
+            let (vs, vl) = v.storage_and_layout();
+            let (dks, dkl) = dst_k.storage_and_layout();
+            let (dvs, dvl) = dst_v.storage_and_layout();
+            if dst_k.dtype() == DType::F16 && dst_v.dtype() == DType::F16 {
+                if let (
+                    Storage::Vulkan(kx),
+                    Storage::Vulkan(vx),
+                    Storage::Vulkan(kdx),
+                    Storage::Vulkan(vdx),
+                ) = (&*ks, &*vs, &*dks, &*dvs)
+                {
+                    return kx.kv_cache_append_rows(kl, vx, vl, kdx, dkl, vdx, dvl, row);
+                }
+            }
         }
         let src_k = self.unsqueeze(1)?.contiguous()?;
         let src_v = v.unsqueeze(1)?.contiguous()?;
@@ -1866,6 +1882,15 @@ impl Tensor {
             let storage = zeros.binary_impl::<crate::op::Add>(&bias.storage(), &out_l, &bias_l)?;
             return Ok(from_storage(storage, c_shape, op, false));
         }
+        let rhs_broadcast;
+        let rhs = if b_dims.len() == 2 && bsz > 1 {
+            // A rank-2 rhs is shared across the batch; materialize the
+            // broadcast so backend storage calls see a rank-3 rhs.
+            rhs_broadcast = rhs.broadcast_left(bsz)?;
+            &rhs_broadcast
+        } else {
+            rhs
+        };
         let storage = self.storage().affine_matmul(
             &rhs.storage(),
             &bias.storage(),
