@@ -435,6 +435,9 @@ impl candle::CustomOp1 for SoftmaxLastDim {
 }
 
 pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
+    if xs.elem_count() == 0 {
+        return Ok(xs.clone());
+    }
     xs.apply_op1_no_bwd(&SoftmaxLastDim)
 }
 
@@ -680,6 +683,9 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
             xs.shape(),
             alpha.shape()
         )
+    }
+    if xs.elem_count() == 0 {
+        return Ok(xs.clone());
     }
     xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
 }
@@ -940,6 +946,9 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
             alpha.shape(),
             beta.shape()
         )
+    }
+    if xs.elem_count() == 0 {
+        return Ok(xs.clone());
     }
     xs.apply_op3_no_bwd(alpha, beta, &LayerNorm { eps })
 }
