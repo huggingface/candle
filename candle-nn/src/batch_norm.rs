@@ -221,9 +221,14 @@ impl BatchNorm {
         let x = if self.remove_mean {
             // The mean is taken over dim 1 as this is the batch dim after the transpose(0, 1) above.
             let mean_x = x.mean_keepdim(1)?;
-            let updated_running_mean = ((self.running_mean.as_tensor() * (1.0 - self.momentum))?
+            // The running stats keep their own dtype, which can be F16/BF16, while the batch
+            // stats are computed in internal_dtype.
+            let running_mean = self.running_mean.as_tensor();
+            let updated_running_mean = ((running_mean.to_dtype(internal_dtype)?
+                * (1.0 - self.momentum))?
                 + (mean_x.flatten_all()? * self.momentum)?)?;
-            self.running_mean.set(&updated_running_mean)?;
+            self.running_mean
+                .set(&updated_running_mean.to_dtype(running_mean.dtype())?)?;
             x.broadcast_sub(&mean_x)?
         } else {
             x
@@ -234,8 +239,10 @@ impl BatchNorm {
             let batch_size = x.dim(1)? as f64;
             let running_var_weight = 1.0 - self.momentum;
             let norm_x_weight = self.momentum * batch_size / (batch_size - 1.0);
-            ((self.running_var.as_tensor() * running_var_weight)?
+            let running_var = self.running_var.as_tensor();
+            ((running_var.to_dtype(internal_dtype)? * running_var_weight)?
                 + (&norm_x.flatten_all()? * norm_x_weight)?)?
+                .to_dtype(running_var.dtype())?
         };
         self.running_var.set(&updated_running_var)?;
         let x = x
