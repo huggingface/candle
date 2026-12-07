@@ -16,6 +16,7 @@ exclude = [
     "candle-flash-attn-v3",
     "candle-kernels",
     "candle-metal-kernels",
+    "candle-vulkan-kernels",
     "candle-onnx",
 ]
 resolver = "2"
@@ -37,9 +38,9 @@ byteorder = "1.4.3"
 candle = { path = "./candle-core", package = "candle-core", version = "0.11.1" }
 candle-datasets = { path = "./candle-datasets", version = "0.11.1" }
 candle-flash-attn = { path = "./candle-flash-attn", version = "0.11.1" }
-candle-flash-attn-v3 = { path = "./candle-flash-attn-v3", version = "0.11.1" }
 candle-kernels = { path = "./candle-kernels", version = "0.11.1" }
 candle-metal-kernels = { path = "./candle-metal-kernels", version = "0.11.1" }
+candle-vulkan-kernels = { path = "./candle-vulkan-kernels", version = "0.11.1" }
 candle-nn = { path = "./candle-nn", version = "0.11.1" }
 candle-onnx = { path = "./candle-onnx", version = "0.11.1" }
 candle-transformers = { path = "./candle-transformers", version = "0.11.1" }
@@ -101,6 +102,7 @@ zip = { version = "9.1.3", default-features = false }
 zerocopy = "0.8"
 objc2-metal = { version = "0.3.1" }
 objc2-foundation = { version = "0.3.1" }
+vulkano = { git = "https://github.com/amejia1/vulkano.git", rev = "555445ab1f0019867e54ee91cc209f418a798537", default-features = false, features = ["macros"] }
 
 [profile.release-with-debug]
 inherits = "release"

@@ -111,10 +111,10 @@ pub enum CudaStorageSlice {
     F64(CudaSlice<f64>),
     F8E4M3(CudaSlice<microfloat::f8e4m3>),
     // Dummy types that store raw bytes
-    F6E2M3(CudaSlice<u8>),
-    F6E3M2(CudaSlice<u8>),
-    F4(CudaSlice<u8>),
-    F8E8M0(CudaSlice<u8>),
+    F6E2M3(CudaSlice<microfloat::f6e2m3fn>),
+    F6E3M2(CudaSlice<microfloat::f6e3m2fn>),
+    F4(CudaSlice<microfloat::f4e2m1fn>),
+    F8E8M0(CudaSlice<microfloat::f8e8m0fnu>),
 }
 
 struct Clone;

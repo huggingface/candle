@@ -300,10 +300,30 @@ impl Tensor {
                 let storage = match device {
                     Device::Cpu => {
                         let cpu_storage = match dtype {
-                            DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(data.to_vec()),
-                            DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(data.to_vec()),
-                            DType::F4 => crate::cpu_backend::CpuStorage::F4(data.to_vec()),
-                            DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(data.to_vec()),
+                            DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f6e2m3fn::from_bits)
+                                    .collect(),
+                            ),
+                            DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f6e3m2fn::from_bits)
+                                    .collect(),
+                            ),
+                            DType::F4 => crate::cpu_backend::CpuStorage::F4(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f4e2m1fn::from_bits)
+                                    .collect(),
+                            ),
+                            DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(
+                                data.iter()
+                                    .copied()
+                                    .map(microfloat::f8e8m0fnu::from_bits)
+                                    .collect(),
+                            ),
                             _ => unreachable!(),
                         };
                         Storage::Cpu(cpu_storage)
@@ -349,6 +369,16 @@ impl Tensor {
                     #[cfg(not(feature = "metal"))]
                     Device::Metal(_) => {
                         return Err(Error::Msg("Metal support not compiled".to_string()));
+                    }
+                    #[cfg(feature = "vulkan")]
+                    Device::Vulkan(device) => {
+                        let storage =
+                            crate::vulkan_backend::VulkanStorage::new(device, shape.len(), dtype)?;
+                        Storage::Vulkan(storage)
+                    }
+                    #[cfg(not(feature = "vulkan"))]
+                    Device::Vulkan(_) => {
+                        return Err(Error::Msg("Vulkan support not compiled".to_string()));
                     }
                 };
 
@@ -404,10 +434,30 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
     let storage = match device {
         Device::Cpu => {
             let cpu_storage = match dtype {
-                DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(data.to_vec()),
-                DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(data.to_vec()),
-                DType::F4 => crate::cpu_backend::CpuStorage::F4(data.to_vec()),
-                DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(data.to_vec()),
+                DType::F6E2M3 => crate::cpu_backend::CpuStorage::F6E2M3(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f6e2m3fn::from_bits)
+                        .collect(),
+                ),
+                DType::F6E3M2 => crate::cpu_backend::CpuStorage::F6E3M2(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f6e3m2fn::from_bits)
+                        .collect(),
+                ),
+                DType::F4 => crate::cpu_backend::CpuStorage::F4(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f4e2m1fn::from_bits)
+                        .collect(),
+                ),
+                DType::F8E8M0 => crate::cpu_backend::CpuStorage::F8E8M0(
+                    data.iter()
+                        .copied()
+                        .map(microfloat::f8e8m0fnu::from_bits)
+                        .collect(),
+                ),
                 _ => unreachable!(),
             };
             Storage::Cpu(cpu_storage)
@@ -449,6 +499,15 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
         #[cfg(not(feature = "metal"))]
         Device::Metal(_) => {
             return Err(Error::Msg("Metal support not compiled".to_string()));
+        }
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(device) => {
+            let storage = crate::vulkan_backend::VulkanStorage::new(device, shape.len(), dtype)?;
+            Storage::Vulkan(storage)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        Device::Vulkan(_) => {
+            return Err(Error::Msg("Vulkan support not compiled".to_string()));
         }
     };
 

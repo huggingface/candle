@@ -298,10 +298,14 @@ impl Tensor {
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&grad_arg)?;
 
-                        let grad_kernel = arg
-                            .transpose(0, 1)?
-                            .conv2d(&grad.transpose(0, 1)?, *padding, *dilation, *stride, 1)?
-                            .transpose(0, 1)?;
+                        let gk_mid = arg.transpose(0, 1)?.conv2d(
+                            &grad.transpose(0, 1)?,
+                            *padding,
+                            *dilation,
+                            *stride,
+                            1,
+                        )?;
+                        let grad_kernel = gk_mid.transpose(0, 1)?;
                         let sum_grad = grads.or_insert(kernel)?;
                         let (_, _, k0, k1) = kernel.dims4()?;
                         let (_, _, g_k0, g_k1) = grad_kernel.dims4()?;

@@ -32,10 +32,10 @@ pub enum CpuStorage {
     F64(Vec<f64>),
     F8E4M3(Vec<f8e4m3>),
     // Dummy types that store raw bytes
-    F6E2M3(Vec<u8>),
-    F6E3M2(Vec<u8>),
-    F4(Vec<u8>),
-    F8E8M0(Vec<u8>),
+    F6E2M3(Vec<microfloat::f6e2m3fn>),
+    F6E3M2(Vec<microfloat::f6e3m2fn>),
+    F4(Vec<microfloat::f4e2m1fn>),
+    F8E8M0(Vec<microfloat::f8e8m0fnu>),
 }
 
 #[derive(Debug, Clone)]
@@ -51,10 +51,10 @@ pub enum CpuStorageRef<'a> {
     F64(&'a [f64]),
     F8E4M3(&'a [f8e4m3]),
     // Dummy types that store raw bytes
-    F6E2M3(&'a [u8]),
-    F6E3M2(&'a [u8]),
-    F4(&'a [u8]),
-    F8E8M0(&'a [u8]),
+    F6E2M3(&'a [microfloat::f6e2m3fn]),
+    F6E3M2(&'a [microfloat::f6e3m2fn]),
+    F4(&'a [microfloat::f4e2m1fn]),
+    F8E8M0(&'a [microfloat::f8e8m0fnu]),
 }
 
 #[derive(Debug, Clone)]
@@ -1485,7 +1485,12 @@ impl Map2 for MatMul {
         } else {
             Parallelism::None
         };
-        let (b, m, n, k) = if b_skip == 0 && a_skip == m * k {
+        // Stacking the batches of lhs into one (b * m, k) matrix is only valid when the
+        // batch skip is exactly m row steps, i.e. position(r, ci) = r * lhs_rs + ci * lhs_cs
+        // for r in 0..b * m. A per-batch contiguous (m, k) block that is not row-major
+        // (e.g. lhs_rs < k) fails this even though a_skip == m * k, and must not be
+        // folded: the row strides would then not be uniform across the batch boundary.
+        let (b, m, n, k) = if b_skip == 0 && a_skip == m * lhs_rs {
             // A batch-invariant rhs lets the batches of lhs stack into the rows of a single
             // (b * m, k) matrix, which the destination already matches row for row.
             // a_skip and c_skip should be updated but step is always 0 so
@@ -2136,7 +2141,7 @@ impl BackendStorage for CpuStorage {
                 let data = unary_map(storage, layout, |v| v);
                 Ok(Self::F64(data))
             }
-            // Conversions to F8E4M3
+            // Conversions to f8e4m3
             (Self::U8(storage), DType::F8E4M3) => {
                 let data = unary_map(storage, layout, |v| f8e4m3::from_f32(v as f32));
                 Ok(Self::F8E4M3(data))
@@ -2169,7 +2174,7 @@ impl BackendStorage for CpuStorage {
                 let data = unary_map(storage, layout, |v| v);
                 Ok(Self::F8E4M3(data))
             }
-            // Conversions from F8E4M3
+            // Conversions from f8e4m3
             (Self::F8E4M3(storage), DType::U8) => {
                 let data = unary_map(storage, layout, |v| v.to_f32() as u8);
                 Ok(Self::U8(data))
