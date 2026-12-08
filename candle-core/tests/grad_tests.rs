@@ -584,6 +584,60 @@ fn index_select_strided_ids_grad(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn unfold_grad(device: &Device) -> Result<()> {
+    // Non-overlapping windows on a non-last dim: each input element is used once,
+    // but the window elements end up on the last dim of the output.
+    let x = Var::new(
+        &[[0f32, 0., 0.], [0., 0., 0.], [0., 0., 0.], [0., 0., 0.]],
+        device,
+    )?;
+    let w = Tensor::arange(0f32, 12., device)?.reshape((2, 3, 2))?;
+    let y = x.unfold(0, 2, 2)?;
+    let grads = y.mul(&w)?.sum_all()?.backward()?;
+    let grad_x = grads.get(&x).context("no grad for x")?;
+    assert_eq!(
+        grad_x.to_vec2::<f32>()?,
+        [[0., 2., 4.], [1., 3., 5.], [6., 8., 10.], [7., 9., 11.]]
+    );
+
+    // Overlapping windows accumulate.
+    let x = Var::new(&[1f32, 2., 3., 4.], device)?;
+    let grads = x.unfold(0, 2, 1)?.sum_all()?.backward()?;
+    let grad_x = grads.get(&x).context("no grad for x")?;
+    assert_eq!(grad_x.to_vec1::<f32>()?, [1., 2., 2., 1.]);
+
+    // Gaps between windows and the trailing remainder get a zero gradient.
+    let x = Var::new(&[1f32, 2., 3., 4., 5., 6., 7.], device)?;
+    let grads = x.unfold(0, 2, 3)?.sum_all()?.backward()?;
+    let grad_x = grads.get(&x).context("no grad for x")?;
+    assert_eq!(grad_x.to_vec1::<f32>()?, [1., 1., 0., 1., 1., 0., 0.]);
+
+    // Compare against the same windows built from narrow + cat on a 3d tensor.
+    for (dim, size, step) in [(0, 2, 1), (1, 2, 1), (1, 3, 2), (1, 2, 3), (2, 3, 1)] {
+        let x = Var::from_tensor(&Tensor::arange(0f32, 60., device)?.reshape((3, 5, 4))?)?;
+        let y = x.unfold(dim, size, step)?;
+        let n_windows = y.dim(dim)?;
+        let windows = (0..n_windows)
+            .map(|i| x.narrow(dim, i * step, size)?.unsqueeze(dim))
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let mut perm: Vec<usize> = (0..4).filter(|&d| d != dim + 1).collect();
+        perm.push(dim + 1);
+        let y_ref = Tensor::cat(&windows, dim)?.permute(perm)?;
+        assert_eq!(y.dims(), y_ref.dims());
+        let w = Tensor::arange(0f32, y.elem_count() as f32, device)?.reshape(y.dims())?;
+        let grads = y.mul(&w)?.sum_all()?.backward()?;
+        let grads_ref = y_ref.mul(&w)?.sum_all()?.backward()?;
+        let grad_x = grads.get(&x).context("no grad for x")?;
+        let grad_ref = grads_ref.get(&x).context("no grad for x")?;
+        assert_eq!(
+            grad_x.to_vec3::<f32>()?,
+            grad_ref.to_vec3::<f32>()?,
+            "dim {dim} size {size} step {step}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_flip_backprop() -> Result<()> {
     let device = &Device::Cpu;
@@ -658,4 +712,10 @@ test_device!(
     index_select_strided_ids_grad_cpu,
     index_select_strided_ids_grad_gpu,
     index_select_strided_ids_grad_metal
+);
+test_device!(
+    unfold_grad,
+    unfold_grad_cpu,
+    unfold_grad_gpu,
+    unfold_grad_metal
 );

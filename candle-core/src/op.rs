@@ -167,6 +167,12 @@ pub enum Op {
     Narrow(Tensor, usize, usize, usize),
     SliceScatter0(Tensor, Tensor, usize),
     Reshape(Tensor),
+    Unfold {
+        arg: Tensor,
+        dim: usize,
+        size: usize,
+        step: usize,
+    },
     ToDevice(Tensor),
     Transpose(Tensor, usize, usize),
     Permute(Tensor, Vec<usize>),

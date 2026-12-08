@@ -116,6 +116,7 @@ impl Tensor {
                     | Op::Unary(_node, UnaryOp::Round)
                     | Op::Unary(_node, UnaryOp::Sign) => nodes,
                     Op::Reshape(node)
+                    | Op::Unfold { arg: node, .. }
                     | Op::UpsampleNearest1D { arg: node, .. }
                     | Op::UpsampleNearest2D { arg: node, .. }
                     | Op::UpsampleBilinear2D { arg: node, .. }
@@ -605,6 +606,40 @@ impl Tensor {
                         let arg_grad = grad.reshape(arg.dims())?;
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&arg_grad)?
+                    }
+                    Op::Unfold {
+                        arg,
+                        dim,
+                        size,
+                        step,
+                    } => {
+                        let sum_grad = grads.or_insert(arg)?;
+                        if grad.elem_count() == 0 {
+                            // No window element maps back to the input.
+                        } else if arg.rank() == 0 {
+                            // A scalar unfolds into a tensor of shape (size,) with size at most 1.
+                            *sum_grad = sum_grad.add(&grad.sum_all()?)?;
+                        } else {
+                            // grad has shape (.., n_windows, .., size) with the window dim at
+                            // `dim` and the window elements last. Move the window elements next
+                            // to the window dim, flatten both, then scatter-add each element
+                            // back to its source position. Overlapping windows accumulate and
+                            // positions not covered by any window get a zero gradient.
+                            let (dim, size, step) = (*dim, *size, *step);
+                            let rank = arg.rank();
+                            let n_windows = grad.dim(dim)?;
+                            let mut perm: Vec<usize> = (0..=dim).collect();
+                            perm.push(rank);
+                            perm.extend(dim + 1..rank);
+                            let mut src_dims = arg.dims().to_vec();
+                            src_dims[dim] = n_windows * size;
+                            let src = grad.permute(perm)?.contiguous()?.reshape(src_dims)?;
+                            let ids: Vec<u32> = (0..n_windows)
+                                .flat_map(|w| (0..size).map(move |k| (w * step + k) as u32))
+                                .collect();
+                            let ids = Tensor::new(ids.as_slice(), grad.device())?;
+                            *sum_grad = sum_grad.index_add(&ids, &src, dim)?;
+                        }
                     }
                     Op::Unary(_, UnaryOp::Ceil) => Err(Error::BackwardNotSupported { op: "ceil" })?,
                     Op::Unary(arg, UnaryOp::Gelu) => {
