@@ -380,6 +380,11 @@ pub fn init_global_threadpool() {
 }
 
 fn default_num_threads() -> usize {
+    static NUM_THREADS: OnceLock<usize> = OnceLock::new();
+    *NUM_THREADS.get_or_init(detect_default_num_threads)
+}
+
+fn detect_default_num_threads() -> usize {
     let physical = {
         #[cfg(target_os = "macos")]
         {
@@ -401,14 +406,11 @@ fn default_num_threads() -> usize {
 }
 
 fn rayon_num_threads() -> usize {
-    static NUM_THREADS: OnceLock<usize> = OnceLock::new();
-    *NUM_THREADS.get_or_init(|| {
-        std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|s| usize::from_str(&s).ok())
-            .filter(|nt| nt > &0)
-            .unwrap_or_else(default_num_threads)
-    })
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|s| usize::from_str(&s).ok())
+        .filter(|nt| nt > &0)
+        .unwrap_or_else(default_num_threads)
 }
 
 fn candle_num_threads() -> usize {
