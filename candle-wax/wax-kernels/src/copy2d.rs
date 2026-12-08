@@ -71,6 +71,6 @@ pub fn dtype_for_width(width: usize) -> Option<&'static str> {
 
 /// Elements processed per threadgroup.
 /// Snap to predetermined grid [32, 64, 128, 256] to cap module cache growth.
-fn block(length: usize) -> usize {
+pub fn block(length: usize) -> usize {
     length.clamp(32, 256).next_power_of_two()
 }
