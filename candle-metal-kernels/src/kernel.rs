@@ -196,12 +196,24 @@ pub fn load_pipeline_from_metallib(
     metallib: &[u8],
     entry: &str,
 ) -> Result<ComputePipeline, MetalKernelError> {
+    load_pipeline_from_metallib_with_constants(device, metallib, entry, &[])
+}
+
+/// [`load_pipeline_from_metallib`], specialising with metal function constants.
+pub fn load_pipeline_from_metallib_with_constants(
+    device: &Device,
+    metallib: &[u8],
+    entry: &str,
+    constants: &[(u16, crate::Value)],
+) -> Result<ComputePipeline, MetalKernelError> {
     let data = dispatch2::DispatchData::from_bytes(metallib);
     let raw = device
         .as_ref()
         .newLibraryWithData_error(&data)
         .map_err(|e| MetalKernelError::LoadLibraryError(format!("metallib load: {e}")))?;
-    let func = crate::metal::Library::new(raw).get_function(entry, None)?;
+    let values = (!constants.is_empty())
+        .then(|| ConstantValues::new(constants.iter().map(|&(i, v)| (i as usize, v)).collect()));
+    let func = crate::Library::new(raw).get_function(entry, values.as_ref())?;
     device.new_compute_pipeline_state_with_function(&func)
 }
 
