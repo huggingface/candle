@@ -158,6 +158,10 @@ name = "colpali"
 required-features = ["pdf2image"]
 
 [[example]]
+name = "cohere-transcribe"
+required-features = ["symphonia", "rubato"]
+
+[[example]]
 name = "voxtral"
 required-features = ["symphonia", "tekken", "rubato"]
 
