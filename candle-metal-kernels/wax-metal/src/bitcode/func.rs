@@ -21,6 +21,8 @@ const FUNC_CODE_DECLAREBLOCKS: u32 = 1;
 const FUNC_CODE_INST_BINOP: u32 = 2;
 const FUNC_CODE_INST_CAST: u32 = 3;
 const FUNC_CODE_INST_SELECT: u32 = 5;
+/// The condition may be `<N x i1>`; `FUNC_CODE_INST_SELECT` forces it to `i1`.
+const FUNC_CODE_INST_VSELECT: u32 = 29;
 const FUNC_CODE_INST_EXTRACTELT: u32 = 6;
 const FUNC_CODE_INST_INSERTELT: u32 = 7;
 const FUNC_CODE_INST_RET: u32 = 10;
@@ -166,6 +168,7 @@ pub(crate) enum Inst {
         cond: Val,
         t: Val,
         f: Val,
+        vector_cond: bool,
     },
     ExtractElt {
         vec: Val,
@@ -239,9 +242,17 @@ impl Inst {
                 FUNC_CODE_INST_CMP2,
                 vec![e.rel(lhs), e.rel(rhs), *pred as u64],
             ),
-            // True, false, THEN the condition.
-            Inst::Select { cond, t, f } => {
-                (FUNC_CODE_INST_SELECT, vec![e.rel(t), e.rel(f), e.rel(cond)])
+            Inst::Select {
+                cond,
+                t,
+                f,
+                vector_cond,
+            } => {
+                let code = match vector_cond {
+                    true => FUNC_CODE_INST_VSELECT,
+                    false => FUNC_CODE_INST_SELECT,
+                };
+                (code, vec![e.rel(t), e.rel(f), e.rel(cond)])
             }
             Inst::ExtractElt { vec, idx } => {
                 (FUNC_CODE_INST_EXTRACTELT, vec![e.rel(vec), e.rel(idx)])
@@ -807,17 +818,18 @@ mod tests {
         let t = table();
         let e = env(&t);
         let (c, x, y) = (Val::Arg(0), Val::Arg(1), Val::Arg(2));
+        let sel = |vector_cond| Inst::Select {
+            cond: c.clone(),
+            t: x.clone(),
+            f: y.clone(),
+            vector_cond,
+        };
+        let operands = vec![e.rel(&x), e.rel(&y), e.rel(&c)];
         assert_eq!(
-            ops(
-                Inst::Select {
-                    cond: c.clone(),
-                    t: x.clone(),
-                    f: y.clone()
-                },
-                &e
-            ),
-            vec![e.rel(&x), e.rel(&y), e.rel(&c)]
+            sel(false).record(&e),
+            (FUNC_CODE_INST_SELECT, operands.clone())
         );
+        assert_eq!(sel(true).record(&e), (FUNC_CODE_INST_VSELECT, operands));
     }
 
     #[test]

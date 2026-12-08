@@ -111,10 +111,22 @@ impl ToBitcode for llvm::FCmpOp {
 #[op_interface_impl]
 impl ToBitcode for llvm::SelectOp {
     fn to_bitcode(&self, lx: &mut LowerCx<'_, '_>) -> Result<Option<Val>, Unsupported> {
+        let vector_cond = {
+            use pliron::op::Op;
+            use pliron::r#type::Typed;
+            let ctx = lx.ctx();
+            let v = self.get_operation().deref(ctx).get_operand(0);
+            crate::wax_to_air::vec_elem_ty(ctx, v.get_type(ctx)).is_some()
+        };
         let cond = lx.opd(0)?;
         let t = lx.opd(1)?;
         let f = lx.opd(2)?;
-        Ok(lx.body.push(Inst::Select { cond, t, f }))
+        Ok(lx.body.push(Inst::Select {
+            cond,
+            t,
+            f,
+            vector_cond,
+        }))
     }
 }
 
