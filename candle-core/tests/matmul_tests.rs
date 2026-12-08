@@ -249,6 +249,216 @@ fn mm_layout(device: &Device) -> Result<()> {
     Ok(())
 }
 
+// https://github.com/huggingface/candle/issues/2373
+fn matmul_padded_leading_dim(device: &Device) -> Result<()> {
+    // Exact SAM MaskDecoder reproducer: [64, 7, 256] -> i((.., idx, ..)) produces
+    // Layout { shape: [64, 256], stride: [1792, 1], start_offset: idx * 256 }.
+    // Includes both idx = 1 (issue repro) and idx = 6 (very last slice at allocation boundary).
+    let src = Tensor::rand(-1f32, 1f32, (64, 7, 256), device)?;
+    let w = Tensor::rand(-1f32, 1f32, (256, 256), device)?.t()?;
+    for idx in [0usize, 1, 6] {
+        let slice = src.i((.., idx, ..))?;
+        assert_eq!(slice.dims(), &[64, 256]);
+        assert_eq!(slice.stride(), &[1792, 1]);
+        assert_eq!(slice.layout().start_offset(), idx * 256);
+        assert!(!slice.is_contiguous());
+
+        let got = slice.matmul(&w)?;
+        let expected = slice.contiguous()?.matmul(&w)?;
+        let diff = (&got - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            diff < 1e-4,
+            "SAM repro idx={idx} max diff {diff} exceeds tolerance"
+        );
+    }
+
+    // Both lhs and rhs with padded leading dims, plus transposed (OP_T) padded views and non-zero offsets.
+    let a_full = Tensor::rand(-1f32, 1f32, (8, 13), device)?;
+    let b_full = Tensor::rand(-1f32, 1f32, (9, 11), device)?;
+    // OP_N x OP_N (padded row strides)
+    let a_nn = a_full.narrow(1, 3, 5)?; // shape [8, 5], stride [13, 1], offset 3
+    let b_nn = b_full.narrow(0, 2, 5)?.narrow(1, 4, 6)?; // shape [5, 6], stride [11, 1], offset 26
+
+    // OP_T x OP_N (padded col stride on lhs)
+    let a_tn = Tensor::rand(-1f32, 1f32, (5, 14), device)?
+        .narrow(1, 4, 8)?
+        .t()?; // shape [8, 5], stride [1, 14], offset 4
+
+    // OP_N x OP_T (padded col stride on rhs)
+    let b_nt = Tensor::rand(-1f32, 1f32, (6, 12), device)?
+        .narrow(1, 5, 5)?
+        .t()?; // shape [5, 6], stride [1, 12], offset 5
+    for (name, lhs, rhs) in [
+        ("nn", &a_nn, &b_nn),
+        ("tn", &a_tn, &b_nn),
+        ("nt", &a_nn, &b_nt),
+        ("tt", &a_tn, &b_nt),
+    ] {
+        assert!(!lhs.is_contiguous() || !rhs.is_contiguous());
+        let got = lhs.matmul(rhs)?;
+        let expected = lhs.contiguous()?.matmul(&rhs.contiguous()?)?;
+        let diff = (&got - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-4, "{name}: max diff {diff}");
+    }
+
+    // 3D and 4D batched padded layouts with non-zero offsets.
+    let a3 = Tensor::rand(-1f32, 1f32, (4, 6, 10), device)?.narrow(2, 3, 5)?;
+    let b3 = Tensor::rand(-1f32, 1f32, (4, 5, 9), device)?.narrow(2, 2, 4)?;
+    let diff3 = (a3.matmul(&b3)? - a3.contiguous()?.matmul(&b3.contiguous()?)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(diff3 < 1e-4, "3D padded diff {diff3}");
+
+    let a4 = Tensor::rand(-1f32, 1f32, (2, 3, 6, 10), device)?.narrow(3, 4, 5)?;
+    let b4 = Tensor::rand(-1f32, 1f32, (2, 3, 5, 9), device)?.narrow(3, 3, 4)?;
+    let diff4 = (a4.matmul(&b4)? - a4.contiguous()?.matmul(&b4.contiguous()?)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(diff4 < 1e-4, "4D padded diff {diff4}");
+
+    // Singleton dimensions (m=1, n=1, k=1) with padded strides and non-zero offsets.
+    // m=1, padded stride on outer dim:
+    let s_m1 = Tensor::rand(-1f32, 1f32, (5, 9), device)?
+        .narrow(0, 3, 1)?
+        .narrow(1, 2, 4)?; // [1, 4], stride [9, 1]
+    let s_b = Tensor::rand(-1f32, 1f32, (4, 7), device)?.narrow(1, 1, 3)?; // [4, 3], stride [7, 1]
+    assert!(
+        (s_m1.matmul(&s_b)? - s_m1.contiguous()?.matmul(&s_b.contiguous()?)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            < 1e-4
+    );
+
+    // n=1, padded stride along k:
+    let s_n1 = Tensor::rand(-1f32, 1f32, (4, 7), device)?.narrow(1, 5, 1)?; // [4, 1], stride [7, 1]
+    let s_a = Tensor::rand(-1f32, 1f32, (6, 9), device)?.narrow(1, 3, 4)?; // [6, 4], stride [9, 1]
+    assert!(
+        (s_a.matmul(&s_n1)? - s_a.contiguous()?.matmul(&s_n1.contiguous()?)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            < 1e-4
+    );
+
+    // k=1, padded strides on both lhs [6, 1] and rhs [1, 5] (including transposed strided row):
+    let s_k1_a = Tensor::rand(-1f32, 1f32, (6, 5), device)?.narrow(1, 4, 1)?; // [6, 1], stride [5, 1]
+    let s_k1_b = Tensor::rand(-1f32, 1f32, (5, 7), device)?
+        .t()?
+        .narrow(0, 6, 1)?; // [1, 5], stride [1, 7]
+    assert!(
+        (s_k1_a.matmul(&s_k1_b)? - s_k1_a.contiguous()?.matmul(&s_k1_b.contiguous()?)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            < 1e-4
+    );
+
+    Ok(())
+}
+
+fn matmul_padded_leading_dim_dtypes(device: &Device) -> Result<()> {
+    let base_a = Tensor::rand(-1f32, 1f32, (16, 7, 32), device)?;
+    let base_b = Tensor::rand(-1f32, 1f32, (32, 48), device)?;
+
+    let mut dtypes: Vec<(DType, f32)> =
+        vec![(DType::F32, 1e-4), (DType::F16, 5e-2), (DType::F64, 1e-10)];
+    if device.supports_bf16() {
+        dtypes.push((DType::BF16, 1e-1));
+    }
+
+    for (dtype, tol) in dtypes {
+        // Test the very last slice (idx=6) right against the end of the allocation!
+        let lhs = base_a.to_dtype(dtype)?.i((.., 6, ..))?;
+        let rhs = base_b.to_dtype(dtype)?.narrow(1, 16, 24)?;
+        assert_eq!(lhs.dims(), &[16, 32]);
+        assert_eq!(lhs.stride(), &[224, 1]);
+        assert_eq!(rhs.dims(), &[32, 24]);
+        assert_eq!(rhs.stride(), &[48, 1]);
+
+        let got = lhs.matmul(&rhs)?;
+        assert_eq!(got.dtype(), dtype);
+        let expected = lhs.contiguous()?.matmul(&rhs.contiguous()?)?;
+        let diff = (got.to_dtype(DType::F32)? - expected.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < tol,
+            "{dtype:?} padded matmul max diff {diff} >= {tol}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn matmul_cuda_rejects_overlapping_and_unrepresentable_layouts() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let rhs = Tensor::ones((4, 4), DType::F32, &dev)?;
+
+    // Intra-matrix overlapping strides: shape [7, 4], stride [2, 1] -> stride 2 < k=4.
+    let overlap_src = Tensor::arange(0f32, 16f32, &dev)?;
+    let overlap = overlap_src.unfold(0, 4, 2)?;
+    assert_eq!(overlap.dims(), &[7, 4]);
+    assert_eq!(overlap.stride(), &[2, 1]);
+    assert!(overlap.matmul(&rhs).is_err());
+
+    // Intra-matrix broadcast (stride 0 along a non-singleton matrix dim).
+    let bcast_row = Tensor::ones((1, 4), DType::F32, &dev)?.broadcast_as((4, 4))?;
+    assert_eq!(bcast_row.stride(), &[0, 1]);
+    assert!(bcast_row.matmul(&rhs).is_err());
+
+    let bcast_col = Tensor::ones((4, 1), DType::F32, &dev)?.broadcast_as((4, 4))?;
+    assert_eq!(bcast_col.stride(), &[1, 0]);
+    assert!(bcast_col.matmul(&rhs).is_err());
+
+    // Intra-matrix broadcast on singleton-col rhs: shape [4, 1], stride [0, 1].
+    let bcast_k = Tensor::ones((1, 1), DType::F32, &dev)?.broadcast_as((4, 1))?;
+    assert_eq!(bcast_k.stride(), &[0, 1]);
+    assert!(rhs.matmul(&bcast_k).is_err());
+
+    // Non-uniform 4D batch strides (narrow along inner batch dim).
+    let bad_4d = Tensor::ones((4, 6, 4, 4), DType::F32, &dev)?.narrow(1, 0, 3)?;
+    let rhs_4d = Tensor::ones((4, 3, 4, 4), DType::F32, &dev)?;
+    assert!(bad_4d.matmul(&rhs_4d).is_err());
+
+    // Stride > 1 on both matrix dims (unrepresentable in cuBLAS).
+    let strided_2d = Tensor::arange(0f32, 64f32, &dev)?
+        .reshape((8, 8))?
+        .unfold(1, 2, 2)? // [8, 4, 2], stride [8, 2, 1]
+        .i((..4, .., 0))?; // [4, 4], stride [8, 2] -> both strides > 1!
+    assert_eq!(strided_2d.dims(), &[4, 4]);
+    assert_eq!(strided_2d.stride(), &[8, 2]);
+    assert!(strided_2d.matmul(&rhs).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn matmul_padded_leading_dim_cpu() -> Result<()> {
+    matmul_padded_leading_dim(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn matmul_padded_leading_dim_gpu() -> Result<()> {
+    matmul_padded_leading_dim(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn matmul_padded_leading_dim_dtypes_cpu() -> Result<()> {
+    matmul_padded_leading_dim_dtypes(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn matmul_padded_leading_dim_dtypes_gpu() -> Result<()> {
+    matmul_padded_leading_dim_dtypes(&Device::new_cuda(0)?)
+}
+
 test_device!(matmul, matmul_cpu, matmul_gpu, matmul_metal);
 test_device!(
     matmul_bf16,
