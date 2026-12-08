@@ -72,21 +72,23 @@ impl Default for FunctionConstantValues {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Value {
     USize(usize),
     Bool(bool),
     F32(f32),
     U16(u16),
+    I32(i32),
 }
 
 impl std::hash::Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
-            Value::F32(v) => v.to_bits().hash(state),
             Value::USize(v) => v.hash(state),
-            Value::U16(v) => v.hash(state),
             Value::Bool(v) => v.hash(state),
+            Value::F32(v) => v.to_bits().hash(state),
+            Value::U16(v) => v.hash(state),
+            Value::I32(v) => v.hash(state),
         }
     }
 }
@@ -97,9 +99,10 @@ impl Value {
             // usize is usually u64 aka ulong, but can be u32 on 32-bit systems.
             // https://developer.apple.com/documentation/objectivec/nsuinteger
             Value::USize(_) => MTLDataType::ULong,
+            Value::Bool(_) => MTLDataType::Bool,
             Value::F32(_) => MTLDataType::Float,
             Value::U16(_) => MTLDataType::UShort,
-            Value::Bool(_) => MTLDataType::Bool,
+            Value::I32(_) => MTLDataType::Int,
         }
     }
 }
@@ -123,13 +126,16 @@ impl ConstantValues {
                 Value::USize(v) => {
                     f.set_constant_value_at_index(v, ty, *index);
                 }
+                Value::Bool(v) => {
+                    f.set_constant_value_at_index(v, ty, *index);
+                }
                 Value::F32(v) => {
                     f.set_constant_value_at_index(v, ty, *index);
                 }
                 Value::U16(v) => {
                     f.set_constant_value_at_index(v, ty, *index);
                 }
-                Value::Bool(v) => {
+                Value::I32(v) => {
                     f.set_constant_value_at_index(v, ty, *index);
                 }
             }
