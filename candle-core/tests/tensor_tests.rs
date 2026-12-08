@@ -2285,3 +2285,396 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+fn zero_sized_elementwise_and_cmp(device: &Device) -> Result<()> {
+    // Reproducer from #2327 across supported dtypes.
+    let mut dtypes = vec![
+        DType::U8,
+        DType::U32,
+        DType::I64,
+        DType::F16,
+        DType::F32,
+        DType::F64,
+    ];
+    if device.supports_bf16() {
+        dtypes.push(DType::BF16);
+    }
+    for dtype in dtypes {
+        let a = Tensor::zeros((2, 1, 1, 0), dtype, device)?;
+        let b = Tensor::zeros((2, 1, 1, 0), dtype, device)?;
+        for c in [
+            a.eq(&b)?,
+            a.ne(&b)?,
+            a.lt(&b)?,
+            a.le(&b)?,
+            a.gt(&b)?,
+            a.ge(&b)?,
+        ] {
+            assert_eq!(c.dims(), &[2, 1, 1, 0]);
+            assert_eq!(c.dtype(), DType::U8);
+            assert_eq!(c.device().location(), device.location());
+            assert_eq!(c.flatten_all()?.to_vec1::<u8>()?, Vec::<u8>::new());
+        }
+        let added = (&a + &b)?;
+        assert_eq!(added.dims(), &[2, 1, 1, 0]);
+        assert_eq!(added.dtype(), dtype);
+    }
+
+    // Non-contiguous zero-sized views on unary, binary, affine, powf, elu, to_dtype.
+    let nc = Tensor::zeros((2, 3, 4), DType::F32, device)?
+        .transpose(1, 2)?
+        .narrow(1, 0, 0)?;
+    assert!(!nc.is_contiguous());
+    assert_eq!(nc.dims(), &[2, 0, 3]);
+    assert_eq!(nc.eq(&nc)?.dims(), &[2, 0, 3]);
+    assert_eq!((&nc + &nc)?.dims(), &[2, 0, 3]);
+    assert_eq!(nc.affine(2.0, 1.0)?.dims(), &[2, 0, 3]);
+    assert_eq!(nc.relu()?.dims(), &[2, 0, 3]);
+    assert_eq!(nc.powf(2.0)?.dims(), &[2, 0, 3]);
+    assert_eq!(nc.elu(1.0)?.dims(), &[2, 0, 3]);
+    let cast = nc.to_dtype(DType::F16)?;
+    assert_eq!(cast.dims(), &[2, 0, 3]);
+    assert_eq!(cast.dtype(), DType::F16);
+
+    // Empty narrow positioned at the very end of a non-empty buffer (start_offset == storage len).
+    let at_end = Tensor::zeros((4, 3), DType::F32, device)?.narrow(0, 4, 0)?;
+    assert_eq!(at_end.layout().start_offset(), 12);
+    assert_eq!(at_end.eq(&at_end)?.dims(), &[0, 3]);
+    assert_eq!(at_end.to_dtype(DType::F16)?.dims(), &[0, 3]);
+
+    // const_set via ones / full, plus rand / randn on empty shapes.
+    let ones = Tensor::ones((2, 0), DType::F32, device)?;
+    assert_eq!(ones.dims(), &[2, 0]);
+    assert_eq!(ones.flatten_all()?.to_vec1::<f32>()?, Vec::<f32>::new());
+    let full = Tensor::full(3.5f32, (0, 3), device)?;
+    assert_eq!(full.dims(), &[0, 3]);
+    assert_eq!(Tensor::rand(0f32, 1f32, (2, 0), device)?.dims(), &[2, 0]);
+    assert_eq!(Tensor::rand(-1f32, 1f32, (2, 0), device)?.dims(), &[2, 0]);
+    assert_eq!(Tensor::randn(0f32, 1f32, (2, 0), device)?.dims(), &[2, 0]);
+
+    // where_cond on empty tensors.
+    let cond = Tensor::zeros((2, 0), DType::U8, device)?;
+    let on_true = Tensor::zeros((2, 0), DType::F32, device)?;
+    let on_false = Tensor::zeros((2, 0), DType::F32, device)?;
+    let w = cond.where_cond(&on_true, &on_false)?;
+    assert_eq!(w.dims(), &[2, 0]);
+    assert_eq!(w.dtype(), DType::F32);
+
+    Ok(())
+}
+
+fn zero_sized_reduce(device: &Device) -> Result<()> {
+    // Empty output from reducing a non-empty dim (previously panicked with 0 / 0 on CUDA).
+    let empty_small = Tensor::zeros((0, 4), DType::F32, device)?;
+    let s1 = empty_small.sum(1)?;
+    assert_eq!(s1.dims(), &[0]);
+    assert_eq!(s1.to_vec1::<f32>()?, Vec::<f32>::new());
+
+    // Large reduced dim (> 32) exercises the non-small fast_sum path on CUDA.
+    let empty_large = Tensor::zeros((0, 64), DType::F32, device)?;
+    let s2 = empty_large.sum(1)?;
+    assert_eq!(s2.dims(), &[0]);
+    assert_eq!(s2.to_vec1::<f32>()?, Vec::<f32>::new());
+
+    // Both kept and reduced dims are zero.
+    let both_empty = Tensor::zeros((0, 0), DType::F32, device)?;
+    assert_eq!(both_empty.sum(1)?.dims(), &[0]);
+
+    // Non-empty output from reducing a zero-sized dim must produce zeros (CPU parity).
+    let empty_reduced = Tensor::zeros((2, 0), DType::F32, device)?;
+    let s3 = empty_reduced.sum(1)?;
+    assert_eq!(s3.dims(), &[2]);
+    assert_eq!(s3.to_vec1::<f32>()?, &[0.0f32, 0.0]);
+
+    // sum_all over empty tensor produces rank-0 scalar 0.0.
+    let s_all = empty_small.sum_all()?;
+    assert_eq!(s_all.dims(), &[] as &[usize]);
+    assert_eq!(s_all.to_scalar::<f32>()?, 0.0);
+
+    // Min/Max/ArgMin/ArgMax on empty inputs must return EmptyTensor error (CPU parity).
+    for empty in [&empty_small, &empty_reduced] {
+        assert!(empty.min(1).is_err());
+        assert!(empty.max(1).is_err());
+        assert!(empty.argmin(1).is_err());
+        assert!(empty.argmax(1).is_err());
+    }
+
+    Ok(())
+}
+
+fn zero_sized_indexing(device: &Device) -> Result<()> {
+    // index_select with empty ids.
+    let src = Tensor::arange(0f32, 12f32, device)?.reshape((4, 3))?;
+    let empty_ids = Tensor::zeros((0,), DType::U32, device)?;
+    let out = src.index_select(&empty_ids, 0)?;
+    assert_eq!(out.dims(), &[0, 3]);
+
+    // index_select with empty outer dim and non-empty ids.
+    let empty_src = Tensor::zeros((0, 4), DType::F32, device)?;
+    let ids = Tensor::new(&[0u32, 2], device)?;
+    let out = empty_src.index_select(&ids, 1)?;
+    assert_eq!(out.dims(), &[0, 2]);
+
+    // gather with empty ids / empty outer dim.
+    let empty_g = Tensor::zeros((2, 0), DType::F32, device)?;
+    let empty_g_ids = Tensor::zeros((2, 0), DType::U32, device)?;
+    assert_eq!(empty_g.gather(&empty_g_ids, 1)?.dims(), &[2, 0]);
+    let empty_g2 = Tensor::zeros((0, 4), DType::F32, device)?;
+    let empty_g2_ids = Tensor::zeros((0, 2), DType::U32, device)?;
+    assert_eq!(empty_g2.gather(&empty_g2_ids, 1)?.dims(), &[0, 2]);
+
+    // index_add: non-empty dst with empty ids/src is a no-op preserving dst values.
+    let dst = Tensor::new(&[[1f32, 2., 3., 4.], [5., 6., 7., 8.]], device)?;
+    let empty_add_src = Tensor::zeros((2, 0), DType::F32, device)?;
+    let out = dst.index_add(&empty_ids, &empty_add_src, 1)?;
+    assert_eq!(out.to_vec2::<f32>()?, dst.to_vec2::<f32>()?);
+    // index_add: empty dst with non-empty ids and empty outer dim.
+    let empty_dst = Tensor::zeros((0, 4), DType::F32, device)?;
+    let empty_outer_src = Tensor::zeros((0, 2), DType::F32, device)?;
+    assert_eq!(
+        empty_dst.index_add(&ids, &empty_outer_src, 1)?.dims(),
+        &[0, 4]
+    );
+
+    // scatter and scatter_add: non-empty dst with empty src/ids is a no-op.
+    let out_s = dst.scatter(&empty_g_ids, &empty_add_src, 1)?;
+    assert_eq!(out_s.to_vec2::<f32>()?, dst.to_vec2::<f32>()?);
+    let out_sa = dst.scatter_add(&empty_g_ids, &empty_add_src, 1)?;
+    assert_eq!(out_sa.to_vec2::<f32>()?, dst.to_vec2::<f32>()?);
+    // scatter and scatter_add: empty outer dim.
+    assert_eq!(
+        empty_dst
+            .scatter(&empty_g2_ids, &empty_outer_src, 1)?
+            .dims(),
+        &[0, 4]
+    );
+    assert_eq!(
+        empty_dst
+            .scatter_add(&empty_g2_ids, &empty_outer_src, 1)?
+            .dims(),
+        &[0, 4]
+    );
+
+    Ok(())
+}
+
+fn zero_sized_conv_pool_upsample(device: &Device) -> Result<()> {
+    // conv1d: empty batch, empty c_out, and empty c_in (non-empty output must be zero-filled!).
+    let k1 = Tensor::ones((4, 3, 3), DType::F32, device)?;
+    let x_b0 = Tensor::zeros((0, 3, 5), DType::F32, device)?;
+    assert_eq!(x_b0.conv1d(&k1, 0, 1, 1, 1)?.dims(), &[0, 4, 3]);
+
+    let x_c3 = Tensor::ones((2, 3, 5), DType::F32, device)?;
+    let k_co0 = Tensor::zeros((0, 3, 3), DType::F32, device)?;
+    assert_eq!(x_c3.conv1d(&k_co0, 0, 1, 1, 1)?.dims(), &[2, 0, 3]);
+
+    let x_ci0 = Tensor::zeros((2, 0, 5), DType::F32, device)?;
+    let k_ci0 = Tensor::zeros((4, 0, 3), DType::F32, device)?;
+    let out_ci0 = x_ci0.conv1d(&k_ci0, 0, 1, 1, 1)?;
+    assert_eq!(out_ci0.dims(), &[2, 4, 3]);
+    assert_eq!(out_ci0.flatten_all()?.to_vec1::<f32>()?, vec![0.0f32; 24]);
+
+    // conv2d: empty batch, empty c_out, and empty c_in (non-empty zero-filled output!).
+    let k2 = Tensor::ones((4, 3, 3, 3), DType::F32, device)?;
+    let x2_b0 = Tensor::zeros((0, 3, 5, 5), DType::F32, device)?;
+    assert_eq!(x2_b0.conv2d(&k2, 0, 1, 1, 1)?.dims(), &[0, 4, 3, 3]);
+
+    let x2_c3 = Tensor::ones((2, 3, 5, 5), DType::F32, device)?;
+    let k2_co0 = Tensor::zeros((0, 3, 3, 3), DType::F32, device)?;
+    assert_eq!(x2_c3.conv2d(&k2_co0, 0, 1, 1, 1)?.dims(), &[2, 0, 3, 3]);
+
+    let x2_ci0 = Tensor::zeros((2, 0, 5, 5), DType::F32, device)?;
+    let k2_ci0 = Tensor::zeros((4, 0, 3, 3), DType::F32, device)?;
+    let out2_ci0 = x2_ci0.conv2d(&k2_ci0, 0, 1, 1, 1)?;
+    assert_eq!(out2_ci0.dims(), &[2, 4, 3, 3]);
+    assert_eq!(out2_ci0.flatten_all()?.to_vec1::<f32>()?, vec![0.0f32; 72]);
+
+    // conv_transpose1d: col2im path (padding=0) and direct kernel path (padding=1).
+    let kt1 = Tensor::ones((3, 2, 3), DType::F32, device)?;
+    let xt1_b0 = Tensor::zeros((0, 3, 4), DType::F32, device)?;
+    assert_eq!(
+        xt1_b0.conv_transpose1d(&kt1, 0, 0, 1, 1, 1)?.dims(),
+        &[0, 2, 6]
+    );
+    assert_eq!(
+        xt1_b0.conv_transpose1d(&kt1, 1, 0, 1, 1, 1)?.dims(),
+        &[0, 2, 4]
+    );
+    let xt1_ci0 = Tensor::zeros((2, 0, 4), DType::F32, device)?;
+    let kt1_ci0 = Tensor::zeros((0, 2, 3), DType::F32, device)?;
+    let out_ct1 = xt1_ci0.conv_transpose1d(&kt1_ci0, 0, 0, 1, 1, 1)?;
+    assert_eq!(out_ct1.dims(), &[2, 2, 6]);
+    assert_eq!(out_ct1.flatten_all()?.to_vec1::<f32>()?, vec![0.0f32; 24]);
+    let out_ct1_p1 = xt1_ci0.conv_transpose1d(&kt1_ci0, 1, 0, 1, 1, 1)?;
+    assert_eq!(out_ct1_p1.dims(), &[2, 2, 4]);
+    assert_eq!(
+        out_ct1_p1.flatten_all()?.to_vec1::<f32>()?,
+        vec![0.0f32; 16]
+    );
+
+    // conv_transpose2d: empty batch and empty c_in.
+    let kt2 = Tensor::ones((3, 2, 3, 3), DType::F32, device)?;
+    let xt2_b0 = Tensor::zeros((0, 3, 4, 4), DType::F32, device)?;
+    assert_eq!(
+        xt2_b0.conv_transpose2d(&kt2, 0, 0, 1, 1)?.dims(),
+        &[0, 2, 6, 6]
+    );
+    let xt2_ci0 = Tensor::zeros((2, 0, 4, 4), DType::F32, device)?;
+    let kt2_ci0 = Tensor::zeros((0, 2, 3, 3), DType::F32, device)?;
+    let out_ct2 = xt2_ci0.conv_transpose2d(&kt2_ci0, 0, 0, 1, 1)?;
+    assert_eq!(out_ct2.dims(), &[2, 2, 6, 6]);
+    assert_eq!(out_ct2.flatten_all()?.to_vec1::<f32>()?, vec![0.0f32; 144]);
+
+    // avg_pool2d / max_pool2d on empty batch and empty channel.
+    let p_b0 = Tensor::zeros((0, 3, 4, 4), DType::F32, device)?;
+    assert_eq!(p_b0.avg_pool2d(2)?.dims(), &[0, 3, 2, 2]);
+    assert_eq!(p_b0.max_pool2d(2)?.dims(), &[0, 3, 2, 2]);
+    let p_c0 = Tensor::zeros((2, 0, 4, 4), DType::F32, device)?;
+    assert_eq!(p_c0.avg_pool2d(2)?.dims(), &[2, 0, 2, 2]);
+    assert_eq!(p_c0.max_pool2d(2)?.dims(), &[2, 0, 2, 2]);
+
+    // upsample_nearest2d / upsample_bilinear2d on empty batch and empty output spatial dim.
+    assert_eq!(p_b0.upsample_nearest2d(8, 8)?.dims(), &[0, 3, 8, 8]);
+    assert_eq!(p_b0.upsample_bilinear2d(8, 8, false)?.dims(), &[0, 3, 8, 8]);
+    let p_non_empty = Tensor::ones((2, 3, 4, 4), DType::F32, device)?;
+    assert_eq!(p_non_empty.upsample_nearest2d(0, 8)?.dims(), &[2, 3, 0, 8]);
+    assert_eq!(
+        p_non_empty.upsample_bilinear2d(0, 8, false)?.dims(),
+        &[2, 3, 0, 8]
+    );
+
+    Ok(())
+}
+
+fn rank0_scalar_ops_parity(device: &Device) -> Result<()> {
+    // Rank-0 scalars have dims=[] and elem_count()==1 and must still execute kernels.
+    let a = Tensor::new(3.0f32, device)?;
+    let b = Tensor::new(5.0f32, device)?;
+    assert_eq!(a.dims(), &[] as &[usize]);
+    assert_eq!(a.elem_count(), 1);
+    assert_eq!(a.eq(&a)?.to_scalar::<u8>()?, 1);
+    assert_eq!(a.eq(&b)?.to_scalar::<u8>()?, 0);
+    assert_eq!(a.ne(&b)?.to_scalar::<u8>()?, 1);
+    assert_eq!(a.lt(&b)?.to_scalar::<u8>()?, 1);
+    assert_eq!(a.le(&a)?.to_scalar::<u8>()?, 1);
+    assert_eq!(b.gt(&a)?.to_scalar::<u8>()?, 1);
+    assert_eq!(b.ge(&b)?.to_scalar::<u8>()?, 1);
+    assert_eq!((&a + &b)?.to_scalar::<f32>()?, 8.0);
+    assert_eq!((&a * &b)?.to_scalar::<f32>()?, 15.0);
+    assert_eq!(a.affine(2.0, 1.0)?.to_scalar::<f32>()?, 7.0);
+    assert_eq!(a.powf(2.0)?.to_scalar::<f32>()?, 9.0);
+    assert_eq!(a.elu(1.0)?.to_scalar::<f32>()?, 3.0);
+    assert_eq!(a.to_dtype(DType::U32)?.to_scalar::<u32>()?, 3);
+    assert_eq!(a.sum_all()?.to_scalar::<f32>()?, 3.0);
+
+    let cond_t = Tensor::new(1u8, device)?;
+    let cond_f = Tensor::new(0u8, device)?;
+    assert_eq!(cond_t.where_cond(&a, &b)?.to_scalar::<f32>()?, 3.0);
+    assert_eq!(cond_f.where_cond(&a, &b)?.to_scalar::<f32>()?, 5.0);
+    Ok(())
+}
+
+fn zero_sized_preserves_validation_errors(device: &Device) -> Result<()> {
+    // Shape mismatch on empty binary/cmp ops must still fail.
+    let a = Tensor::zeros((2, 0), DType::F32, device)?;
+    let b = Tensor::zeros((3, 0), DType::F32, device)?;
+    assert!(a.eq(&b).is_err());
+    assert!((&a + &b).is_err());
+
+    // Invalid condition / index dtypes must still fail even on empty tensors.
+    let bad_cond = Tensor::zeros((2, 0), DType::F32, device)?;
+    assert!(bad_cond.where_cond(&a, &a).is_err());
+    let bad_ids = Tensor::zeros((0,), DType::F32, device)?;
+    assert!(a.index_select(&bad_ids, 0).is_err());
+    let bad_g_ids = Tensor::zeros((2, 0), DType::F32, device)?;
+    assert!(a.gather(&bad_g_ids, 1).is_err());
+
+    // Non-contiguous contiguity requirements must still be enforced on empty tensors.
+    let nc = Tensor::zeros((2, 3, 4), DType::F32, device)?
+        .transpose(1, 2)?
+        .narrow(1, 0, 0)?;
+    assert!(!nc.is_contiguous());
+    let empty_ids = Tensor::zeros((0,), DType::U32, device)?;
+    assert!(nc.index_select(&empty_ids, 0).is_err());
+    let empty_g_ids = Tensor::zeros((2, 0, 3), DType::U32, device)?;
+    assert!(nc.gather(&empty_g_ids, 1).is_err());
+
+    // Unsupported CUDA kernel dtypes must still fail rather than silently returning an empty tensor.
+    if device.is_cuda() {
+        let empty_i16 = Tensor::zeros((2, 0), DType::I16, device)?;
+        assert!(empty_i16.eq(&empty_i16).is_err());
+        assert!(empty_i16.sum(1).is_err());
+        assert!(empty_i16.to_dtype(DType::F32).is_err());
+        assert!(a.to_dtype(DType::I16).is_err());
+        assert!(a.to_dtype(DType::I32).is_err());
+        let empty_f8 = Tensor::zeros((2, 0), DType::F8E4M3, device)?;
+        assert!(empty_f8.to_dtype(DType::I32).is_err());
+        let empty_i64_4d = Tensor::zeros((0, 3, 4, 4), DType::I64, device)?;
+        assert!(empty_i64_4d.avg_pool2d(2).is_err());
+        assert!(empty_i64_4d.upsample_nearest2d(8, 8).is_err());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn zero_sized_elementwise_and_cmp_cpu() -> Result<()> {
+    zero_sized_elementwise_and_cmp(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn zero_sized_elementwise_and_cmp_cuda() -> Result<()> {
+    zero_sized_elementwise_and_cmp(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn zero_sized_reduce_cpu() -> Result<()> {
+    zero_sized_reduce(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn zero_sized_reduce_cuda() -> Result<()> {
+    zero_sized_reduce(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn zero_sized_indexing_cpu() -> Result<()> {
+    zero_sized_indexing(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn zero_sized_indexing_cuda() -> Result<()> {
+    zero_sized_indexing(&Device::new_cuda(0)?)
+}
+
+#[test]
+fn zero_sized_conv_pool_upsample_cpu() -> Result<()> {
+    zero_sized_conv_pool_upsample(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn zero_sized_conv_pool_upsample_cuda() -> Result<()> {
+    zero_sized_conv_pool_upsample(&Device::new_cuda(0)?)
+}
+
+test_device!(
+    rank0_scalar_ops_parity,
+    rank0_scalar_ops_parity_cpu,
+    rank0_scalar_ops_parity_cuda,
+    rank0_scalar_ops_parity_metal
+);
+
+#[test]
+fn zero_sized_preserves_validation_errors_cpu() -> Result<()> {
+    zero_sized_preserves_validation_errors(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn zero_sized_preserves_validation_errors_cuda() -> Result<()> {
+    zero_sized_preserves_validation_errors(&Device::new_cuda(0)?)
+}
