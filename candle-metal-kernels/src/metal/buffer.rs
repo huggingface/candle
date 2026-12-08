@@ -34,6 +34,12 @@ impl Buffer {
         Retained::as_ptr(&self.raw)
     }
 
+    /// Represents the GPU virtual address of a buffer resource.
+    pub fn gpu_address(&self) -> u64 {
+        self.raw.gpuAddress()
+    }
+
+    /// The length of the buffer in bytes.
     pub fn length(&self) -> usize {
         self.as_ref().length()
     }
