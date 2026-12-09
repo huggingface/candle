@@ -1126,6 +1126,38 @@ impl candle::CustomOp3 for Sdpa {
 
         let encoder = q.device().command_encoder()?;
         if supports_sdpa_vector {
+            // The mask is additive and has the dtype of q, like for the full kernel.
+            let mask_s_l = self.mask.as_ref().map(|m| m.storage_and_layout());
+            let mask = if let Some(mask) = &self.mask {
+                let (mask_s, mask_l) = mask_s_l.as_ref().unwrap();
+
+                let mask_buffer = match &**mask_s {
+                    candle::Storage::Metal(m) => m.buffer(),
+                    _ => candle::bail!("Expected metal device for mask"),
+                };
+                if mask.dtype() != q.dtype() {
+                    candle::bail!(
+                        "Mask type {:?} must match q type {:?}",
+                        mask.dtype(),
+                        q.dtype()
+                    );
+                }
+                if mask_l.dims() != [q_l.dim(0)?, q_l.dim(1)?, q_seq, k_seq] {
+                    candle::bail!(
+                        "Mask shape must be {:?} (bs, qheads, qseq, kseq), got {:?}",
+                        [q_l.dim(0)?, q_l.dim(1)?, q_seq, k_seq],
+                        mask_l.dims()
+                    );
+                }
+                Some((
+                    mask_buffer,
+                    mask_l.start_offset() * mask.dtype().size_in_bytes(),
+                    mask_l.stride(),
+                ))
+            } else {
+                None
+            };
+
             // Route to the 2 pass fused attention if the k seqlen is large.
             // https://github.com/ml-explore/mlx/pull/1597
             const TWO_PASS_K_THRESHOLD: usize = 1024;
@@ -1168,6 +1200,7 @@ impl candle::CustomOp3 for Sdpa {
                     v_l.start_offset() * v.dtype().size_in_bytes(),
                     v_l.stride(),
                     v.buffer(),
+                    mask,
                     &output,
                     &intermediate,
                     &sums,
@@ -1193,6 +1226,7 @@ impl candle::CustomOp3 for Sdpa {
                     v_l.start_offset() * v.dtype().size_in_bytes(),
                     v_l.stride(),
                     v.buffer(),
+                    mask,
                     &output,
                     self.scale,
                     self.softcapping,
@@ -1285,11 +1319,12 @@ impl candle::CustomOp3 for Sdpa {
 /// - `q`: (bs, qhead, seq, hidden)
 /// - `k`: (bs, kv_head, kv_seq, hidden)
 /// - `k`: (bs, kv_head, kv_seq, v_hidden)
-/// - `mask`: (bs, qhead, seq, kv_seq)
+/// - `mask`: (bs, qhead, seq, kv_seq), additive and with the dtype of `q`: a key masked with
+///   `-inf` is not attended to.
 /// - `do_causal`: Apply causal masking. If this is true, the mask does not need to be provided.
 /// - `scale` is applied before softmax.
 /// - If `softcapping` != 1.0:
-///      - Computation is: softmax(tanh(qk^T*scale/cap)*cap)v
+///      - Computation is: softmax(tanh(qk^T*scale/cap)*cap + mask)v
 ///
 /// **Output shape:** (bs, qhead, seq, v_hidden)
 ///
@@ -1298,6 +1333,7 @@ impl candle::CustomOp3 for Sdpa {
 /// ## On Metal:
 /// - If `seq` == 1:
 ///     - Use a vectorized kernel
+///     - Masking is supported
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
 ///     - Supports GQA when `qhead` is a multiple of `kv_head`
 /// - Otherwise:

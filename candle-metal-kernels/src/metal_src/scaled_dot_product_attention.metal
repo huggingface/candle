@@ -317,9 +317,11 @@ template <typename T, int D>
     const constant size_t& v_stride,
     const constant float& scale,
     const constant float& softcapping,
-    const device bool* mask [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],
+    const device T* mask [[function_constant(sdpa_vector_has_mask)]],
+    const constant size_t& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],
+    const constant size_t& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],
+    const constant size_t& mask_batch_stride [[function_constant(sdpa_vector_has_mask)]],
+    const constant int& n_heads [[function_constant(sdpa_vector_has_mask)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -345,7 +347,8 @@ template <typename T, int D>
   keys += kv_head_idx * k_stride + simd_gid * D + simd_lid * elem_per_thread;
   values += kv_head_idx * v_stride + simd_gid * D + simd_lid * elem_per_thread;
   if (sdpa_vector_has_mask) {
-    mask += head_idx * mask_head_stride + simd_gid * mask_seq_stride;
+    mask += (head_idx / n_heads) * mask_batch_stride +
+        (head_idx % n_heads) * mask_head_stride + simd_gid * mask_seq_stride;
   }
   out += head_idx * D + simd_gid * elem_per_thread;
 
@@ -362,7 +365,9 @@ template <typename T, int D>
 
   // For each key
   for (int i = simd_gid; i < N; i += BN) {
-    if (!sdpa_vector_has_mask || mask[0]) {
+    // The mask is additive. A key it removes with -inf is skipped: its K and V rows are not read.
+    if (!sdpa_vector_has_mask ||
+        static_cast<U>(mask[0]) >= -metal::numeric_limits<U>::max()) {
       // Read the key
       for (int j = 0; j < elem_per_thread; j++) {
         k[j] = keys[j];
@@ -377,6 +382,9 @@ template <typename T, int D>
       if (softcapping != 1.) {
         score = precise::tanh(score);
         score = score * softcapping;
+      }
+      if (sdpa_vector_has_mask) {
+        score += static_cast<U>(mask[0]);
       }
 
       // Update the accumulators
@@ -444,9 +452,11 @@ template <typename T, int D>
     const constant size_t& v_stride,
     const constant float& scale,
     const constant float& softcapping,
-    const device bool* mask [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],
+    const device T* mask [[function_constant(sdpa_vector_has_mask)]],
+    const constant size_t& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],
+    const constant size_t& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],
+    const constant size_t& mask_batch_stride [[function_constant(sdpa_vector_has_mask)]],
+    const constant int& n_heads [[function_constant(sdpa_vector_has_mask)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -477,7 +487,8 @@ template <typename T, int D>
       simd_lid * elem_per_thread;
   out += head_idx * blocks * D + block_idx * D + simd_lid * elem_per_thread;
   if (sdpa_vector_has_mask) {
-    mask += head_idx * mask_head_stride +
+    mask += (head_idx / n_heads) * mask_batch_stride +
+        (head_idx % n_heads) * mask_head_stride +
         (block_idx * BN + simd_gid) * mask_seq_stride;
   }
   sums += head_idx * blocks + block_idx;
@@ -496,7 +507,9 @@ template <typename T, int D>
 
   // For each key
   for (int i = block_idx * BN + simd_gid; i < N; i += blocks * BN) {
-    if (!sdpa_vector_has_mask || mask[0]) {
+    // The mask is additive. A key it removes with -inf is skipped: its K and V rows are not read.
+    if (!sdpa_vector_has_mask ||
+        static_cast<U>(mask[0]) >= -metal::numeric_limits<U>::max()) {
       // Read the key
       for (int i = 0; i < elem_per_thread; i++) {
         k[i] = keys[i];
@@ -511,6 +524,9 @@ template <typename T, int D>
       if (softcapping != 1.) {
         score = precise::tanh(score);
         score = score * softcapping;
+      }
+      if (sdpa_vector_has_mask) {
+        score += static_cast<U>(mask[0]);
       }
 
       // Update the accumulators
@@ -2350,9 +2366,11 @@ instantiate_attn(bfloat16, bfloat16_t,  8, 8, 512, 1, 1, bool_,    bool)
       const constant size_t& v_stride,                                       \
       const constant float& scale,                                           \
       const constant float& softcapping,                                     \
-      const device bool* mask [[function_constant(sdpa_vector_has_mask)]],              \
-      const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],   \
-      const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],  \
+      const device type* mask [[function_constant(sdpa_vector_has_mask)]],  \
+      const constant size_t& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],   \
+      const constant size_t& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],  \
+      const constant size_t& mask_batch_stride [[function_constant(sdpa_vector_has_mask)]], \
+      const constant int& n_heads [[function_constant(sdpa_vector_has_mask)]],              \
       uint3 tid [[threadgroup_position_in_grid]],                            \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid [[thread_index_in_simdgroup]]);                          \
@@ -2370,9 +2388,11 @@ instantiate_attn(bfloat16, bfloat16_t,  8, 8, 512, 1, 1, bool_,    bool)
       const constant size_t& v_stride,                                       \
       const constant float& scale,                                           \
       const constant float& softcapping,                                     \
-      const device bool* mask [[function_constant(sdpa_vector_has_mask)]],              \
-      const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],   \
-      const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],  \
+      const device type* mask [[function_constant(sdpa_vector_has_mask)]],  \
+      const constant size_t& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],   \
+      const constant size_t& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],  \
+      const constant size_t& mask_batch_stride [[function_constant(sdpa_vector_has_mask)]], \
+      const constant int& n_heads [[function_constant(sdpa_vector_has_mask)]],              \
       uint3 tid [[threadgroup_position_in_grid]],                            \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid [[thread_index_in_simdgroup]]);                          \
