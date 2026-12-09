@@ -10,6 +10,8 @@ pub mod buffer;
 pub mod command;
 pub mod context;
 pub mod descriptor;
+#[doc(hidden)]
+pub mod fx;
 pub mod pipeline;
 
 pub use allocator::GpuAllocator;

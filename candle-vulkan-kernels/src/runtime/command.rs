@@ -1,16 +1,24 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
+use ash::vk::Handle;
 
 use super::buffer::{BufferView, GpuBuffer};
+use super::fx::FxBuildHasher;
 use super::vk_ok;
 use crate::err::VulkanKernelError;
 
-/// A ring of command pools. Each in-flight batch owns one slot, so resetting
-/// a pool never disturbs a command buffer that is still executing.
+const MAX_DESCRIPTOR_BUFFERS: usize = 8;
+
+/// A ring of command pools. Each in-flight batch owns one slot and one
+/// preallocated command buffer; `vkBeginCommandBuffer` implicitly resets a
+/// command buffer whose pool was created with `RESET_COMMAND_BUFFER`, so a
+/// slot can be reused as soon as its fence signals.
 pub struct CommandPoolRing {
     device: ash::Device,
     pools: Vec<Mutex<vk::CommandPool>>,
+    command_buffers: Vec<Mutex<vk::CommandBuffer>>,
 }
 
 impl CommandPoolRing {
@@ -20,55 +28,42 @@ impl CommandPoolRing {
         slots: usize,
     ) -> Result<Self, VulkanKernelError> {
         let mut pools = Vec::with_capacity(slots);
+        let mut command_buffers = Vec::with_capacity(slots);
         for _ in 0..slots {
             let info = vk::CommandPoolCreateInfo::default()
                 .queue_family_index(queue_family_index)
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
             let pool = unsafe { device.create_command_pool(&info, None) }
                 .map_err(|e| VulkanKernelError::Runtime(format!("command pool: {e:?}")))?;
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let command_buffer = unsafe { device.allocate_command_buffers(&info) }
+                .map_err(|e| VulkanKernelError::Runtime(format!("command buffer: {e:?}")))?[0];
             pools.push(Mutex::new(pool));
+            command_buffers.push(Mutex::new(command_buffer));
         }
         Ok(Self {
             device: device.clone(),
             pools,
+            command_buffers,
         })
     }
 
     pub fn begin(&self, slot: usize) -> Result<CommandRecorder<'_>, VulkanKernelError> {
-        let pool = *self
-            .pools
+        let command_buffer = *self
+            .command_buffers
             .get(slot)
             .ok_or_else(|| VulkanKernelError::Runtime("command pool slot".into()))?
             .lock()
             .map_err(|e| VulkanKernelError::Runtime(e.to_string()))?;
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let command_buffer = unsafe { self.device.allocate_command_buffers(&info) }
-            .map_err(|e| VulkanKernelError::Runtime(format!("command buffer: {e:?}")))?[0];
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         vk_ok(unsafe { self.device.begin_command_buffer(command_buffer, &begin) })?;
-        Ok(CommandRecorder {
-            device: &self.device,
-            command_buffer,
-            descriptor_slot: slot,
-            retained: Vec::new(),
-        })
-    }
-
-    pub fn reset(&self, slot: usize) -> Result<(), VulkanKernelError> {
-        let pool = *self
-            .pools
-            .get(slot)
-            .ok_or_else(|| VulkanKernelError::Runtime("command pool slot".into()))?
-            .lock()
-            .map_err(|e| VulkanKernelError::Runtime(e.to_string()))?;
-        vk_ok(unsafe {
-            self.device
-                .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
-        })
+        let mut recorder = CommandRecorder::new(&self.device, command_buffer);
+        recorder.descriptor_slot = slot;
+        Ok(recorder)
     }
 }
 
@@ -135,6 +130,12 @@ pub struct CommandRecorder<'a> {
     command_buffer: vk::CommandBuffer,
     descriptor_slot: usize,
     retained: Vec<Arc<GpuBuffer>>,
+    descriptor_buffers: [(u32, vk::Buffer); MAX_DESCRIPTOR_BUFFERS],
+    descriptor_buffers_len: usize,
+    read_bindings: Arc<[u32]>,
+    write_bindings: Arc<[u32]>,
+    pending_reads: HashSet<u64, FxBuildHasher>,
+    pending_writes: HashSet<u64, FxBuildHasher>,
 }
 
 impl<'a> CommandRecorder<'a> {
@@ -144,6 +145,12 @@ impl<'a> CommandRecorder<'a> {
             command_buffer,
             descriptor_slot: 0,
             retained: Vec::new(),
+            descriptor_buffers: [(0, vk::Buffer::null()); MAX_DESCRIPTOR_BUFFERS],
+            descriptor_buffers_len: 0,
+            read_bindings: Arc::from([]),
+            write_bindings: Arc::from([]),
+            pending_reads: HashSet::with_hasher(FxBuildHasher),
+            pending_writes: HashSet::with_hasher(FxBuildHasher),
         }
     }
 
@@ -163,6 +170,9 @@ impl<'a> CommandRecorder<'a> {
     }
 
     pub fn bind_pipeline_compute(&mut self, pipeline: vk::Pipeline) {
+        let (read_bindings, write_bindings) = super::pipeline::pipeline_access(pipeline);
+        self.read_bindings = read_bindings;
+        self.write_bindings = write_bindings;
         unsafe {
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
@@ -172,6 +182,33 @@ impl<'a> CommandRecorder<'a> {
         };
     }
 
+    pub fn set_descriptor_buffers(&mut self, buffers: &[(u32, Arc<GpuBuffer>, u64, u64)]) {
+        self.descriptor_buffers_len = buffers.len().min(MAX_DESCRIPTOR_BUFFERS);
+        for (index, (binding, buffer, _, _)) in
+            buffers.iter().take(MAX_DESCRIPTOR_BUFFERS).enumerate()
+        {
+            self.descriptor_buffers[index] = (*binding, buffer.buffer());
+        }
+    }
+
+    fn access_barrier(&mut self, reads: &[vk::Buffer], writes: &[vk::Buffer]) {
+        let hazard = reads
+            .iter()
+            .any(|buffer| self.pending_writes.contains(&buffer.as_raw()))
+            || writes.iter().any(|buffer| {
+                let raw = buffer.as_raw();
+                self.pending_writes.contains(&raw) || self.pending_reads.contains(&raw)
+            });
+        if hazard {
+            self.barrier_all();
+            self.pending_reads.clear();
+            self.pending_writes.clear();
+        }
+        self.pending_reads
+            .extend(reads.iter().map(|buffer| buffer.as_raw()));
+        self.pending_writes
+            .extend(writes.iter().map(|buffer| buffer.as_raw()));
+    }
     /// Ends recording and submits the command buffer to `queue`, signaling
     /// `fence` on completion.
     pub fn submit(self, queue: vk::Queue, fence: vk::Fence) -> Result<(), VulkanKernelError> {
@@ -211,11 +248,34 @@ impl<'a> CommandRecorder<'a> {
     }
 
     pub fn dispatch(&mut self, groups: [u32; 3]) {
+        let mut reads = [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS];
+        let mut writes = [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS];
+        let mut read_count = 0;
+        let mut write_count = 0;
+        let descriptor_buffers = &self.descriptor_buffers[..self.descriptor_buffers_len];
+        for binding in self.read_bindings.iter() {
+            if let Some((_, buffer)) = descriptor_buffers
+                .iter()
+                .find(|(candidate, _)| candidate == binding)
+            {
+                reads[read_count] = *buffer;
+                read_count += 1;
+            }
+        }
+        for binding in self.write_bindings.iter() {
+            if let Some((_, buffer)) = descriptor_buffers
+                .iter()
+                .find(|(candidate, _)| candidate == binding)
+            {
+                writes[write_count] = *buffer;
+                write_count += 1;
+            }
+        }
+        self.access_barrier(&reads[..read_count], &writes[..write_count]);
         unsafe {
             self.device
                 .cmd_dispatch(self.command_buffer, groups[0], groups[1], groups[2])
         };
-        self.barrier_all();
     }
 
     pub fn copy_buffer<T, U>(
@@ -230,6 +290,9 @@ impl<'a> CommandRecorder<'a> {
                 dst.size()
             )));
         }
+        let src_buffer = src.buffer().buffer();
+        let dst_buffer = dst.buffer().buffer();
+        self.access_barrier(&[src_buffer], &[dst_buffer]);
         self.retained.push(src.buffer().clone());
         self.retained.push(dst.buffer().clone());
         let region = vk::BufferCopy::default()
@@ -237,14 +300,9 @@ impl<'a> CommandRecorder<'a> {
             .dst_offset(dst.offset())
             .size(src.size());
         unsafe {
-            self.device.cmd_copy_buffer(
-                self.command_buffer,
-                src.buffer().buffer(),
-                dst.buffer().buffer(),
-                &[region],
-            )
+            self.device
+                .cmd_copy_buffer(self.command_buffer, src_buffer, dst_buffer, &[region])
         };
-        self.barrier_all();
         Ok(())
     }
 
@@ -256,6 +314,7 @@ impl<'a> CommandRecorder<'a> {
         dst_offset: u64,
         size: u64,
     ) {
+        self.access_barrier(&[src], &[dst]);
         let region = vk::BufferCopy::default()
             .src_offset(src_offset)
             .dst_offset(dst_offset)
@@ -264,7 +323,6 @@ impl<'a> CommandRecorder<'a> {
             self.device
                 .cmd_copy_buffer(self.command_buffer, src, dst, &[region])
         };
-        self.barrier_all();
     }
 
     pub fn fill_buffer<T>(
@@ -277,6 +335,7 @@ impl<'a> CommandRecorder<'a> {
                 "fill_buffer offset/size must be 4-byte aligned".into(),
             ));
         }
+        self.access_barrier(&[], &[dst.buffer().buffer()]);
         self.retained.push(dst.buffer().clone());
         unsafe {
             self.device.cmd_fill_buffer(
@@ -287,7 +346,6 @@ impl<'a> CommandRecorder<'a> {
                 data,
             )
         };
-        self.barrier_all();
         Ok(())
     }
 
@@ -307,6 +365,7 @@ impl<'a> CommandRecorder<'a> {
                 "update_buffer data length does not match view".into(),
             ));
         }
+        self.access_barrier(&[], &[dst.buffer().buffer()]);
         self.retained.push(dst.buffer().clone());
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, len) };
         unsafe {
@@ -317,13 +376,11 @@ impl<'a> CommandRecorder<'a> {
                 bytes,
             )
         };
-        self.barrier_all();
         Ok(())
     }
 
-    /// Conservative full compute/transfer memory barrier. This is the
-    /// correctness-first replacement for vulkano's automatic barriers;
-    /// narrow it with per-buffer access tracking once parity is proven.
+    /// Full compute/transfer memory barrier, used for explicit barriers and
+    /// by `access_barrier` when a hazard is detected.
     pub fn barrier_all(&mut self) {
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(

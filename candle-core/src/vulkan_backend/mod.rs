@@ -6735,6 +6735,10 @@ impl BackendStorage for VulkanStorage {
         // The binary kernels index operand data assuming row-major strides,
         // which only holds for a contiguous (single-block) layout. Make any
         // non-contiguous operand a fresh contiguous copy first.
+        let max_elems = lhs_l.shape().elem_count().max(rhs_l.shape().elem_count());
+        if max_elems >= 65_536 && (!lhs_contiguous || !rhs_contiguous) {
+            self.device.synchronize()?;
+        }
         let lhs_own = if !lhs_contiguous {
             let mut c =
                 VulkanStorage::new(&self.device, lhs_l.shape().elem_count(), self_ref.dtype)?;
@@ -7579,6 +7583,16 @@ impl BackendStorage for VulkanStorage {
                 )
                 .into(),
             ));
+        }
+        // Large where_cond materializations regress when they are batched
+        // deeply; keep them in a small batch of their own.
+        let max_elems = l
+            .shape()
+            .elem_count()
+            .max(t_l.shape().elem_count())
+            .max(f_l.shape().elem_count());
+        if max_elems >= 65_536 {
+            self.device.synchronize()?;
         }
         // The where kernel indexes the predicate linearly, so a
         // non-contiguous predicate (broadcast or narrowed) is materialized
@@ -11476,7 +11490,7 @@ impl BackendStorage for VulkanStorage {
                     return Ok(());
                 }
                 let indices: Vec<u32> = block_start_index.map(|s| s as u32).collect();
-                let idx_buf = self.device.upload_u32(&indices)?;
+                let idx_buf = self.device.upload_u32_for_blocks(&indices, block_len)?;
                 let idx: BufferView<u32> = idx_buf;
                 let kernels = self.device.kernels();
                 let params = candle_vulkan_kernels::push_constants::GatherIdxParams {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ash::vk;
+use candle_vulkan_kernels::runtime::fx::FxBuildHasher;
 use candle_vulkan_kernels::{
     buffer_usage, AshKernels, BufferView, CommandPoolRing, DescriptorPoolRing, FenceRing,
     GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
@@ -26,17 +27,21 @@ struct BufferInstance {
     count: AtomicUsize,
 }
 
-type PooledBuffer = (usize, Arc<GpuBuffer>);
+type PendingPool = (Vec<(DType, Arc<GpuBuffer>)>, usize);
 
 struct FreePool {
-    map: std::collections::HashMap<(DType, usize), Vec<PooledBuffer>>,
+    map: std::collections::HashMap<
+        DType,
+        std::collections::BTreeMap<usize, Vec<Arc<GpuBuffer>>>,
+        FxBuildHasher,
+    >,
     total_bytes: usize,
 }
 
 impl FreePool {
     fn new() -> Self {
         Self {
-            map: std::collections::HashMap::new(),
+            map: std::collections::HashMap::with_hasher(FxBuildHasher),
             total_bytes: 0,
         }
     }
@@ -75,8 +80,8 @@ struct DeviceInner {
     keepalive_f32: Mutex<Vec<BufferView<f32>>>,
     keepalive_u32: Mutex<Vec<BufferView<u32>>>,
     pool_free: Mutex<FreePool>,
-    pool_pending: Mutex<Vec<(DType, Arc<GpuBuffer>)>>,
-    buffer_instances: Mutex<std::collections::HashMap<usize, Arc<BufferInstance>>>,
+    pool_pending: Mutex<PendingPool>,
+    buffer_instances: Mutex<std::collections::HashMap<usize, Arc<BufferInstance>, FxBuildHasher>>,
     readback: Mutex<Option<Arc<GpuBuffer>>>,
     readback_lock: Mutex<()>,
     id_ring: Mutex<Option<Arc<GpuBuffer>>>,
@@ -139,13 +144,14 @@ impl PipedId {
 const FENCE_RING_SIZE: usize = 128;
 const BATCH_TIME_LIMIT_NS: u64 = 500_000_000;
 const BATCH_EMA_INIT_NS: u64 = 2_000_000_000;
-const MAX_BATCH_OPS: usize = 64;
+const MAX_BATCH_OPS: usize = 256;
+const MAX_DISPATCHES_PER_ENCODE: u32 = 5;
+const MAX_STORAGE_BUFFERS_PER_DISPATCH: u32 = 5;
 const ID_RING_SLOTS: usize = 4;
 const ID_RING_SLOT_BYTES: u64 = 64;
 
 pub(crate) const POOL_MIN_BYTES: usize = 4096;
-const POOL_MAX_PER_SIZE: usize = 8;
-const POOL_CLASS: usize = 64 * 1024;
+const POOL_MAX_PER_SIZE: usize = MAX_BATCH_OPS;
 const POOL_MAX_ENTRIES: usize = 512;
 const POOL_MAX_BYTES: usize = 2048 * 1024 * 1024;
 
@@ -164,8 +170,16 @@ impl VulkanDevice {
         let allocator =
             Arc::new(GpuAllocator::new(&context).map_err(|e| Error::Vulkan(e.to_string().into()))?);
         let descriptor_pool = Arc::new(
-            DescriptorPoolRing::new(&context.device, FENCE_RING_SIZE, 256, 4096)
-                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            DescriptorPoolRing::new(
+                &context.device,
+                FENCE_RING_SIZE,
+                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE * 2,
+                MAX_BATCH_OPS as u32
+                    * MAX_DISPATCHES_PER_ENCODE
+                    * MAX_STORAGE_BUFFERS_PER_DISPATCH
+                    * 2,
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let kernels = Arc::new(
             AshKernels::new(context.clone(), allocator.clone(), descriptor_pool.clone())
@@ -204,8 +218,8 @@ impl VulkanDevice {
                 keepalive_f32: Mutex::new(Vec::new()),
                 keepalive_u32: Mutex::new(Vec::new()),
                 pool_free: Mutex::new(FreePool::new()),
-                pool_pending: Mutex::new(Vec::new()),
-                buffer_instances: Mutex::new(std::collections::HashMap::new()),
+                pool_pending: Mutex::new((Vec::new(), 0)),
+                buffer_instances: Mutex::new(std::collections::HashMap::with_hasher(FxBuildHasher)),
                 readback: Mutex::new(None),
                 readback_lock: Mutex::new(()),
                 id_ring: Mutex::new(None),
@@ -351,26 +365,18 @@ impl VulkanDevice {
 
     pub(crate) fn pool_take(&self, dtype: DType, bytes: usize) -> Option<BufferView<u8>> {
         let mut free = self.inner.pool_free.lock().ok()?;
-        let mut best: Option<usize> = None;
-        for ((dt, class), v) in free.map.iter() {
-            if *dt != dtype || *class < bytes {
-                continue;
+        let by_size = free.map.get_mut(&dtype)?;
+        let actual = *by_size.range(bytes..).next()?.0;
+        let buf = {
+            let entry = by_size.get_mut(&actual)?;
+            let buf = entry.pop()?;
+            if entry.is_empty() {
+                by_size.remove(&actual);
             }
-            if v.iter().any(|(actual, _)| *actual >= bytes) && best.is_none_or(|b| class < &b) {
-                best = Some(*class);
-            }
-        }
-        let class = best?;
-        let (actual, arc) = {
-            let entry = free.map.get_mut(&(dtype, class))?;
-            let pos = entry.iter().position(|(a, _)| *a >= bytes)?;
-            entry.remove(pos)
+            buf
         };
-        if free.map.get(&(dtype, class)).is_none_or(Vec::is_empty) {
-            free.map.remove(&(dtype, class));
-        }
         free.total_bytes -= actual;
-        Some(BufferView::new(arc, 0, bytes))
+        Some(BufferView::new(buf, 0, bytes))
     }
 
     pub(crate) fn pool_return(&self, dtype: DType, buf: Arc<GpuBuffer>) {
@@ -386,24 +392,18 @@ impl VulkanDevice {
             .load(std::sync::atomic::Ordering::SeqCst)
             > 0;
         if pending_batch || in_flight {
-            let over_cap = self
-                .inner
-                .pool_pending
-                .lock()
-                .map(|pending| {
-                    let held: usize = pending.iter().map(|(_, b)| b.size() as usize).sum();
-                    held + buf.size() as usize > POOL_MAX_BYTES
-                })
-                .unwrap_or(true);
-            if !over_cap {
-                if let Ok(mut pending) = self.inner.pool_pending.lock() {
-                    pending.push((dtype, buf));
+            let size = buf.size() as usize;
+            if let Ok(mut pending) = self.inner.pool_pending.lock() {
+                if pending.1.saturating_add(size) <= POOL_MAX_BYTES {
+                    pending.0.push((dtype, buf));
+                    pending.1 += size;
+                    return;
                 }
-                return;
             }
             if self.synchronize().is_err() {
                 if let Ok(mut pending) = self.inner.pool_pending.lock() {
-                    pending.push((dtype, buf));
+                    pending.0.push((dtype, buf));
+                    pending.1 = pending.1.saturating_add(size);
                 }
                 return;
             }
@@ -414,7 +414,8 @@ impl VulkanDevice {
                 > 0
             {
                 if let Ok(mut pending) = self.inner.pool_pending.lock() {
-                    pending.push((dtype, buf));
+                    pending.0.push((dtype, buf));
+                    pending.1 = pending.1.saturating_add(size);
                 }
                 return;
             }
@@ -426,14 +427,14 @@ impl VulkanDevice {
 
     fn pool_insert(free: &mut FreePool, dtype: DType, buf: Arc<GpuBuffer>) {
         let actual = buf.size() as usize;
-        let class = actual.div_ceil(POOL_CLASS) * POOL_CLASS;
-        let key = (dtype, class);
-        if !free.map.contains_key(&key) && free.map.len() >= POOL_MAX_ENTRIES {
+        let entries: usize = free.map.values().map(|by_size| by_size.len()).sum();
+        let by_size = free.map.entry(dtype).or_default();
+        if !by_size.contains_key(&actual) && entries >= POOL_MAX_ENTRIES {
             return;
         }
-        let entry = free.map.entry(key).or_default();
+        let entry = by_size.entry(actual).or_default();
         if entry.len() < POOL_MAX_PER_SIZE && free.total_bytes + actual <= POOL_MAX_BYTES {
-            entry.push((actual, buf));
+            entry.push(buf);
             free.total_bytes += actual;
         }
     }
@@ -550,12 +551,12 @@ impl VulkanDevice {
             .reset(slot)
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         self.inner
-            .command_pool
-            .reset(slot)
-            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
-        self.inner
             .descriptor_pool
-            .reset(slot)
+            .prepare(
+                slot,
+                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE,
+                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE * MAX_STORAGE_BUFFERS_PER_DISPATCH,
+            )
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let mut recorder = self
             .inner
@@ -655,7 +656,11 @@ impl VulkanDevice {
                 .inner
                 .batch_ns_per_encode
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let new = (old.saturating_mul(3) + measured_ns) / 4;
+            let new = if measured_ns < old {
+                measured_ns
+            } else {
+                (old.saturating_mul(3) + measured_ns) / 4
+            };
             self.inner
                 .batch_ns_per_encode
                 .store(new, std::sync::atomic::Ordering::Relaxed);
@@ -700,7 +705,8 @@ impl VulkanDevice {
                     .pool_pending
                     .lock()
                     .map_err(|e| Error::Vulkan(e.to_string().into()))?;
-                std::mem::take(&mut *pending)
+                pending.1 = 0;
+                std::mem::take(&mut pending.0)
             };
             if !drained.is_empty() {
                 let mut free = self
@@ -805,23 +811,58 @@ impl VulkanDevice {
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<BufferView<f32>> {
-        self.upload_typed(data, "upload-f32")
+        self.upload_typed(data, "upload-f32", false)
     }
 
     pub fn upload_u8(&self, data: &[u8]) -> Result<BufferView<u8>> {
-        self.upload_typed(data, "upload-u8")
+        self.upload_typed(data, "upload-u8", false)
     }
 
     pub fn upload_u32(&self, data: &[u32]) -> Result<BufferView<u32>> {
-        self.upload_typed(data, "upload-u32")
+        self.upload_typed(data, "upload-u32", false)
+    }
+
+    pub(crate) fn upload_u32_for_blocks(
+        &self,
+        data: &[u32],
+        block_len: usize,
+    ) -> Result<BufferView<u32>> {
+        // A host-visible index is read once per output element, so the
+        // read amplification is `block_len`. Keep large-block gathers in
+        // device-local memory; small-block copies benefit from skipping the
+        // staging allocation and copy.
+        self.upload_typed(data, "upload-u32", block_len <= 64)
     }
 
     fn upload_typed<T: Copy + Send + Sync + 'static>(
         &self,
         data: &[T],
         name: &str,
+        direct_small: bool,
     ) -> Result<BufferView<T>> {
         let bytes_len = std::mem::size_of_val(data);
+        // Small index uploads are cheaper to place in host-visible memory
+        // and read directly than to allocate a separate device-local buffer
+        // plus staging buffer and record a copy.
+        const DIRECT_UPLOAD_MAX_BYTES: usize = 256 * 1024;
+        if direct_small && bytes_len <= DIRECT_UPLOAD_MAX_BYTES {
+            let buffer = Arc::new(
+                GpuBuffer::new(
+                    self.inner.allocator.clone(),
+                    bytes_len.max(1) as u64,
+                    buffer_usage(),
+                    MemoryLocation::CpuToGpu,
+                    name,
+                )
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            );
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, bytes_len) };
+            buffer
+                .write_mapped(0, bytes)
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            return Ok(BufferView::<T>::new(buffer, 0, data.len()));
+        }
         let buffer = Arc::new(
             GpuBuffer::new(
                 self.inner.allocator.clone(),

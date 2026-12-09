@@ -1,19 +1,43 @@
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ash::vk;
+use ash::vk::Handle;
 
 use crate::err::VulkanKernelError;
 
 use super::descriptor::DescriptorSetLayout;
-
+use super::fx::FxBuildHasher;
 /// A compute pipeline and its associated layouts.
 pub struct ComputePipeline {
     device: ash::Device,
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub set_layout: Arc<DescriptorSetLayout>,
+    /// Descriptor bindings the shader may read / write (from SPIR-V
+    /// `NonReadable` / `NonWritable` decorations).
+    pub read_bindings: Arc<[u32]>,
+    pub write_bindings: Arc<[u32]>,
+}
+type PipelineAccess = (Arc<[u32]>, Arc<[u32]>);
+type PipelineAccessMap = HashMap<u64, PipelineAccess, FxBuildHasher>;
+static PIPELINE_ACCESS: OnceLock<RwLock<PipelineAccessMap>> = OnceLock::new();
+
+fn access_registry() -> &'static RwLock<PipelineAccessMap> {
+    PIPELINE_ACCESS.get_or_init(|| RwLock::new(HashMap::with_hasher(FxBuildHasher)))
+}
+
+/// Read/write descriptor bindings for a pipeline created by
+/// `create_compute_pipeline`. Unknown pipelines are conservatively treated as
+/// having no descriptor accesses; all backend pipelines are registered.
+pub fn pipeline_access(pipeline: vk::Pipeline) -> PipelineAccess {
+    access_registry()
+        .read()
+        .ok()
+        .and_then(|registry| registry.get(&pipeline.as_raw()).cloned())
+        .unwrap_or_else(|| (Arc::from([]), Arc::from([])))
 }
 
 impl ComputePipeline {
@@ -98,6 +122,7 @@ pub fn create_compute_pipeline(
     descriptor_bindings: &[u32],
     push_constant_size: u32,
 ) -> Result<ComputePipeline, VulkanKernelError> {
+    let (read_bindings, write_bindings) = reflect_access(words, descriptor_bindings.len() as u32);
     let shader_info = vk::ShaderModuleCreateInfo::default().code(words);
     let shader = unsafe { device.create_shader_module(&shader_info, None) }
         .map_err(|e| VulkanKernelError::Runtime(format!("shader module: {e:?}")))?;
@@ -134,11 +159,99 @@ pub fn create_compute_pipeline(
             )));
         }
     };
-    unsafe { device.destroy_shader_module(shader, None) };
+    access_registry()
+        .write()
+        .expect("pipeline access registry")
+        .insert(
+            pipeline.as_raw(),
+            (read_bindings.clone(), write_bindings.clone()),
+        );
     Ok(ComputePipeline {
         device: device.clone(),
         pipeline,
         layout,
         set_layout,
+        read_bindings,
+        write_bindings,
     })
+}
+
+/// Reads `NonReadable` / `NonWritable` decorations from SPIR-V so the command
+/// recorder can insert barriers only for actual read-after-write, write-after-
+/// read and write-after-write hazards. Bindings that cannot be classified are
+/// conservatively treated as read-write.
+fn reflect_access(words: &[u32], binding_count: u32) -> (Arc<[u32]>, Arc<[u32]>) {
+    #[derive(Default, Clone, Copy)]
+    struct Decoration {
+        set: Option<u32>,
+        binding: Option<u32>,
+        non_readable: bool,
+        non_writable: bool,
+    }
+
+    const OP_VARIABLE: u16 = 59;
+    const OP_DECORATE: u16 = 71;
+    const DECORATION_NON_WRITABLE: u32 = 24;
+    const DECORATION_NON_READABLE: u32 = 25;
+    const DECORATION_BINDING: u32 = 33;
+    const DECORATION_DESCRIPTOR_SET: u32 = 34;
+
+    let mut decorations: HashMap<u32, Decoration> = HashMap::new();
+    let mut offset = 5usize;
+    while offset < words.len() {
+        let instruction = words[offset];
+        let word_count = (instruction >> 16) as usize;
+        let opcode = (instruction & 0xffff) as u16;
+        if word_count == 0 || offset + word_count > words.len() {
+            break;
+        }
+        let operands = &words[offset + 1..offset + word_count];
+        match opcode {
+            OP_DECORATE if operands.len() >= 2 => {
+                let entry = decorations.entry(operands[0]).or_default();
+                match operands[1] {
+                    DECORATION_NON_WRITABLE => entry.non_writable = true,
+                    DECORATION_NON_READABLE => entry.non_readable = true,
+                    DECORATION_BINDING if operands.len() >= 3 => {
+                        entry.binding = Some(operands[2]);
+                    }
+                    DECORATION_DESCRIPTOR_SET if operands.len() >= 3 => {
+                        entry.set = Some(operands[2]);
+                    }
+                    _ => {}
+                }
+            }
+            OP_VARIABLE if operands.len() >= 2 => {
+                decorations.entry(operands[1]).or_default();
+            }
+            _ => {}
+        }
+        offset += word_count;
+    }
+
+    let mut read = Vec::new();
+    let mut write = Vec::new();
+    for binding in 0..binding_count {
+        let mut found = false;
+        let mut readable = false;
+        let mut writable = false;
+        for decoration in decorations.values() {
+            if decoration.set == Some(0) && decoration.binding == Some(binding) {
+                found = true;
+                readable |= !decoration.non_readable;
+                writable |= !decoration.non_writable;
+            }
+        }
+        if !found {
+            readable = true;
+            writable = true;
+        }
+        if readable {
+            read.push(binding);
+        }
+        if writable {
+            write.push(binding);
+        }
+    }
+    (Arc::from(read), Arc::from(write))
 }

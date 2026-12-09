@@ -8,13 +8,14 @@ use parking_lot::RwLock;
 
 use crate::err::VulkanKernelError;
 use crate::kernel::{descriptor_bindings, trace_count, KernelName};
+use crate::runtime::fx::FxBuildHasher;
 use crate::runtime::{
-    buffer_usage, write_buffer_descriptors, BufferView, CommandRecorder, ComputePipeline,
-    DescriptorPoolRing, DescriptorSetLayout, GpuAllocator, GpuBuffer, PipelineCache, VulkanContext,
+    buffer_usage, BufferView, CommandRecorder, ComputePipeline, DescriptorPoolRing,
+    DescriptorSetLayout, GpuAllocator, GpuBuffer, PipelineCache, VulkanContext,
 };
 use crate::source::Source;
 
-pub type Pipelines = HashMap<(Source, KernelName), Arc<ComputePipeline>>;
+pub type Pipelines = HashMap<(Source, KernelName), Arc<ComputePipeline>, FxBuildHasher>;
 
 /// Lazy compute-pipeline cache backed by `ash` and `gpu-allocator`.
 pub struct AshKernels {
@@ -23,6 +24,7 @@ pub struct AshKernels {
     descriptor_pool: Arc<DescriptorPoolRing>,
     pipeline_cache: Arc<PipelineCache>,
     pipelines: RwLock<Pipelines>,
+    trace: bool,
     native_bf16: bool,
     native_fp8: bool,
     coopmat_zeros: OnceLock<BufferView<u8>>,
@@ -48,7 +50,8 @@ impl AshKernels {
             allocator,
             descriptor_pool,
             pipeline_cache,
-            pipelines: RwLock::new(Pipelines::new()),
+            pipelines: RwLock::new(HashMap::with_hasher(FxBuildHasher)),
+            trace: std::env::var("CANDLE_VULKAN_TRACE").is_ok(),
             coopmat_zeros: OnceLock::new(),
         })
     }
@@ -99,11 +102,10 @@ impl AshKernels {
         &self,
         slot: usize,
         layout: &DescriptorSetLayout,
-        buffers: &[(u32, vk::Buffer, u64, u64)],
+        buffers: &[(u32, Arc<GpuBuffer>, u64, u64)],
     ) -> Result<vk::DescriptorSet, VulkanKernelError> {
-        let set = self.descriptor_pool.allocate(slot, layout.handle())?;
-        write_buffer_descriptors(&self.context.device, set, buffers)?;
-        Ok(set)
+        self.descriptor_pool
+            .allocate(slot, layout.handle(), buffers)
     }
 
     pub fn load_entry(
@@ -111,7 +113,7 @@ impl AshKernels {
         source: Source,
         name: KernelName,
     ) -> Result<Arc<ComputePipeline>, VulkanKernelError> {
-        if std::env::var("CANDLE_VULKAN_TRACE").is_ok() {
+        if self.trace {
             trace_count(source, name);
         }
         if let Some(entry) = self.pipelines.read().get(&(source, name)) {

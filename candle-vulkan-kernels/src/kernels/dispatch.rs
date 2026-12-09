@@ -34,10 +34,11 @@ pub fn descriptor_set(
     for (_, info) in writes {
         cbb.retain_buffer(info.buffer.clone());
     }
-    let buffers: Vec<(u32, vk::Buffer, u64, u64)> = writes
+    let buffers: Vec<(u32, Arc<GpuBuffer>, u64, u64)> = writes
         .iter()
-        .map(|(binding, info)| (*binding, info.buffer.buffer(), info.offset, info.range))
+        .map(|(binding, info)| (*binding, info.buffer.clone(), info.offset, info.range))
         .collect();
+    cbb.set_descriptor_buffers(&buffers);
     kernels.descriptor_set(cbb.descriptor_slot(), layout, &buffers)
 }
 
