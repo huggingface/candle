@@ -2467,6 +2467,174 @@ fn commands_concurrent_acquisition() {
     commands.wait_until_completed().unwrap();
 }
 
+/// Encoders forget the buffers they wrote once their command buffer has completed (compute and
+/// blit alike), without anything having to clear the map from the outside.
+#[test]
+fn commands_forget_outputs_of_completed_encoders() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let len = 1024;
+    let a = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let b = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &a, 3f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.copy_from_buffer(&a, 0, &b, 0, len * 4);
+    }
+    assert!(commands.is_tracked(&a) && commands.is_tracked(&b));
+    // This is how the readbacks wait, it does not touch the map.
+    commands.flush_and_wait_current().unwrap();
+    assert!(read_to_vec::<f32>(&b, len).iter().all(|&v| v == 3.0));
+    // The completion handlers run on a Metal thread shortly after the command buffer completed.
+    let start = std::time::Instant::now();
+    while commands.is_tracked(&a) || commands.is_tracked(&b) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the outputs of the completed encoders are still tracked: compute {}, blit {}",
+            commands.is_tracked(&a),
+            commands.is_tracked(&b)
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// `wait_until_completed` waits for the command buffers that were committed before it started.
+/// What other threads submit in the meantime is not complete when it returns, and the encoders
+/// that come next (like the blit of a readback) must still wait for it.
+#[test]
+fn commands_wait_does_not_forget_concurrent_encoders() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let n = 2048;
+    let empty_buffer = |len: usize| dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let (lhs, rhs, product) = (
+        empty_buffer(n * n),
+        empty_buffer(n * n),
+        empty_buffer(n * n),
+    );
+    let (marker, scratch) = (empty_buffer(1), empty_buffer(1));
+    let (result, readback) = (empty_buffer(1024), empty_buffer(1024));
+    // Matrix products to keep the GPU busy, so that the wait below takes a while. They are still
+    // in the current command buffer, which is committed, and starts to run, when the wait begins.
+    for _ in 0..24 {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &product,
+        )
+        .unwrap();
+    }
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", 1, &marker, 1f32).unwrap();
+    }
+    thread::scope(|scope| {
+        let (dev, kernels, commands) = (&dev, &kernels, &commands);
+        let (marker, scratch, result) = (&marker, &scratch, &result);
+        let other = scope.spawn(move || {
+            // The wait ends the encoder that wrote `marker`, which registers it. From then on the
+            // main thread is waiting for the work that was committed before, and what this thread
+            // submits comes after it.
+            let start = std::time::Instant::now();
+            while !commands.is_tracked(marker) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                thread::yield_now();
+            }
+            {
+                let encoder = commands.command_encoder().unwrap();
+                call_const_fill(dev, &encoder, kernels, "fill_f32", 1024, result, 7f32).unwrap();
+            }
+            // Like the blit of a readback, this ends the compute encoder and registers `result`.
+            // Nothing is committed, the encoders stay in the current command buffer.
+            let mut blit = commands.blit_command_encoder().unwrap();
+            blit.fill_buffer(scratch, (0, 4), 0);
+        });
+        commands.wait_until_completed().unwrap();
+        other.join().unwrap();
+        assert!(
+            commands.is_tracked(result),
+            "the wait forgot the work that was submitted while it was waiting"
+        );
+        {
+            let mut blit = commands.blit_command_encoder().unwrap();
+            blit.copy_from_buffer(result, 0, &readback, 0, 1024 * 4);
+        }
+        commands.flush_and_wait_current().unwrap();
+        let values = read_to_vec::<f32>(&readback, 1024);
+        assert!(
+            values.iter().all(|&v| v == 7.0),
+            "the readback did not wait for the work of the other thread: {:?}",
+            &values[..4]
+        );
+    });
+    commands.wait_until_completed().unwrap();
+}
+
+/// A completed blit forgets what it wrote, and nothing else: a buffer that an encoder of a later
+/// command buffer wrote since is still pending.
+#[test]
+fn commands_completed_blit_keeps_newer_writers() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let len = 1024;
+    let buffer = || dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let (src, dst, blit_only, scratch) = (buffer(), buffer(), buffer(), buffer());
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &src, 3f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.copy_from_buffer(&src, 0, &dst, 0, len * 4);
+        blit.fill_buffer(&blit_only, (0, len * 4), 0);
+    }
+    // Commit the command buffer of the blit, without waiting for it.
+    commands.flush().unwrap();
+    // A later command buffer, which stays uncommitted: a compute encoder overwrites `dst`, and the
+    // blit that follows ends it, which registers `dst` again.
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &dst, 5f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.fill_buffer(&scratch, (0, len * 4), 0);
+    }
+    // The first command buffer completes some milliseconds after it was committed, long after the
+    // writes above were registered. Its completed handler forgets `blit_only`, and not the newer
+    // writes.
+    let start = std::time::Instant::now();
+    while commands.is_tracked(&blit_only) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the output of the completed blit is still tracked"
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        commands.is_tracked(&dst) && commands.is_tracked(&scratch),
+        "the completion of the first command buffer forgot the writers of the second one"
+    );
+    commands.wait_until_completed().unwrap();
+    assert!(read_to_vec::<f32>(&dst, len).iter().all(|&v| v == 5.0));
+}
+
 #[test]
 fn residency_set_batch_insert_remove() {
     use objc2_metal::MTLResidencySet;

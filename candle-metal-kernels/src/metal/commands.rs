@@ -208,6 +208,23 @@ impl Commands {
             .current
             .blit_command_encoder(&fence, &self.prev_ce_outputs);
 
+        // The blit registers its outputs in `prev_ce_outputs` when it ends. Forget them once the
+        // GPU completes the command buffer, as `end_encoding` does for compute encoders.
+        {
+            let fence_for_cleanup = Arc::clone(&fence);
+            let map_for_cleanup = Arc::clone(&self.prev_ce_outputs);
+            let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let mut map = map_for_cleanup.lock().unwrap();
+                map.retain(|_, f| !Arc::ptr_eq(f, &fence_for_cleanup));
+            });
+            unsafe {
+                state_guard
+                    .current
+                    .as_ref()
+                    .addCompletedHandler(RcBlock::as_ptr(&block))
+            };
+        }
+
         // Wait for all prior encoder fences before any blit commands execute.
         // Required for HazardTrackingModeUntracked: GPU caches are not auto-flushed.
         {
@@ -226,6 +243,14 @@ impl Commands {
             _guard: state_guard,
             state: encoder,
         })
+    }
+
+    /// Whether the last writer of `buffer` has not been seen to complete yet (see `PrevCeOutputs`).
+    /// Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn is_tracked(&self, buffer: &Buffer) -> bool {
+        let ptr = buffer.raw_ptr() as usize;
+        self.prev_ce_outputs.lock().unwrap().contains_key(&ptr)
     }
 
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
@@ -258,8 +283,9 @@ impl Commands {
             }
         }
 
-        self.prev_ce_outputs.lock()?.clear();
-
+        // `prev_ce_outputs` is not cleared: other threads may have submitted encoders since the
+        // snapshot above, and forgetting them would let later encoders run concurrently with them.
+        // Every encoder removes its own entries when its command buffer completes.
         Ok(())
     }
 
