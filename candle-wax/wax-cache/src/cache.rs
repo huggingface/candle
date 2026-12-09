@@ -179,8 +179,7 @@ impl Cache {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let wrote = std::fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
+        let wrote = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes));
         if wrote.is_ok() && std::fs::rename(&tmp, path).is_ok() {
             return;
         }
