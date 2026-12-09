@@ -26,10 +26,14 @@ pub struct CompileKey {
     pub module: &'static str,
     /// The entry point this key compiles.
     pub entry: &'static str,
-    /// Generic arguments, in declared order.
+    /// Generic arguments.
     pub generics: Vec<String>,
-    /// Argument name to strides, in declared order.
+    /// Argument name to strides.
     pub strides: Vec<(String, Vec<i32>)>,
+    /// Argument name to per-dim divisor.
+    /// Powers of two up to 16, so an extent keys five modules rather than one per value.
+    /// See [`wax_frontend::SpecializationBits`].
+    pub shape_div: Vec<(String, Vec<i32>)>,
 }
 
 thread_local! {
@@ -71,6 +75,7 @@ mod tests {
             entry: tag,
             generics: vec!["f16".into()],
             strides: vec![("z".into(), vec![8, 1])],
+            shape_div: Vec::new(),
         }
     }
 
