@@ -23,13 +23,13 @@ pub mod kernels {
         x: &Tensor<E, { [-1, K] }>,
         y: &Tensor<E, { [K, -1] }>,
     ) {
+        let (b_x, b_y, _): (i32, i32, i32) = get_tile_block_id();
         let part_x = x.partition(const_shape![BM, BK]);
         let part_y = y.partition(const_shape![BK, BN]);
-        let pid: (i32, i32, i32) = get_tile_block_id();
         let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
         for i in 0i32..((K + BK - 1) / BK) {
-            let tile_x = part_x.load([pid.0, i]);
-            let tile_y = part_y.load([i, pid.1]);
+            let tile_x = part_x.load([b_x, i]);
+            let tile_y = part_y.load([i, b_y]);
             acc = mmaf(tile_x, tile_y, acc);
         }
         let out: Tile<E, { [BM, BN] }> = convert_tile(acc);
@@ -50,18 +50,18 @@ pub mod kernels {
         x: &Tensor<E, { [-1, K] }>,
         y: &Tensor<E, { [K, -1] }>,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
+        let (b_x, b_y, _): (i32, i32, i32) = get_tile_block_id();
         let xp = x.partition(const_shape![BM, BK]);
         let yp = y.partition(const_shape![BK, BN]);
         let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
         for i in 0i32..((K + BK - 1) / BK) {
-            acc = mmaf(xp.load([pid.0, i]), yp.load([i, pid.1]), acc);
+            acc = mmaf(xp.load([b_x, i]), yp.load([i, b_y]), acc);
         }
         let ztok: Token = get_tensor_token(z);
         let mut zp: PartitionMut<E, { [BM, BN] }> =
             unsafe { make_partition_view_mut(z, const_shape![BM, BN], padding::Zero, ztok) };
         let narrowed: Tile<E, { [BM, BN] }> = convert_tile(acc);
-        unsafe { zp.store(narrowed, [pid.0, pid.1]) };
+        unsafe { zp.store(narrowed, [b_x, b_y]) };
     }
 
     /// Batched gemm on the grid's x axis.
@@ -77,14 +77,38 @@ pub mod kernels {
         x: &Tensor<E, { [-1, -1, K] }>,
         y: &Tensor<E, { [-1, K, -1] }>,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let batch_idx = pid.0;
-        let m_idx = pid.1;
-        let n_idx = pid.2;
+        let (batch_idx, m_idx, n_idx): (i32, i32, i32) = get_tile_block_id();
         let part_x = x.partition(const_shape![1, BM, BK]);
         let part_y = y.partition(const_shape![1, BK, BN]);
         let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
         for i in 0i32..((K + BK - 1) / BK) {
+            let tile_x: Tile<E, { [BM, BK] }> = part_x
+                .load([batch_idx, m_idx, i])
+                .reshape(const_shape![BM, BK]);
+            let tile_y: Tile<E, { [BK, BN] }> = part_y
+                .load([batch_idx, i, n_idx])
+                .reshape(const_shape![BK, BN]);
+            acc = mmaf(tile_x, tile_y, acc);
+        }
+        let out: Tile<E, { [BM, BN] }> = convert_tile(acc);
+        z.store(out.reshape(const_shape![1, BM, BN]));
+    }
+
+    /// `gemm_batched` with the reduction extent read at runtime instead of baked as `K`.
+    /// Decode attention's `att @ v` has `K = kv_len`, so a baked `K` is a new module per token.
+    #[wax_macro::entry()]
+    pub fn gemm_batched_dyn<E: ElementType, const BM: i32, const BN: i32, const BK: i32>(
+        z: &mut Tensor<E, { [1, BM, BN] }>,
+        x: &Tensor<E, { [-1, -1, -1] }>,
+        y: &Tensor<E, { [-1, -1, -1] }>,
+    ) {
+        let (batch_idx, m_idx, n_idx): (i32, i32, i32) = get_tile_block_id();
+        let part_x = x.partition(const_shape![1, BM, BK]);
+        let part_y = y.partition(const_shape![1, BK, BN]);
+        let k: i32 = get_shape_dim(x.shape(), 2i32);
+        let trips: i32 = k / BK;
+        let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
+        for i in 0i32..trips {
             let tile_x: Tile<E, { [BM, BK] }> = part_x
                 .load([batch_idx, m_idx, i])
                 .reshape(const_shape![BM, BK]);
@@ -110,15 +134,17 @@ pub mod kernels {
         x: &Tensor<E, { [-1, -1, K] }>,
         y: &Tensor<E, { [-1, K, -1] }>,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
+        let (batch_idx, m_idx, n_idx): (i32, i32, i32) = get_tile_block_id();
         let part_x = x.partition(const_shape![1, BM, BK]);
         let part_y = y.partition(const_shape![1, BK, BN]);
         let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
         for i in 0i32..((K + BK - 1) / BK) {
-            let tile_x: Tile<E, { [BM, BK] }> =
-                part_x.load([pid.0, pid.1, i]).reshape(const_shape![BM, BK]);
-            let tile_y: Tile<E, { [BK, BN] }> =
-                part_y.load([pid.0, i, pid.2]).reshape(const_shape![BK, BN]);
+            let tile_x: Tile<E, { [BM, BK] }> = part_x
+                .load([batch_idx, m_idx, i])
+                .reshape(const_shape![BM, BK]);
+            let tile_y: Tile<E, { [BK, BN] }> = part_y
+                .load([batch_idx, i, n_idx])
+                .reshape(const_shape![BK, BN]);
             acc = mmaf(tile_x, tile_y, acc);
         }
         let ztok: Token = get_tensor_token(z);
@@ -126,7 +152,7 @@ pub mod kernels {
             unsafe { make_partition_view_mut(z, const_shape![1, BM, BN], padding::Zero, ztok) };
         let flat: Tile<E, { [BM, BN] }> = convert_tile(acc);
         let narrowed: Tile<E, { [1, BM, BN] }> = flat.reshape(const_shape![1, BM, BN]);
-        unsafe { zp.store(narrowed, [pid.0, pid.1, pid.2]) };
+        unsafe { zp.store(narrowed, [batch_idx, m_idx, n_idx]) };
     }
 }
 
@@ -134,6 +160,7 @@ pub const MODULE_NAME: &str = "kernels";
 pub const ENTRY: &str = "gemm";
 pub const ENTRY_PADDED: &str = "gemm_padded";
 pub const ENTRY_BATCHED: &str = "gemm_batched";
+pub const ENTRY_BATCHED_DYN: &str = "gemm_batched_dyn";
 pub const ENTRY_BATCHED_PADDED: &str = "gemm_batched_padded";
 pub const SOURCE_HASH: &str = kernels::SOURCE_HASH;
 
