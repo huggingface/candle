@@ -1837,6 +1837,69 @@ fn repeat_with_zero_factor(device: &Device) -> Result<()> {
     Ok(())
 }
 
+// Copying an empty tensor must not reach the device as a zero-sized blit: the Metal API
+// validation layer (`MTL_DEBUG_LAYER=1`) aborts the process on one. Without the layer these tests
+// only check the results.
+fn zero_sized_to_vec(device: &Device) -> Result<()> {
+    let empty = Tensor::zeros((0, 4), DType::F32, device)?;
+    assert!(empty.to_vec2::<f32>()?.is_empty());
+    let on_cpu = empty.to_device(&Device::Cpu)?;
+    assert_eq!(on_cpu.dims(), &[0, 4]);
+    assert!(on_cpu.to_vec2::<f32>()?.is_empty());
+
+    let empty = Tensor::zeros(0, DType::U8, device)?;
+    assert!(empty.to_vec1::<u8>()?.is_empty());
+    Ok(())
+}
+
+fn zero_sized_cat_slice_set(device: &Device) -> Result<()> {
+    // Every piece is empty along the dimension that is concatenated.
+    let empty_rows = Tensor::zeros((0, 4), DType::F32, device)?;
+    assert_eq!(Tensor::cat(&[&empty_rows, &empty_rows], 0)?.dims(), &[0, 4]);
+    assert_eq!(
+        Tensor::stack(&[&empty_rows, &empty_rows], 0)?.dims(),
+        &[2, 0, 4]
+    );
+    let empty_cols = Tensor::zeros((4, 0), DType::F32, device)?;
+    assert_eq!(Tensor::cat(&[&empty_cols, &empty_cols], 1)?.dims(), &[4, 0]);
+
+    // The pieces around an empty one are copied as usual.
+    let t = Tensor::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let no_rows = Tensor::zeros((0, 2), DType::F32, device)?;
+    let no_cols = Tensor::zeros((2, 0), DType::F32, device)?;
+    let cat = Tensor::cat(&[&no_rows, &t, &no_rows], 0)?;
+    assert_eq!(cat.to_vec2::<f32>()?, [[1., 2.], [3., 4.]]);
+    let cat = Tensor::cat(&[&no_cols, &t, &no_cols], 1)?;
+    assert_eq!(cat.to_vec2::<f32>()?, [[1., 2.], [3., 4.]]);
+
+    // slice_set between empty tensors, then of an empty tensor into one that holds data.
+    let dst = Tensor::zeros((4, 0), DType::F32, device)?;
+    dst.slice_set(&Tensor::zeros((4, 0), DType::F32, device)?, 1, 0)?;
+    let dst = Tensor::zeros((0, 3), DType::F32, device)?;
+    dst.slice_set(&Tensor::zeros((0, 3), DType::F32, device)?, 1, 0)?;
+    t.slice_set(&no_rows, 0, 1)?;
+    assert_eq!(t.to_vec2::<f32>()?, [[1., 2.], [3., 4.]]);
+    Ok(())
+}
+
+fn zero_sized_copy(device: &Device) -> Result<()> {
+    let empty = Tensor::zeros((0, 4), DType::F32, device)?;
+    assert_eq!(empty.force_contiguous()?.dims(), &[0, 4]);
+
+    // Scattering an empty tensor leaves the destination as it was.
+    let t = Tensor::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let no_rows = Tensor::zeros((0, 2), DType::F32, device)?;
+    let scattered = t.slice_scatter0(&no_rows, 1)?;
+    assert_eq!(scattered.to_vec2::<f32>()?, [[1., 2.], [3., 4.]]);
+
+    // A transposed piece makes `cat` copy each piece on its own.
+    let t = Tensor::arange(0f32, 8., device)?.reshape((4, 2))?.t()?;
+    assert!(!t.is_contiguous());
+    let cat = Tensor::cat(&[&empty, &t, &empty], 0)?;
+    assert_eq!(cat.to_vec2::<f32>()?, [[0., 2., 4., 6.], [1., 3., 5., 7.]]);
+    Ok(())
+}
+
 fn meshgrid_with_empty_axis(device: &Device) -> Result<()> {
     let empty_axis = Tensor::from_vec(Vec::<f32>::new(), 0, device)?;
     let coordinates = Tensor::new(&[10f32, 20., 30.], device)?;
@@ -1925,6 +1988,24 @@ test_device!(
     repeat_with_zero_factor_cpu,
     repeat_with_zero_factor_gpu,
     repeat_with_zero_factor_metal
+);
+test_device!(
+    zero_sized_to_vec,
+    zero_sized_to_vec_cpu,
+    zero_sized_to_vec_gpu,
+    zero_sized_to_vec_metal
+);
+test_device!(
+    zero_sized_cat_slice_set,
+    zero_sized_cat_slice_set_cpu,
+    zero_sized_cat_slice_set_gpu,
+    zero_sized_cat_slice_set_metal
+);
+test_device!(
+    zero_sized_copy,
+    zero_sized_copy_cpu,
+    zero_sized_copy_gpu,
+    zero_sized_copy_metal
 );
 test_device!(
     meshgrid_with_empty_axis,
