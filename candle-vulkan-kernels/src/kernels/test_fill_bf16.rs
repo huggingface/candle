@@ -3,21 +3,22 @@
 //! bfloat16 support; `call_test_fill_bf16_emulated` uses raw 16-bit stores for
 //! devices without native bfloat16. Both leave element `i` holding the bit
 //! pattern `i`.
-use vulkano::buffer::{BufferContents, Subbuffer};
-use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
+use crate::runtime::BufferView;
+use crate::runtime::CommandRecorder;
 
 use crate::err::VulkanKernelError;
-use crate::kernel::{KernelName, Kernels};
+use crate::kernel::KernelName;
+use crate::kernel_ash::AshKernels;
 use crate::kernels::dispatch::dispatch_single_buffer;
 use crate::source::Source;
 /// Threads per workgroup in the bf16 fill shaders (their `numthreads` is 256).
 const WORKGROUP_SIZE: usize = 256;
 /// Fills the first `min(total, 65536)` elements of `out` with their index
 /// reinterpreted as a bfloat16 bit pattern, using native bfloat16.
-pub fn call_test_fill_bf16_native<T: BufferContents>(
-    cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-    kernels: &Kernels,
-    out: &Subbuffer<[T]>,
+pub fn call_test_fill_bf16_native<T>(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    out: &BufferView<T>,
     total: usize,
 ) -> Result<(), VulkanKernelError> {
     dispatch_single_buffer(
@@ -32,10 +33,10 @@ pub fn call_test_fill_bf16_native<T: BufferContents>(
 }
 /// Fills the first `min(total, 65536)` elements of `out` with their index as a
 /// raw 16-bit pattern (no native bfloat16 required).
-pub fn call_test_fill_bf16_emulated<T: BufferContents>(
-    cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-    kernels: &Kernels,
-    out: &Subbuffer<[T]>,
+pub fn call_test_fill_bf16_emulated<T>(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    out: &BufferView<T>,
     total: usize,
 ) -> Result<(), VulkanKernelError> {
     dispatch_single_buffer(

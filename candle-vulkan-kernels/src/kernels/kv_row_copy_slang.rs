@@ -2,22 +2,13 @@
 //! one new value row into pre-allocated caches in a single dispatch.
 //! Parameters travel through the pipeline's push constant block.
 use crate::err::VulkanKernelError;
-use crate::kernel::{KernelName, Kernels};
+use crate::kernel::KernelName;
+use crate::kernel_ash::AshKernels;
+use crate::kernels::dispatch::{buf_info, descriptor_set};
 use crate::push_constants::KvRowCopyParams;
+use crate::runtime::BufferView;
+use crate::runtime::CommandRecorder;
 use crate::source::Source;
-use vulkano::buffer::Subbuffer;
-use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
-use vulkano::descriptor_set::{DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet};
-use vulkano::pipeline::PipelineBindPoint;
-
-fn buf_info<T>(buf: &Subbuffer<[T]>) -> DescriptorBufferInfo<'_> {
-    DescriptorBufferInfo {
-        buffer: Some(buf.buffer()),
-        offset: buf.offset(),
-        range: Some(buf.size()),
-        ..Default::default()
-    }
-}
 
 /// Records the fused KV row-append dispatch: `src_k`/`src_v` each hold
 /// `(heads * head_dim)` f32 values (head-major), and the row is written to
@@ -25,14 +16,14 @@ fn buf_info<T>(buf: &Subbuffer<[T]>) -> DescriptorBufferInfo<'_> {
 /// `params` (`heads`, `head_dim`, `row`, `stride`) is pushed through the
 /// pipeline's push constant block.
 pub fn call_kv_row_copy_slang(
-    cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-    kernels: &Kernels,
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
     source: Source,
     name: KernelName,
-    src_k: &Subbuffer<[f32]>,
-    src_v: &Subbuffer<[f32]>,
-    dst_k: &Subbuffer<[half::f16]>,
-    dst_v: &Subbuffer<[half::f16]>,
+    src_k: &BufferView<f32>,
+    src_v: &BufferView<f32>,
+    dst_k: &BufferView<half::f16>,
+    dst_v: &BufferView<half::f16>,
     params: &KvRowCopyParams,
     total: usize,
 ) -> Result<(), VulkanKernelError> {
@@ -41,22 +32,17 @@ pub fn call_kv_row_copy_slang(
     let src_v_info = buf_info(src_v);
     let dst_k_info = buf_info(dst_k);
     let dst_v_info = buf_info(dst_v);
-    let writes = vec![
-        WriteDescriptorSet::buffer(0, &src_k_info),
-        WriteDescriptorSet::buffer(1, &src_v_info),
-        WriteDescriptorSet::buffer(2, &dst_k_info),
-        WriteDescriptorSet::buffer(3, &dst_v_info),
+    let writes = [
+        (0, src_k_info),
+        (1, src_v_info),
+        (2, dst_k_info),
+        (3, dst_v_info),
     ];
-    let set = DescriptorSet::new(kernels.dss_alloc(), &entry.set_layout, &writes, &[])
-        .map_err(|e| VulkanKernelError::DescriptorSet(e.to_string()))?;
-    cbb.bind_pipeline_compute(entry.pipeline.clone())
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    cbb.bind_descriptor_sets(PipelineBindPoint::Compute, entry.layout.clone(), 0, set)
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    cbb.push_constants(entry.layout.clone(), 0, *params)
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
     let groups = total.div_ceil(256);
-    unsafe { cbb.dispatch([groups as u32, 1, 1]) }
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
+    cbb.dispatch([groups as u32, 1, 1]);
     Ok(())
 }

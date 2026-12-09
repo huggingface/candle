@@ -1519,8 +1519,10 @@ impl Source {
             Self::Rope => ROPE_SPV,
         };
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     }
     /// Raw SPIR-V words for the native variant of this shader
@@ -1586,8 +1588,10 @@ impl Source {
         }
         Some(
             bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect(),
         )
     }

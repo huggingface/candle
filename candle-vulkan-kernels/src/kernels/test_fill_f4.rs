@@ -2,19 +2,20 @@
 //! `i` writes byte `i` (for `i` in 0..16). Used to validate F4
 //! VRAM round-trips end to end.
 use crate::err::VulkanKernelError;
-use crate::kernel::{KernelName, Kernels};
+use crate::kernel::KernelName;
+use crate::kernel_ash::AshKernels;
 use crate::kernels::dispatch::dispatch_single_buffer;
+use crate::runtime::BufferView;
+use crate::runtime::CommandRecorder;
 use crate::source::Source;
-use vulkano::buffer::{BufferContents, Subbuffer};
-use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
 /// Threads per workgroup in `fill_f4.slang` (its `numthreads` is 256).
 const WORKGROUP_SIZE: usize = 256;
 /// Fills the first `total` elements of `out` with distinct f4 values. `out`
 /// must be a one-byte-per-element storage buffer (e.g. microfloat::f4).
-pub fn call_test_fill_f4<T: BufferContents>(
-    cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-    kernels: &Kernels,
-    out: &Subbuffer<[T]>,
+pub fn call_test_fill_f4<T>(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    out: &BufferView<T>,
     total: usize,
 ) -> Result<(), VulkanKernelError> {
     dispatch_single_buffer(

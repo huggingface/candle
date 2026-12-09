@@ -15,7 +15,8 @@ byteorder = { workspace = true }
 candle-kernels = { workspace = true, optional = true }
 candle-metal-kernels = { workspace = true, optional = true }
 candle-vulkan-kernels = { workspace = true, optional = true }
-vulkano = { workspace = true, optional = true }
+ash = { workspace = true, optional = true }
+gpu-allocator = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
@@ -49,7 +50,6 @@ microfloat = { workspace = true }
 candle-vulkan-kernels = { workspace = true }
 clap = { workspace = true }
 criterion = { workspace = true }
-vulkano = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
@@ -66,7 +66,7 @@ metal = [
     "dep:candle-metal-kernels",
 ]
 metal-debug-labels = ["metal", "candle-metal-kernels/debug-labels"]
-vulkan = ["dep:candle-vulkan-kernels", "dep:vulkano"]
+vulkan = ["dep:candle-vulkan-kernels", "dep:ash", "dep:gpu-allocator"]
 
 [[bench]]
 name = "bench_main"
