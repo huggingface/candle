@@ -1356,6 +1356,9 @@ impl Tensor {
         let kernel_size = kernel_size.to_usize2();
         let stride = stride.to_usize2();
         let (n, c, h, w) = self.dims4()?;
+        if kernel_size.0 == 0 || kernel_size.1 == 0 || stride.0 == 0 || stride.1 == 0 {
+            bail!("kernel-size {kernel_size:?} and stride {stride:?} must be non-zero")
+        }
         if h < kernel_size.0 || w < kernel_size.1 {
             bail!("kernel-size {kernel_size:?} is larger than the input size {h},{w}")
         }
@@ -1394,6 +1397,9 @@ impl Tensor {
         let kernel_size = kernel_size.to_usize2();
         let stride = stride.to_usize2();
         let (n, c, h, w) = self.dims4()?;
+        if kernel_size.0 == 0 || kernel_size.1 == 0 || stride.0 == 0 || stride.1 == 0 {
+            bail!("kernel-size {kernel_size:?} and stride {stride:?} must be non-zero")
+        }
         if h < kernel_size.0 || w < kernel_size.1 {
             bail!("kernel-size {kernel_size:?} is larger than the input size {h},{w}")
         }
