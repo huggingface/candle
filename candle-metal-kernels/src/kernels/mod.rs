@@ -29,6 +29,6 @@ pub use quantized_moe::*;
 pub use random::*;
 pub use reduce::*;
 pub use sdpa::{call_sdpa_full, call_sdpa_vector, call_sdpa_vector_2pass, SdpaDType};
-pub use sort::{call_arg_sort, call_mlx_arg_sort};
+pub use sort::{call_arg_sort, call_mlx_arg_sort, call_mlx_arg_sort_with_order};
 pub use ternary::call_where_cond;
 pub use unary::*;

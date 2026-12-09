@@ -697,7 +697,13 @@ fn mlx_sort() {
 
 /// Checks that every row of `idx` (the output of an arg sort) is a permutation of the columns that
 /// sorts the same row of `keys`. The order of equal keys is not specified.
-fn check_arg_sort<T: PartialOrd + Copy>(what: &str, idx: &[u32], keys: &[T], ncols: usize) {
+fn check_arg_sort<T: PartialOrd + Copy>(
+    what: &str,
+    idx: &[u32],
+    keys: &[T],
+    ncols: usize,
+    ascending: bool,
+) {
     for (row, (idx, keys)) in idx.chunks(ncols).zip(keys.chunks(ncols)).enumerate() {
         let mut seen = vec![false; ncols];
         for (j, &i) in idx.iter().enumerate() {
@@ -705,16 +711,18 @@ fn check_arg_sort<T: PartialOrd + Copy>(what: &str, idx: &[u32], keys: &[T], nco
             assert!(i < ncols, "{what}: index {i} in row {row}");
             assert!(!seen[i], "{what}: index {i} twice in row {row}");
             seen[i] = true;
-            assert!(
-                j == 0 || keys[idx[j - 1] as usize] <= keys[i],
-                "{what}: row {row} is not sorted at {j}"
-            );
+            if j > 0 {
+                let (prev, key) = (keys[idx[j - 1] as usize], keys[i]);
+                let ordered = if ascending { prev <= key } else { prev >= key };
+                assert!(ordered, "{what}: row {row} is not sorted at {j}");
+            }
         }
     }
 }
 
-/// Sorts rows of every type that `call_mlx_arg_sort` takes, from rows that fit in a single block
-/// (4096 columns, 2048 for i64) to rows that are sorted in several blocks and merged.
+/// Sorts rows of every type that `call_mlx_arg_sort_with_order` takes, in both orders, from rows
+/// that fit in a single block (4096 columns, 2048 for i64) to rows that are sorted in several
+/// blocks and merged.
 #[test]
 fn mlx_sort_dtypes() {
     use rand::SeedableRng;
@@ -783,25 +791,28 @@ fn mlx_sort_dtypes() {
                     upload(&device, &vals, |v| v as f64)
                 }
             };
-            // An index that is not written stays an invalid one.
-            let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
-            let encoder = commands.command_encoder().unwrap();
-            call_mlx_arg_sort(
-                &device,
-                &encoder,
-                &kernels,
-                dtype,
-                nrows,
-                ncols,
-                BufferOffset::zero_offset(&input),
-                &output,
-            )
-            .unwrap();
-            drop(encoder);
-            commands.wait_until_completed().unwrap();
-            let idx = read_to_vec::<u32>(&output, nrows * ncols);
-            let what = format!("{dtype:?} {nrows}x{ncols}");
-            check_arg_sort(&what, &idx, &keys, ncols);
+            for ascending in [true, false] {
+                // An index that is not written stays an invalid one.
+                let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+                let encoder = commands.command_encoder().unwrap();
+                call_mlx_arg_sort_with_order(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    ascending,
+                    nrows,
+                    ncols,
+                    BufferOffset::zero_offset(&input),
+                    &output,
+                )
+                .unwrap();
+                drop(encoder);
+                commands.wait_until_completed().unwrap();
+                let idx = read_to_vec::<u32>(&output, nrows * ncols);
+                let what = format!("{dtype:?} {nrows}x{ncols} ascending={ascending}");
+                check_arg_sort(&what, &idx, &keys, ncols, ascending);
+            }
         }
     }
 }
@@ -819,23 +830,27 @@ fn mlx_sort_many_blocks() {
         .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32)
         .collect();
     let input = new_buffer(&device, &vals);
-    let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
-    let encoder = commands.command_encoder().unwrap();
-    call_mlx_arg_sort(
-        &device,
-        &encoder,
-        &kernels,
-        DType::F32,
-        nrows,
-        ncols,
-        BufferOffset::zero_offset(&input),
-        &output,
-    )
-    .unwrap();
-    drop(encoder);
-    commands.wait_until_completed().unwrap();
-    let idx = read_to_vec::<u32>(&output, nrows * ncols);
-    check_arg_sort(&format!("{nrows}x{ncols}"), &idx, &vals, ncols);
+    for ascending in [true, false] {
+        let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_arg_sort_with_order(
+            &device,
+            &encoder,
+            &kernels,
+            DType::F32,
+            ascending,
+            nrows,
+            ncols,
+            BufferOffset::zero_offset(&input),
+            &output,
+        )
+        .unwrap();
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        let idx = read_to_vec::<u32>(&output, nrows * ncols);
+        let what = format!("{nrows}x{ncols} ascending={ascending}");
+        check_arg_sort(&what, &idx, &vals, ncols, ascending);
+    }
 }
 
 #[test]
