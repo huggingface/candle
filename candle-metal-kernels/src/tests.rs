@@ -806,6 +806,38 @@ fn mlx_sort_dtypes() {
     }
 }
 
+/// Rows of 1024 blocks or more, of 4096 columns each: the partitions of the rows that follow the
+/// first one have to be found where the merge reads them.
+#[test]
+fn mlx_sort_many_blocks() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let (nrows, ncols) = (2, 4096 * 1024 + 1);
+    // Many ties, the order of equal values is not specified.
+    let vals: Vec<f32> = (0..nrows * ncols)
+        .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32)
+        .collect();
+    let input = new_buffer(&device, &vals);
+    let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+    let encoder = commands.command_encoder().unwrap();
+    call_mlx_arg_sort(
+        &device,
+        &encoder,
+        &kernels,
+        DType::F32,
+        nrows,
+        ncols,
+        BufferOffset::zero_offset(&input),
+        &output,
+    )
+    .unwrap();
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    let idx = read_to_vec::<u32>(&output, nrows * ncols);
+    check_arg_sort(&format!("{nrows}x{ncols}"), &idx, &vals, ncols);
+}
+
 #[test]
 fn index_select() {
     let embedding = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];

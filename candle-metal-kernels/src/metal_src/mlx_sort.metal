@@ -641,7 +641,9 @@ template <
       BLOCK_THREADS,
       N_PER_THREAD>;
 
-  block_partitions += tid.y * tgp_dims.x;
+  // mb_block_merge reads the partitions of a row at tid.y * (n_blocks + 1), which is
+  // not tgp_dims.x when there are 1024 blocks or more.
+  block_partitions += tid.y * (n_blocks + 1);
   dev_vals += tid.y * size_sorted_axis;
   dev_idxs += tid.y * size_sorted_axis;
 
