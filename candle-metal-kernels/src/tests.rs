@@ -695,6 +695,117 @@ fn mlx_sort() {
     }
 }
 
+/// Checks that every row of `idx` (the output of an arg sort) is a permutation of the columns that
+/// sorts the same row of `keys`. The order of equal keys is not specified.
+fn check_arg_sort<T: PartialOrd + Copy>(what: &str, idx: &[u32], keys: &[T], ncols: usize) {
+    for (row, (idx, keys)) in idx.chunks(ncols).zip(keys.chunks(ncols)).enumerate() {
+        let mut seen = vec![false; ncols];
+        for (j, &i) in idx.iter().enumerate() {
+            let i = i as usize;
+            assert!(i < ncols, "{what}: index {i} in row {row}");
+            assert!(!seen[i], "{what}: index {i} twice in row {row}");
+            seen[i] = true;
+            assert!(
+                j == 0 || keys[idx[j - 1] as usize] <= keys[i],
+                "{what}: row {row} is not sorted at {j}"
+            );
+        }
+    }
+}
+
+/// Sorts rows of every type that `call_mlx_arg_sort` takes, from rows that fit in a single block
+/// (4096 columns, 2048 for i64) to rows that are sorted in several blocks and merged.
+#[test]
+fn mlx_sort_dtypes() {
+    use rand::SeedableRng;
+    use rand_distr::Distribution;
+
+    // The buffer of the values and the values themselves as exact f64.
+    fn upload<T: Copy>(device: &Device, vals: &[T], key: impl Fn(T) -> f64) -> (Buffer, Vec<f64>) {
+        (
+            new_buffer(device, vals),
+            vals.iter().map(|&v| key(v)).collect(),
+        )
+    }
+
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(299792458);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [
+            (3usize, 100usize),
+            (2, 1000),
+            (3, 3000),
+            (2, 4096),
+            (2, 4097),
+            (4, 16000),
+        ] {
+            let mut vals: Vec<f32> = (0..nrows * ncols)
+                .map(|_| normal.sample(&mut rng))
+                .collect();
+            // Values equal to the limits of the type, which are the ones that pad a block, and
+            // ties: u8 has few distinct values and f16, bf16 are rounded.
+            for row in vals.chunks_mut(ncols) {
+                row[0] = f32::INFINITY;
+                row[1] = f32::NEG_INFINITY;
+                row[ncols / 2] = f32::NEG_INFINITY;
+                row[ncols - 1] = f32::INFINITY;
+            }
+            let (input, keys) = match dtype {
+                DType::F32 => upload(&device, &vals, |v| v as f64),
+                DType::F16 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| f16::from_f32(v)).collect();
+                    upload(&device, &vals, |v| v.to_f64())
+                }
+                DType::BF16 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+                    upload(&device, &vals, |v| v.to_f64())
+                }
+                DType::U8 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 40. + 128.) as u8).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+                DType::U32 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 1e9 + 2e9) as u32).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+                DType::I64 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 1e12) as i64).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+            };
+            // An index that is not written stays an invalid one.
+            let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+            let encoder = commands.command_encoder().unwrap();
+            call_mlx_arg_sort(
+                &device,
+                &encoder,
+                &kernels,
+                dtype,
+                nrows,
+                ncols,
+                BufferOffset::zero_offset(&input),
+                &output,
+            )
+            .unwrap();
+            drop(encoder);
+            commands.wait_until_completed().unwrap();
+            let idx = read_to_vec::<u32>(&output, nrows * ncols);
+            let what = format!("{dtype:?} {nrows}x{ncols}");
+            check_arg_sort(&what, &idx, &keys, ncols);
+        }
+    }
+}
+
 #[test]
 fn index_select() {
     let embedding = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
