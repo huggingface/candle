@@ -191,8 +191,7 @@ pub(crate) fn load_view(
     ctx: &mut Context,
     ins: Ins<'_>,
     view: Value,
-    i0: Value,
-    i1: Value,
+    idx: &[Value],
     tok: Value,
     tile_ty: &Type,
 ) -> pliron::result::Result<Value> {
@@ -201,7 +200,7 @@ pub(crate) fn load_view(
         ctx,
         ins,
         Opcode::LoadViewTko,
-        &[&[view], &[i0, i1], &[tok]],
+        &[&[view], idx, &[tok]],
         &[tile_ty.clone(), Type::Token],
         &attrs,
     )?[0])
@@ -216,8 +215,7 @@ pub(crate) fn store_view(
     ins: Ins<'_>,
     value: Value,
     view: Value,
-    i0: Value,
-    i1: Value,
+    idx: &[Value],
     tok: Value,
 ) -> pliron::result::Result<()> {
     let attrs = [("memory_ordering_semantics", Attribute::i32(0))];
@@ -225,7 +223,7 @@ pub(crate) fn store_view(
         ctx,
         ins,
         Opcode::StoreViewTko,
-        &[&[value], &[view], &[i0, i1], &[tok]],
+        &[&[value], &[view], idx, &[tok]],
         &[Type::Token],
         &attrs,
     )?;
@@ -272,11 +270,26 @@ pub(crate) fn tensor_view(
     base: Value,
     tv: &TensorViewType,
 ) -> pliron::result::Result<Value> {
+    tensor_view_dyn(ctx, ins, base, tv, &[], &[])
+}
+
+/// [`tensor_view`], supplying the extents of its [`crate::DYNAMIC`] dimensions.
+///
+/// One value per dynamic dimension, in dimension order. They become promoted kernel scalars,
+/// which is what keeps the extent out of the module.
+pub(crate) fn tensor_view_dyn(
+    ctx: &mut Context,
+    ins: Ins<'_>,
+    base: Value,
+    tv: &TensorViewType,
+    dyn_shape: &[Value],
+    dyn_strides: &[Value],
+) -> pliron::result::Result<Value> {
     Ok(emit_at_segmented(
         ctx,
         ins,
         Opcode::MakeTensorView,
-        &[&[base], &[], &[]],
+        &[&[base], dyn_shape, dyn_strides],
         &[Type::TensorView(tv.clone())],
         &[],
     )?[0])

@@ -1001,7 +1001,7 @@ mod store_bounds {
         let i0 = const_i32(&mut m.ctx, ins, 0).unwrap();
         let i1 = const_i32(&mut m.ctx, ins, 0).unwrap();
         // The op verifier runs on emission, so an unbounded store is refused right here.
-        store_view(&mut m.ctx, ins, value, pv, i0, i1, tok).map_err(|e| format!("{e:?}"))?;
+        store_view(&mut m.ctx, ins, value, pv, &[i0, i1], tok).map_err(|e| format!("{e:?}"))?;
         terminator(&mut m.ctx, ins, crate::Opcode::Return, &[]).unwrap();
         m.verify()
     }

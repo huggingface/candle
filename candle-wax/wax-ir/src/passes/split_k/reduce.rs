@@ -226,7 +226,7 @@ pub fn build(
     let rows_c = const_i32(ctx, bins, rows)?;
     let s_off = bin(ctx, bins, Opcode::MulI, s_a, rows_c)?;
     let prow = bin(ctx, bins, Opcode::AddI, s_off, row)?;
-    let load = load_view(ctx, bins, pv_part, prow, blk, tok_part, &row_tile)?;
+    let load = load_view(ctx, bins, pv_part, &[prow, blk], tok_part, &row_tile)?;
     let sum = binf(ctx, bins, Opcode::AddF, carry, load)?;
     terminator(ctx, bins, Opcode::Continue, &[sum])?;
 
@@ -248,7 +248,7 @@ pub fn build(
         convert(ctx, ins, res, &tile(&[1, lanes], out_elem.clone()))?
     };
     // Store output and return.
-    store_view(ctx, ins, value, pv_out, row, blk, tok_out)?;
+    store_view(ctx, ins, value, pv_out, &[row, blk], tok_out)?;
     terminator(ctx, ins, Opcode::Return, &[])?;
     crate::build::mark_entry_in(ctx, f);
 
