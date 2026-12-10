@@ -1792,10 +1792,14 @@ impl BackendStorage for MetalStorage {
             )
         }
         if src_s == d2 && dst_s == d2 {
+            let length = d1 * d2 * self.dtype.size_in_bytes();
+            if length == 0 {
+                // Nothing to copy, and Metal's API validation layer rejects zero-sized blits.
+                return Ok(());
+            }
             let mut blit = self.device.blit_command_encoder()?;
             blit.set_label("copy2d_contiguous");
             let src_offset = src_o * self.dtype.size_in_bytes();
-            let length = d1 * d2 * self.dtype.size_in_bytes();
             let dst_offset = dst_o * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
@@ -1836,10 +1840,14 @@ impl BackendStorage for MetalStorage {
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
         if src_l.is_contiguous() && self.dtype == dst.dtype() {
+            let length = src_l.shape().elem_count() * self.dtype.size_in_bytes();
+            if length == 0 {
+                // Nothing to copy, and Metal's API validation layer rejects zero-sized blits.
+                return Ok(());
+            }
             let mut blit = self.device.blit_command_encoder()?;
             blit.set_label("copy_contiguous");
             let src_offset = src_l.start_offset() * self.dtype.size_in_bytes();
-            let length = src_l.shape().elem_count() * self.dtype.size_in_bytes();
             let dst_offset = dst_offset * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
@@ -2002,6 +2010,10 @@ impl MetalStorage {
 
     pub(crate) fn to_cpu<T: Clone>(&self) -> Result<Vec<T>> {
         let size = self.count * self.dtype.size_in_bytes();
+        if size == 0 {
+            // Nothing to read back, and Metal's API validation layer rejects zero-sized blits.
+            return Ok(Vec::new());
+        }
         let buffer = self
             .device
             .new_buffer_builder()
