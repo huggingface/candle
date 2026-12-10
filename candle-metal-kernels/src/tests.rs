@@ -853,6 +853,106 @@ fn mlx_sort_many_blocks() {
     }
 }
 
+/// There is nothing to sort without a row or without a column, and nothing is written. The sort of
+/// several blocks (from 4097 columns, 2049 for i64) needs buffers of the size of the input, which
+/// Metal cannot create when it is empty.
+#[test]
+fn mlx_sort_empty() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let input = new_buffer(&device, &[0f32; 4]);
+    let output = new_buffer(&device, &[u32::MAX; 4]);
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [
+            (0usize, 100usize),
+            (0, 1025),
+            (0, 4097),
+            (0, 100_000),
+            (3, 0),
+        ] {
+            for ascending in [true, false] {
+                let encoder = commands.command_encoder().unwrap();
+                let res = call_mlx_arg_sort_with_order(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    ascending,
+                    nrows,
+                    ncols,
+                    BufferOffset::zero_offset(&input),
+                    &output,
+                );
+                drop(encoder);
+                let what = format!("{dtype:?} {nrows}x{ncols} ascending={ascending}");
+                assert!(res.is_ok(), "{what}: {res:?}");
+            }
+        }
+    }
+    commands.wait_until_completed().unwrap();
+    assert_eq!(read_to_vec::<u32>(&output, 4), vec![u32::MAX; 4]);
+}
+
+/// `call_arg_sort` runs a thread per (padded) column in one threadgroup. Metal skips, without an
+/// error, a dispatch with more threads than a threadgroup can have: this has to be an error.
+#[test]
+fn arg_sort_too_many_columns() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    for (ncols, valid) in [(1024usize, true), (1025, false)] {
+        let input = new_buffer(&device, &vec![1f32; ncols]);
+        let output = new_buffer(&device, &vec![u32::MAX; ncols]);
+        let encoder = commands.command_encoder().unwrap();
+        let res = call_arg_sort(
+            &device,
+            &encoder,
+            &kernels,
+            "asort_asc_f32",
+            1,
+            ncols,
+            ncols.next_power_of_two(),
+            BufferOffset::zero_offset(&input),
+            &output,
+        );
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        assert_eq!(res.is_ok(), valid, "{ncols} columns: {res:?}");
+        if valid {
+            // The values are all equal, the indices have to be a permutation.
+            let mut idx = read_to_vec::<u32>(&output, ncols);
+            idx.sort();
+            assert_eq!(idx, (0..ncols as u32).collect::<Vec<_>>());
+        }
+    }
+    // Without a row there is nothing that is not written: no error, whatever the number of columns.
+    let input = new_buffer(&device, &[1f32]);
+    let output = new_buffer(&device, &[u32::MAX]);
+    let encoder = commands.command_encoder().unwrap();
+    let res = call_arg_sort(
+        &device,
+        &encoder,
+        &kernels,
+        "asort_asc_f32",
+        0,
+        1025,
+        2048,
+        BufferOffset::zero_offset(&input),
+        &output,
+    );
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    assert!(res.is_ok(), "no row: {res:?}");
+}
+
 #[test]
 fn index_select() {
     let embedding = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];

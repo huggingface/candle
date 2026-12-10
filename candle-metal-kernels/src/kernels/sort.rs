@@ -16,7 +16,21 @@ pub fn call_arg_sort(
     src: BufferOffset,
     dst: &Buffer,
 ) -> Result<(), crate::MetalKernelError> {
+    // Nothing to sort, and the validation layer of Metal does not accept a dispatch of no
+    // threadgroup.
+    if nrows == 0 || ncols == 0 {
+        return Ok(());
+    }
     let pipeline = kernels.load_pipeline(device, Source::Sort, name)?;
+    // One thread per (padded) column in a single threadgroup: Metal skips, without any error, a
+    // dispatch that asks for more threads than a threadgroup can have and `dst` is not written.
+    let max_threads = pipeline.max_total_threads_per_threadgroup();
+    if ncols_pad > max_threads {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "arg_sort of {ncols} columns needs {ncols_pad} threads in a threadgroup, \
+             {name} has at most {max_threads}"
+        )));
+    }
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
@@ -320,6 +334,10 @@ pub fn call_mlx_arg_sort_with_order(
     src: BufferOffset,
     dst: &Buffer,
 ) -> Result<(), MetalKernelError> {
+    // Nothing to sort, and Metal cannot create the empty buffers of the sort of several blocks.
+    if nrows == 0 || ncols == 0 {
+        return Ok(());
+    }
     let tn = 8;
     let bn = match ncols.div_ceil(tn) {
         257.. if dtype.size_in_bytes() <= 4 => 512,
