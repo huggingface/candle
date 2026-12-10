@@ -20,12 +20,20 @@ fn decoder_attention_mask(
     b_size: usize,
     num_attn_heads: usize,
     tgt_len: usize,
-    seqlen_offset: usize,
+    seqlen_offsets: &[usize],
     dtype: DType,
     device: &Device,
 ) -> Result<Option<Tensor>> {
     if tgt_len <= 1 {
         return Ok(None);
+    }
+    let Some(&seqlen_offset) = seqlen_offsets.first() else {
+        candle::bail!("Expected a sequence offset for the non-empty batch");
+    };
+    if seqlen_offsets.iter().any(|&offset| offset != seqlen_offset) {
+        candle::bail!(
+            "Qwen3VL prefill attention mask requires equal sequence offsets across the batch"
+        );
     }
 
     let mask: Vec<_> = (0..tgt_len)
@@ -76,14 +84,11 @@ impl Qwen3VLModel {
                 seqlen_offsets.len()
             );
         }
-        let Some(&seqlen_offset) = seqlen_offsets.first() else {
-            candle::bail!("Expected a non-empty input batch");
-        };
         let attention_mask = decoder_attention_mask(
             bs,
             self.text.num_attn_heads,
             seqlen,
-            seqlen_offset,
+            seqlen_offsets,
             self.text.dtype,
             input_ids.device(),
         )?;
@@ -283,7 +288,7 @@ mod tests {
 
     #[test]
     fn prefill_mask_is_causal_and_includes_cached_prefix() -> Result<()> {
-        let mask = decoder_attention_mask(1, 2, 3, 2, DType::F32, &Device::Cpu)?
+        let mask = decoder_attention_mask(1, 2, 3, &[2], DType::F32, &Device::Cpu)?
             .expect("multi-token prefill needs a causal mask");
         assert_eq!(mask.dims4()?, (1, 2, 3, 5));
         let values = mask.flatten_all()?.to_vec1::<f32>()?;
@@ -299,7 +304,15 @@ mod tests {
 
     #[test]
     fn single_token_decode_uses_cache_without_a_causal_mask() -> Result<()> {
-        assert!(decoder_attention_mask(1, 2, 1, 7, DType::F32, &Device::Cpu)?.is_none());
+        assert!(decoder_attention_mask(1, 2, 1, &[7], DType::F32, &Device::Cpu)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_mask_rejects_different_cached_prefix_lengths() -> Result<()> {
+        let error = decoder_attention_mask(2, 2, 3, &[2, 3], DType::F32, &Device::Cpu)
+            .expect_err("one expanded mask cannot represent different cached prefix lengths");
+        assert!(error.to_string().contains("equal sequence offsets"));
         Ok(())
     }
 }
