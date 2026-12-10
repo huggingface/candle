@@ -14,6 +14,36 @@ pub use config::Config;
 
 use crate::models::deepseek2::NonZeroOp;
 
+// Multi-token prefill needs a causal mask to prevent queries from seeing future tokens.
+// Single-token decode has no future keys: the KV cache already contains only prior tokens.
+fn decoder_attention_mask(
+    b_size: usize,
+    num_attn_heads: usize,
+    tgt_len: usize,
+    seqlen_offset: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Option<Tensor>> {
+    if tgt_len <= 1 {
+        return Ok(None);
+    }
+
+    let mask: Vec<_> = (0..tgt_len)
+        .flat_map(|i| (0..tgt_len).map(move |j| if i < j { f32::NEG_INFINITY } else { 0f32 }))
+        .collect();
+    let mask = Tensor::from_slice(&mask, (tgt_len, tgt_len), device)?;
+    let mask = if seqlen_offset > 0 {
+        let mask0 = Tensor::zeros((tgt_len, seqlen_offset), DType::F32, device)?;
+        Tensor::cat(&[&mask0, &mask], D::Minus1)?
+    } else {
+        mask
+    };
+    Ok(Some(
+        mask.expand((b_size, num_attn_heads, tgt_len, tgt_len + seqlen_offset))?
+            .to_dtype(dtype)?,
+    ))
+}
+
 pub struct Qwen3VLModel {
     text: Qwen3VLTextModel,
     vision: Qwen3VLVisionModel,
@@ -24,33 +54,6 @@ impl Qwen3VLModel {
         let vision = Qwen3VLVisionModel::new(&cfg.vision_config, vb.pp("model").pp("visual"))?;
         let text = Qwen3VLTextModel::new(&cfg.text_config, vb.clone())?;
         Ok(Self { text, vision })
-    }
-
-    fn prepare_decoder_attention_mask(
-        &self,
-        b_size: usize,
-        tgt_len: usize,
-        seqlen_offset: usize,
-        dtype: DType,
-        device: &Device,
-    ) -> Result<Tensor> {
-        let mask: Vec<_> = (0..tgt_len)
-            .flat_map(|i| (0..tgt_len).map(move |j| if i < j { f32::NEG_INFINITY } else { 0f32 }))
-            .collect();
-        let mask = Tensor::from_slice(&mask, (tgt_len, tgt_len), device)?;
-        let mask = if seqlen_offset > 0 {
-            let mask0 = Tensor::zeros((tgt_len, seqlen_offset), DType::F32, device)?;
-            Tensor::cat(&[&mask0, &mask], D::Minus1)?
-        } else {
-            mask
-        };
-        mask.expand((
-            b_size,
-            self.text.num_attn_heads,
-            tgt_len,
-            tgt_len + seqlen_offset,
-        ))?
-        .to_dtype(dtype)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -67,17 +70,23 @@ impl Qwen3VLModel {
         seqlen_offsets: &[usize],
     ) -> Result<Tensor> {
         let (bs, seqlen) = input_ids.dims2()?;
-        let attention_mask = if seqlen <= 1 {
-            Some(self.prepare_decoder_attention_mask(
-                bs,
-                seqlen,
-                seqlen_offsets[0],
-                self.text.dtype,
-                input_ids.device(),
-            )?)
-        } else {
-            None
+        if seqlen_offsets.len() != bs {
+            candle::bail!(
+                "Expected one sequence offset per batch item ({bs}), got {}",
+                seqlen_offsets.len()
+            );
+        }
+        let Some(&seqlen_offset) = seqlen_offsets.first() else {
+            candle::bail!("Expected a non-empty input batch");
         };
+        let attention_mask = decoder_attention_mask(
+            bs,
+            self.text.num_attn_heads,
+            seqlen,
+            seqlen_offset,
+            self.text.dtype,
+            input_ids.device(),
+        )?;
 
         let mut input_embeds = self.text.embed_tokens(input_ids)?;
         let (batch_size, seq_len, hidden_dim) = input_embeds.dims3()?;
@@ -266,5 +275,31 @@ impl Qwen3VLModel {
             deepstack_visual_embeds.as_deref(),
         )?;
         Ok(out)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_mask_is_causal_and_includes_cached_prefix() -> Result<()> {
+        let mask = decoder_attention_mask(1, 2, 3, 2, DType::F32, &Device::Cpu)?
+            .expect("multi-token prefill needs a causal mask");
+        assert_eq!(mask.dims4()?, (1, 2, 3, 5));
+        let values = mask.flatten_all()?.to_vec1::<f32>()?;
+        let row = [
+            0.0, 0.0, 0.0, f32::NEG_INFINITY, f32::NEG_INFINITY,
+            0.0, 0.0, 0.0, 0.0, f32::NEG_INFINITY,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        assert_eq!(&values[..15], &row);
+        assert_eq!(&values[15..], &row);
+        Ok(())
+    }
+
+    #[test]
+    fn single_token_decode_uses_cache_without_a_causal_mask() -> Result<()> {
+        assert!(decoder_attention_mask(1, 2, 1, 7, DType::F32, &Device::Cpu)?.is_none());
+        Ok(())
     }
 }
