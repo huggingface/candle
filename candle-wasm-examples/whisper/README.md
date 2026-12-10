@@ -4,7 +4,7 @@ Here, we provide two examples of how to run Whisper using a Candle-compiled WASM
 
 ### Pure Rust UI
 
-To build and test the UI made in Rust you will need [Trunk](https://trunkrs.dev/#install)
+To build and test the UI made in Rust you will need [Trunk](https://trunk-rs.github.io/trunk/#installing)
 From the `candle-wasm-examples/whisper` directory run:
 
 Download assets:
