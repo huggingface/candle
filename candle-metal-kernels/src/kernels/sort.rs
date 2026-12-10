@@ -16,7 +16,21 @@ pub fn call_arg_sort(
     src: BufferOffset,
     dst: &Buffer,
 ) -> Result<(), crate::MetalKernelError> {
+    // Nothing to sort, and the validation layer of Metal does not accept a dispatch of no
+    // threadgroup.
+    if nrows == 0 || ncols == 0 {
+        return Ok(());
+    }
     let pipeline = kernels.load_pipeline(device, Source::Sort, name)?;
+    // One thread per (padded) column in a single threadgroup: Metal skips, without any error, a
+    // dispatch that asks for more threads than a threadgroup can have and `dst` is not written.
+    let max_threads = pipeline.max_total_threads_per_threadgroup();
+    if ncols_pad > max_threads {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "arg_sort of {ncols} columns needs {ncols_pad} threads in a threadgroup, \
+             {name} has at most {max_threads}"
+        )));
+    }
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
@@ -54,12 +68,21 @@ fn mlx_dtype_str(dtype: DType) -> &'static str {
     }
 }
 
+fn mlx_order_str(ascending: bool) -> &'static str {
+    if ascending {
+        ""
+    } else {
+        "_desc"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn multi_block_sort(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
     dtype: DType,
+    ascending: bool,
     bn: usize,
     tn: usize,
     nblocks: usize,
@@ -69,6 +92,7 @@ fn multi_block_sort(
     dst: &Buffer,
 ) -> Result<(), MetalKernelError> {
     let dtype_str = mlx_dtype_str(dtype);
+    let order_str = mlx_order_str(ascending);
     // Do allocations
     let el_count = nrows * ncols;
     let bytes_len = el_count * dtype.size_in_bytes();
@@ -87,7 +111,7 @@ fn multi_block_sort(
     let encoder: &ComputeCommandEncoder = encoder_guard.as_ref();
     // Do blockwise sort
     {
-        let name = format!("sort_mbsort_{dtype_str}_uint32_bn{bn}_tn{tn}");
+        let name = format!("sort_mbsort{order_str}_{dtype_str}_uint32_bn{bn}_tn{tn}");
         let pipeline = kernels.load_pipeline(device, Source::MlxSort, name)?;
         encoder.set_compute_pipeline_state(&pipeline);
         debug_group!(
@@ -123,8 +147,8 @@ fn multi_block_sort(
     let mut ping = false;
     let mut merge_tiles = 2;
     let n_thr_per_group = usize::min(nblocks + 1, 1024);
-    let partition_name = format!("partition_mbsort_{dtype_str}_uint32_bn{bn}_tn{tn}");
-    let merge_name = format!("merge_mbsort_float32_uint32_bn{bn}_tn{tn}");
+    let partition_name = format!("partition_mbsort{order_str}_{dtype_str}_uint32_bn{bn}_tn{tn}");
+    let merge_name = format!("merge_mbsort{order_str}_{dtype_str}_uint32_bn{bn}_tn{tn}");
     while merge_tiles / 2 < nblocks {
         let (dev_vals_in, dev_vals_out) = if ping {
             (&mut dev_vals_1, &mut dev_vals_0)
@@ -209,20 +233,12 @@ fn multi_block_sort(
     } else {
         &mut dev_idxs_0
     };
-    // Copy output with appropriate strides
-    let copy_kernel = match dtype {
-        DType::U8 => crate::copy2d::U8,
-        DType::U32 => crate::copy2d::U32,
-        DType::I64 => crate::copy2d::I64,
-        DType::BF16 => crate::copy2d::BFLOAT,
-        DType::F16 => crate::copy2d::HALF,
-        DType::F32 => crate::copy2d::FLOAT,
-    };
+    // Copy output with appropriate strides. These are indices, u32 whatever the type of the values.
     crate::call_copy2d(
         device,
         encoder,
         kernels,
-        copy_kernel,
+        crate::copy2d::U32,
         dev_idxs_out,
         dst,
         /* d1 */ nrows,
@@ -241,6 +257,7 @@ fn block_sort(
     ep: impl EncoderProvider,
     kernels: &Kernels,
     dtype: DType,
+    ascending: bool,
     bn: usize,
     tn: usize,
     nrows: usize,
@@ -249,7 +266,8 @@ fn block_sort(
     dst: &Buffer,
 ) -> Result<(), MetalKernelError> {
     let dtype_str = mlx_dtype_str(dtype);
-    let name = format!("carg_block_sort_{dtype_str}_uint32_bn{bn}_tn{tn}");
+    let order_str = mlx_order_str(ascending);
+    let name = format!("carg_block_sort{order_str}_{dtype_str}_uint32_bn{bn}_tn{tn}");
     #[cfg(feature = "debug-labels")]
     let name_for_label = name.clone();
     let pipeline = kernels.load_pipeline(device, Source::MlxSort, name)?;
@@ -286,6 +304,7 @@ fn block_sort(
     Ok(())
 }
 
+/// Sorts in ascending order, see [`call_mlx_arg_sort_with_order`].
 #[allow(clippy::too_many_arguments)]
 pub fn call_mlx_arg_sort(
     device: &Device,
@@ -297,6 +316,28 @@ pub fn call_mlx_arg_sort(
     src: BufferOffset,
     dst: &Buffer,
 ) -> Result<(), MetalKernelError> {
+    call_mlx_arg_sort_with_order(device, ep, kernels, dtype, true, nrows, ncols, src, dst)
+}
+
+/// Writes to `dst` the u32 indices that sort each of the `nrows` contiguous rows of `ncols`
+/// values of `src`, in ascending order if `ascending` is true and in descending order otherwise.
+/// The order of equal values is not specified.
+#[allow(clippy::too_many_arguments)]
+pub fn call_mlx_arg_sort_with_order(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: DType,
+    ascending: bool,
+    nrows: usize,
+    ncols: usize,
+    src: BufferOffset,
+    dst: &Buffer,
+) -> Result<(), MetalKernelError> {
+    // Nothing to sort, and Metal cannot create the empty buffers of the sort of several blocks.
+    if nrows == 0 || ncols == 0 {
+        return Ok(());
+    }
     let tn = 8;
     let bn = match ncols.div_ceil(tn) {
         257.. if dtype.size_in_bytes() <= 4 => 512,
@@ -307,10 +348,12 @@ pub fn call_mlx_arg_sort(
     let n_blocks = ncols.div_ceil(n_per_block);
     if n_blocks > 1 {
         multi_block_sort(
-            device, ep, kernels, dtype, bn, tn, n_blocks, nrows, ncols, src, dst,
+            device, ep, kernels, dtype, ascending, bn, tn, n_blocks, nrows, ncols, src, dst,
         )?
     } else {
-        block_sort(device, ep, kernels, dtype, bn, tn, nrows, ncols, src, dst)?
+        block_sort(
+            device, ep, kernels, dtype, ascending, bn, tn, nrows, ncols, src, dst,
+        )?
     }
     Ok(())
 }

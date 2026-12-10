@@ -695,6 +695,264 @@ fn mlx_sort() {
     }
 }
 
+/// Checks that every row of `idx` (the output of an arg sort) is a permutation of the columns that
+/// sorts the same row of `keys`. The order of equal keys is not specified.
+fn check_arg_sort<T: PartialOrd + Copy>(
+    what: &str,
+    idx: &[u32],
+    keys: &[T],
+    ncols: usize,
+    ascending: bool,
+) {
+    for (row, (idx, keys)) in idx.chunks(ncols).zip(keys.chunks(ncols)).enumerate() {
+        let mut seen = vec![false; ncols];
+        for (j, &i) in idx.iter().enumerate() {
+            let i = i as usize;
+            assert!(i < ncols, "{what}: index {i} in row {row}");
+            assert!(!seen[i], "{what}: index {i} twice in row {row}");
+            seen[i] = true;
+            if j > 0 {
+                let (prev, key) = (keys[idx[j - 1] as usize], keys[i]);
+                let ordered = if ascending { prev <= key } else { prev >= key };
+                assert!(ordered, "{what}: row {row} is not sorted at {j}");
+            }
+        }
+    }
+}
+
+/// Sorts rows of every type that `call_mlx_arg_sort_with_order` takes, in both orders, from rows
+/// that fit in a single block (4096 columns, 2048 for i64) to rows that are sorted in several
+/// blocks and merged.
+#[test]
+fn mlx_sort_dtypes() {
+    use rand::SeedableRng;
+    use rand_distr::Distribution;
+
+    // The buffer of the values and the values themselves as exact f64.
+    fn upload<T: Copy>(device: &Device, vals: &[T], key: impl Fn(T) -> f64) -> (Buffer, Vec<f64>) {
+        (
+            new_buffer(device, vals),
+            vals.iter().map(|&v| key(v)).collect(),
+        )
+    }
+
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(299792458);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [
+            (3usize, 100usize),
+            (2, 1000),
+            (3, 3000),
+            (2, 4096),
+            (2, 4097),
+            (4, 16000),
+        ] {
+            let mut vals: Vec<f32> = (0..nrows * ncols)
+                .map(|_| normal.sample(&mut rng))
+                .collect();
+            // Values equal to the limits of the type, which are the ones that pad a block, and
+            // ties: u8 has few distinct values and f16, bf16 are rounded.
+            for row in vals.chunks_mut(ncols) {
+                row[0] = f32::INFINITY;
+                row[1] = f32::NEG_INFINITY;
+                row[ncols / 2] = f32::NEG_INFINITY;
+                row[ncols - 1] = f32::INFINITY;
+            }
+            let (input, keys) = match dtype {
+                DType::F32 => upload(&device, &vals, |v| v as f64),
+                DType::F16 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| f16::from_f32(v)).collect();
+                    upload(&device, &vals, |v| v.to_f64())
+                }
+                DType::BF16 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+                    upload(&device, &vals, |v| v.to_f64())
+                }
+                DType::U8 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 40. + 128.) as u8).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+                DType::U32 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 1e9 + 2e9) as u32).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+                DType::I64 => {
+                    let vals: Vec<_> = vals.iter().map(|&v| (v * 1e12) as i64).collect();
+                    upload(&device, &vals, |v| v as f64)
+                }
+            };
+            for ascending in [true, false] {
+                // An index that is not written stays an invalid one.
+                let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+                let encoder = commands.command_encoder().unwrap();
+                call_mlx_arg_sort_with_order(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    ascending,
+                    nrows,
+                    ncols,
+                    BufferOffset::zero_offset(&input),
+                    &output,
+                )
+                .unwrap();
+                drop(encoder);
+                commands.wait_until_completed().unwrap();
+                let idx = read_to_vec::<u32>(&output, nrows * ncols);
+                let what = format!("{dtype:?} {nrows}x{ncols} ascending={ascending}");
+                check_arg_sort(&what, &idx, &keys, ncols, ascending);
+            }
+        }
+    }
+}
+
+/// Rows of 1024 blocks or more, of 4096 columns each: the partitions of the rows that follow the
+/// first one have to be found where the merge reads them.
+#[test]
+fn mlx_sort_many_blocks() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let (nrows, ncols) = (2, 4096 * 1024 + 1);
+    // Many ties, the order of equal values is not specified.
+    let vals: Vec<f32> = (0..nrows * ncols)
+        .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f32)
+        .collect();
+    let input = new_buffer(&device, &vals);
+    for ascending in [true, false] {
+        let output = new_buffer(&device, &vec![u32::MAX; nrows * ncols]);
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_arg_sort_with_order(
+            &device,
+            &encoder,
+            &kernels,
+            DType::F32,
+            ascending,
+            nrows,
+            ncols,
+            BufferOffset::zero_offset(&input),
+            &output,
+        )
+        .unwrap();
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        let idx = read_to_vec::<u32>(&output, nrows * ncols);
+        let what = format!("{nrows}x{ncols} ascending={ascending}");
+        check_arg_sort(&what, &idx, &vals, ncols, ascending);
+    }
+}
+
+/// There is nothing to sort without a row or without a column, and nothing is written. The sort of
+/// several blocks (from 4097 columns, 2049 for i64) needs buffers of the size of the input, which
+/// Metal cannot create when it is empty.
+#[test]
+fn mlx_sort_empty() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let input = new_buffer(&device, &[0f32; 4]);
+    let output = new_buffer(&device, &[u32::MAX; 4]);
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [
+            (0usize, 100usize),
+            (0, 1025),
+            (0, 4097),
+            (0, 100_000),
+            (3, 0),
+        ] {
+            for ascending in [true, false] {
+                let encoder = commands.command_encoder().unwrap();
+                let res = call_mlx_arg_sort_with_order(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    ascending,
+                    nrows,
+                    ncols,
+                    BufferOffset::zero_offset(&input),
+                    &output,
+                );
+                drop(encoder);
+                let what = format!("{dtype:?} {nrows}x{ncols} ascending={ascending}");
+                assert!(res.is_ok(), "{what}: {res:?}");
+            }
+        }
+    }
+    commands.wait_until_completed().unwrap();
+    assert_eq!(read_to_vec::<u32>(&output, 4), vec![u32::MAX; 4]);
+}
+
+/// `call_arg_sort` runs a thread per (padded) column in one threadgroup. Metal skips, without an
+/// error, a dispatch with more threads than a threadgroup can have: this has to be an error.
+#[test]
+fn arg_sort_too_many_columns() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    for (ncols, valid) in [(1024usize, true), (1025, false)] {
+        let input = new_buffer(&device, &vec![1f32; ncols]);
+        let output = new_buffer(&device, &vec![u32::MAX; ncols]);
+        let encoder = commands.command_encoder().unwrap();
+        let res = call_arg_sort(
+            &device,
+            &encoder,
+            &kernels,
+            "asort_asc_f32",
+            1,
+            ncols,
+            ncols.next_power_of_two(),
+            BufferOffset::zero_offset(&input),
+            &output,
+        );
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        assert_eq!(res.is_ok(), valid, "{ncols} columns: {res:?}");
+        if valid {
+            // The values are all equal, the indices have to be a permutation.
+            let mut idx = read_to_vec::<u32>(&output, ncols);
+            idx.sort();
+            assert_eq!(idx, (0..ncols as u32).collect::<Vec<_>>());
+        }
+    }
+    // Without a row there is nothing that is not written: no error, whatever the number of columns.
+    let input = new_buffer(&device, &[1f32]);
+    let output = new_buffer(&device, &[u32::MAX]);
+    let encoder = commands.command_encoder().unwrap();
+    let res = call_arg_sort(
+        &device,
+        &encoder,
+        &kernels,
+        "asort_asc_f32",
+        0,
+        1025,
+        2048,
+        BufferOffset::zero_offset(&input),
+        &output,
+    );
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    assert!(res.is_ok(), "no row: {res:?}");
+}
+
 #[test]
 fn index_select() {
     let embedding = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
