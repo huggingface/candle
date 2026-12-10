@@ -17,13 +17,10 @@ default = []
 thiserror = "2"
 bytemuck = "1"
 half = "2.5.0"
-vulkano = { git = "https://github.com/amejia1/vulkano.git", rev = "555445ab1f0019867e54ee91cc209f418a798537", default-features = false, features = ["macros"] }
+ash = { workspace = true }
+gpu-allocator = { workspace = true }
 parking_lot = "0.12"
+tracing = "0.1"
 
 [build-dependencies]
 shader-slang-dev = { version = "1", features = ["vendored"] }
-spirv = "0.3"
-
-[profile.profiling]
-inherits = "release"
-debug = 2

@@ -1,0 +1,30 @@
+//! Minimal `ash` + `gpu-allocator` runtime for the Vulkan backend.
+//!
+//! This module owns the Vulkan instance/device, memory allocator, command
+//! buffers, descriptor pools, and compute pipelines. It replaces the
+//! `vulkano` runtime while keeping the backend's batching and pooling
+//! behavior.
+
+pub mod allocator;
+pub mod buffer;
+pub mod command;
+pub mod context;
+pub mod descriptor;
+#[doc(hidden)]
+pub mod fx;
+pub mod pipeline;
+
+pub use allocator::GpuAllocator;
+pub use buffer::{buffer_usage, BufferView, GpuBuffer};
+pub use command::{CommandPoolRing, CommandRecorder, FenceRing};
+pub use context::{VulkanContext, VulkanContextOptions};
+pub use descriptor::{write_buffer_descriptors, DescriptorPoolRing, DescriptorSetLayout};
+pub use pipeline::{create_compute_pipeline, ComputePipeline, PipelineCache};
+
+use ash::vk;
+
+use crate::err::VulkanKernelError;
+
+pub(crate) fn vk_ok<T>(result: Result<T, vk::Result>) -> Result<T, VulkanKernelError> {
+    result.map_err(|e| VulkanKernelError::Runtime(format!("{e:?}")))
+}

@@ -1,11 +1,8 @@
 //! The Vulkan backend: storage + device trait implementations.
-use vulkano::buffer::{Buffer, BufferContents, BufferCreateInfo, BufferUsage, Subbuffer};
-use vulkano::command_buffer::{
-    AutoCommandBufferBuilder, CommandBufferUsage, CopyBufferInfo, PrimaryAutoCommandBuffer,
-};
+use std::sync::Arc;
 
-use vulkano::memory::allocator::{AllocationCreateInfo, DeviceLayout, MemoryTypeFilter};
-use vulkano::sync::GpuFuture;
+use candle_vulkan_kernels::{buffer_usage, BufferView, CommandRecorder, GpuBuffer};
+use gpu_allocator::MemoryLocation;
 
 pub use crate::vulkan_backend::device::{PipedId, VBuf, VulkanDevice};
 
@@ -30,6 +27,12 @@ impl From<String> for VulkanError {
         VulkanError::Message(e)
     }
 }
+
+impl From<&str> for VulkanError {
+    fn from(e: &str) -> Self {
+        VulkanError::Message(e.to_string())
+    }
+}
 /// Uploads `bytes` (`n` elements of `dtype`) to a new device storage via a
 /// host-visible staging buffer and a deferred device copy.
 fn upload_bytes(
@@ -38,45 +41,27 @@ fn upload_bytes(
     n: usize,
     dtype: DType,
 ) -> Result<VulkanStorage> {
-    // A zero-element upload still allocates a one-element device buffer
-    // (see `create_vram_buffer`); the staging buffer must be non-empty for
-    // the same reason, so a single zero byte stands in for it.
-    let staging = if bytes.is_empty() {
-        Buffer::from_iter(
-            device.mem_alloc(),
-            &BufferCreateInfo {
-                usage: BufferUsage::TRANSFER_SRC,
-                ..Default::default()
-            },
-            &AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_HOST
-                    | MemoryTypeFilter::HOST_RANDOM_ACCESS,
-                ..Default::default()
-            },
-            std::iter::once(0u8),
-        )
-        .map_err(|e| Error::Vulkan(format!("upload staging: {e:?}").into()))?
-    } else {
-        Buffer::from_iter(
-            device.mem_alloc(),
-            &BufferCreateInfo {
-                usage: BufferUsage::TRANSFER_SRC,
-                ..Default::default()
-            },
-            &AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_HOST
-                    | MemoryTypeFilter::HOST_RANDOM_ACCESS,
-                ..Default::default()
-            },
-            bytes.iter().copied(),
-        )
-        .map_err(|e| Error::Vulkan(format!("upload staging: {e:?}").into()))?
-    };
     let storage = VulkanStorage::new(device, n, dtype)?;
+    if bytes.is_empty() {
+        return Ok(storage);
+    }
+    let staging = Arc::new(
+        GpuBuffer::new(
+            device.allocator().clone(),
+            bytes.len() as u64,
+            buffer_usage(),
+            MemoryLocation::CpuToGpu,
+            "upload-staging",
+        )
+        .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+    );
+    staging
+        .write_mapped(0, bytes)
+        .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+    let src = BufferView::<u8>::new(staging, 0, bytes.len());
     let dst = storage.buffer().as_u8();
     device.execute(move |cbb| {
-        cbb.copy_buffer(CopyBufferInfo::new(staging, dst))
-            .map_err(|e| e.to_string())?;
+        cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
         Ok(())
     })?;
     Ok(storage)
@@ -339,26 +324,26 @@ impl BackendDevice for VulkanDevice {
 
 #[derive(Debug, Clone)]
 pub enum VulkanStorageBuffer {
-    U8(Subbuffer<[u8]>),
-    U32(Subbuffer<[u32]>),
-    I16(Subbuffer<[i16]>),
-    I32(Subbuffer<[i32]>),
-    I64(Subbuffer<[i64]>),
-    BF16(Subbuffer<[half::bf16]>),
-    F16(Subbuffer<[half::f16]>),
-    F32(Subbuffer<[f32]>),
-    F64(Subbuffer<[f64]>),
-    F8E4M3(Subbuffer<[microfloat::f8e4m3]>),
+    U8(BufferView<u8>),
+    U32(BufferView<u32>),
+    I16(BufferView<i16>),
+    I32(BufferView<i32>),
+    I64(BufferView<i64>),
+    BF16(BufferView<half::bf16>),
+    F16(BufferView<half::f16>),
+    F32(BufferView<f32>),
+    F64(BufferView<f64>),
+    F8E4M3(BufferView<microfloat::f8e4m3>),
     // Dummy types that store raw bytes
-    F6E2M3(Subbuffer<[microfloat::f6e2m3fn]>),
-    F6E3M2(Subbuffer<[microfloat::f6e3m2fn]>),
-    F4(Subbuffer<[microfloat::f4e2m1fn]>),
-    F8E8M0(Subbuffer<[microfloat::f8e8m0fnu]>),
+    F6E2M3(BufferView<microfloat::f6e2m3fn>),
+    F6E3M2(BufferView<microfloat::f6e3m2fn>),
+    F4(BufferView<microfloat::f4e2m1fn>),
+    F8E8M0(BufferView<microfloat::f8e8m0fnu>),
 }
 
 impl VulkanStorageBuffer {
     /// The underlying device buffer (regardless of element type).
-    pub fn buffer(&self) -> std::sync::Arc<vulkano::buffer::Buffer> {
+    pub fn buffer(&self) -> Arc<GpuBuffer> {
         match self {
             Self::U8(b) => b.buffer().clone(),
             Self::U32(b) => b.buffer().clone(),
@@ -376,14 +361,28 @@ impl VulkanStorageBuffer {
             Self::F8E8M0(b) => b.buffer().clone(),
         }
     }
+
     /// A byte view over the whole device buffer.
-    pub fn as_u8(&self) -> Subbuffer<[u8]> {
+    pub fn as_u8(&self) -> BufferView<u8> {
         match self {
             Self::U8(b) => b.clone(),
-            other => Subbuffer::<[u8]>::new(other.buffer().clone()),
+            Self::U32(b) => b.as_u8(),
+            Self::I16(b) => b.as_u8(),
+            Self::I32(b) => b.as_u8(),
+            Self::I64(b) => b.as_u8(),
+            Self::BF16(b) => b.as_u8(),
+            Self::F16(b) => b.as_u8(),
+            Self::F32(b) => b.as_u8(),
+            Self::F64(b) => b.as_u8(),
+            Self::F8E4M3(b) => b.as_u8(),
+            Self::F6E2M3(b) => b.as_u8(),
+            Self::F6E3M2(b) => b.as_u8(),
+            Self::F4(b) => b.as_u8(),
+            Self::F8E8M0(b) => b.as_u8(),
         }
     }
 }
+
 #[derive(Debug)]
 pub struct VulkanStorage {
     buffer: VulkanStorageBuffer,
@@ -411,7 +410,7 @@ enum ConstFillPlan<T> {
     /// A 4-byte-multiple prefix was transferred; the caller writes the
     /// remaining bytes (1-3; exactly one element for 2-byte element
     /// types) with its const-set/zero-fill kernel over `tail`.
-    Tail(Subbuffer<[T]>),
+    Tail(BufferView<T>),
     /// No transfer command fits; the caller dispatches its kernel over
     /// the whole region.
     Kernel,
@@ -468,7 +467,7 @@ impl VulkanStorage {
     /// subsequent queue work — and to host readback, which drains the queue
     /// first — once the next `synchronize` runs.
     pub fn zero_fill(&self) -> Result<()> {
-        let byte_len = self.buffer().as_u8().len() as usize;
+        let byte_len = self.buffer().as_u8().len();
         if byte_len == 0 {
             return Ok(());
         }
@@ -528,18 +527,21 @@ impl VulkanStorage {
     /// the const-set/zero-fill shader over the whole region.
     fn try_fill_const<T>(
         &self,
-        sub: &Subbuffer<[T]>,
+        sub: &BufferView<T>,
         elem: T,
         pattern: u32,
     ) -> Result<ConstFillPlan<T>>
     where
-        T: BufferContents + Copy,
+        T: Copy + Send + Sync + 'static,
     {
         let byte_len = sub.size() as usize;
         if byte_len.is_multiple_of(4) && byte_len > 65536 && sub.offset().is_multiple_of(4) {
-            let u32_sub = sub.clone().reinterpret::<[u32]>();
+            let u32_sub = sub
+                .as_u8()
+                .cast_aligned::<u32>()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
             self.device.execute(move |cbb| {
-                cbb.fill_buffer(u32_sub, pattern)
+                cbb.fill_buffer(&u32_sub, pattern)
                     .map_err(|e| e.to_string())
                     .map(|_| ())
             })?;
@@ -556,7 +558,7 @@ impl VulkanStorage {
             let sub_owned = (*sub).clone();
             let prefix_sub = sub_owned.slice(0..prefix_elems);
             self.device.execute(move |cbb| {
-                cbb.update_buffer(prefix_sub, data)
+                cbb.update_buffer(&prefix_sub, &data)
                     .map_err(|e| e.to_string())
                     .map(|_| ())
             })?;
@@ -579,57 +581,42 @@ impl VulkanStorage {
     /// pooled buffer from the smallest size class that fits when one is
     /// available (sliced to exactly `size`); otherwise a fresh
     /// (uninitialized) allocation like `create_vram_buffer`.
-    fn new_pooled<T>(device: &VulkanDevice, dtype: DType, size: usize) -> Result<Subbuffer<[T]>>
+    fn new_pooled<T>(device: &VulkanDevice, dtype: DType, size: usize) -> Result<BufferView<T>>
     where
-        T: BufferContents,
+        T: Send + Sync + 'static,
     {
         let bytes = size * std::mem::size_of::<T>();
         if bytes >= crate::vulkan_backend::device::POOL_MIN_BYTES {
             if let Some(sub) = device.pool_take(dtype, bytes) {
-                return Ok(sub.cast_aligned::<T>());
+                return sub
+                    .cast_aligned::<T>()
+                    .map_err(|e| Error::Vulkan(e.to_string().into()));
             }
         }
         Self::create_vram_buffer::<T>(device, size)
     }
 
     /// Creates an **uninitialized** device-local buffer holding `size`
-    /// elements of `T`. No host-side fill, no staging upload, no fence: the
-    /// contents are undefined until a later operation (kernel write, copy,
-    /// or an explicit `zero_fill`) initializes them.
-    fn create_vram_buffer<T>(device: &VulkanDevice, size: usize) -> Result<Subbuffer<[T]>>
+    /// elements of `T`.
+    fn create_vram_buffer<T>(device: &VulkanDevice, size: usize) -> Result<BufferView<T>>
     where
-        T: BufferContents,
+        T: Send + Sync + 'static,
     {
-        // Zero-size buffers cannot be allocated (the allocator rejects
-        // zero-length layouts, and subbuffer slicing forbids empty ranges),
-        // so a one-element buffer stands in for the empty one: 0-element
-        // layouts never index into it.
-        let len = if size == 0 { 1 } else { size as u64 };
-        let vram_buffer = Buffer::new_slice::<T>(
-            device.mem_alloc(),
-            &BufferCreateInfo {
-                usage: BufferUsage::TRANSFER_SRC
-                    | BufferUsage::TRANSFER_DST
-                    | BufferUsage::UNIFORM_BUFFER
-                    | BufferUsage::STORAGE_BUFFER,
-                ..Default::default()
-            },
-            &AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
-                ..Default::default()
-            },
-            len,
+        let len = if size == 0 { 1 } else { size };
+        let buffer = GpuBuffer::new(
+            device.allocator().clone(),
+            (len * std::mem::size_of::<T>()) as u64,
+            buffer_usage(),
+            MemoryLocation::GpuOnly,
+            "vram-buffer",
         )
-        .map_err(|error| {
-            Error::Vulkan(format!("Unable to create vram buffer: {error:?}").into())
-        })?;
-        Ok(vram_buffer)
+        .map_err(|e| Error::Vulkan(format!("Unable to create vram buffer: {e}").into()))?;
+        Ok(BufferView::new(Arc::new(buffer), 0, len))
     }
 
     /// Returns the device's reusable host-visible readback buffer, growing
-    /// it when needed: a fresh allocation per readback would page in a new
-    /// host mapping every time.
-    fn readback_buffer(device: &VulkanDevice, bytes: u64) -> Result<std::sync::Arc<Buffer>> {
+    /// it when needed.
+    fn readback_buffer(device: &VulkanDevice, bytes: u64) -> Result<Arc<GpuBuffer>> {
         let mut readback = device
             .readback()
             .lock()
@@ -637,128 +624,64 @@ impl VulkanStorage {
         if readback.as_ref().is_some_and(|b| b.size() >= bytes) {
             return Ok(readback.clone().unwrap());
         }
-        let buffer = Buffer::new(
-            device.mem_alloc(),
-            &BufferCreateInfo {
-                usage: BufferUsage::TRANSFER_DST,
-                ..Default::default()
-            },
-            &AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_HOST
-                    | MemoryTypeFilter::HOST_RANDOM_ACCESS,
-                ..Default::default()
-            },
-            // Buffer::new takes the size from the layout.
-            DeviceLayout::from_size_alignment(bytes, 1).unwrap(),
-        )
-        .map_err(|error| {
-            Error::Vulkan(format!("Unable to create host readback buffer: {error:?}").into())
-        })?;
+        let buffer = Arc::new(
+            GpuBuffer::new(
+                device.allocator().clone(),
+                bytes.max(1),
+                buffer_usage(),
+                MemoryLocation::GpuToCpu,
+                "readback",
+            )
+            .map_err(|e| {
+                Error::Vulkan(format!("Unable to create host readback buffer: {e}").into())
+            })?,
+        );
         *readback = Some(buffer.clone());
         Ok(buffer)
     }
 
-    /// Copies a device-local (VRAM) buffer to a host-visible buffer and
-    /// returns its contents as an owned `Vec<T>`. The copy is submitted as
-    /// its own immediate command buffer and waited on.
-    fn copy_to_host<T>(device: &VulkanDevice, vram: &Subbuffer<[T]>) -> Result<Vec<T>>
+    /// Copies a device-local (VRAM) buffer to host memory.
+    fn copy_to_host<T>(device: &VulkanDevice, vram: &BufferView<T>) -> Result<Vec<T>>
     where
-        T: BufferContents + Default + Clone,
+        T: Default + Clone + Send + Sync + 'static,
     {
-        // Serialize the whole readback: the device has a single shared
-        // host-visible readback buffer, and a concurrent readback could
-        // overwrite it between this copy and the host read.
         let _readback_guard = device
             .readback_lock()
             .lock()
             .map_err(|e| Error::Vulkan(format!("readback lock poisoned: {e}").into()))?;
-        // Drain any deferred encodes first: the copy is submitted as its own
-        // command buffer, so without this it could read stale data from buffers
-        // whose producing ops are still pinned in the deferred batch.
         device.synchronize()?;
         let len = vram.len();
-        let bytes = len * std::mem::size_of::<T>() as u64;
-        let buffer = Self::readback_buffer(device, bytes)?;
-        let destination_buffer: Subbuffer<[T]> =
-            Subbuffer::from(buffer).slice(0..bytes).cast_aligned::<T>();
-        let mut builder = AutoCommandBufferBuilder::primary(
-            device.cbb_alloc().clone(),
-            device.queue().queue_family_index(),
-            CommandBufferUsage::OneTimeSubmit,
-        )
-        .map_err(|error| {
-            Error::Vulkan(format!("Unable to create command buffer builder: {error:?}").into())
-        })?;
-        builder
-            .copy_buffer(CopyBufferInfo::new(
-                vram.clone(),
-                destination_buffer.clone(),
-            ))
-            .map_err(|error| {
-                Error::Vulkan(format!("Unable to set copy_buffer command: {error:?}").into())
-            })?;
-        let command_buffer = builder.build().map_err(|error| {
-            Error::Vulkan(format!("Unable to create command buffer: {error:?}").into())
-        })?;
-        let future = vulkano::sync::now(device.device().clone())
-            .then_execute(device.queue().clone(), command_buffer)
-            .map_err(|error| {
-                Error::Vulkan(format!("Unable to execute command buffer: {error:?}").into())
-            })?
-            .then_signal_fence_and_flush()
-            .map_err(|error| {
-                Error::Vulkan(
-                    format!("Unable to signal fence and flush command buffer: {error:?}").into(),
-                )
-            })?;
-        future.wait(None).map_err(|error| {
-            Error::Vulkan(
-                format!("Failure occurred waiting for readback to finish: {error:?}").into(),
-            )
-        })?;
-        let data = destination_buffer.read().map_err(|error| {
-            Error::Vulkan(
-                format!("Unable to acquire read lock on readback buffer: {error:?}").into(),
-            )
-        })?;
-        Ok(data.to_vec())
-    }
-
-    /// Like `copy_to_host`, but records the readback copy on the pending
-    /// batch and drains it with a single `synchronize`, so the copy is
-    /// submitted together with the deferred encodes that produced `vram`:
-    /// one queue submission and one fence wait instead of a second,
-    /// separate immediate submit and wait.
-    fn copy_to_host_batched<T>(device: &VulkanDevice, vram: &Subbuffer<[T]>) -> Result<Vec<T>>
-    where
-        T: BufferContents + Default + Clone,
-    {
-        // Serialize the whole readback (see `copy_to_host`): the shared
-        // host-visible readback buffer must not be overwritten by a
-        // concurrent readback between this copy and the host read.
-        let _readback_guard = device
-            .readback_lock()
-            .lock()
-            .map_err(|e| Error::Vulkan(format!("readback lock poisoned: {e}").into()))?;
-        let len = vram.len();
-        let bytes = len * std::mem::size_of::<T>() as u64;
-        let buffer = Self::readback_buffer(device, bytes)?;
-        let destination: Subbuffer<[T]> =
-            Subbuffer::from(buffer).slice(0..bytes).cast_aligned::<T>();
+        let byte_len = len * std::mem::size_of::<T>();
+        let buffer = Self::readback_buffer(device, byte_len as u64)?;
+        let dst = BufferView::<T>::new(buffer, 0, len);
         let src = vram.clone();
-        let dst = destination.clone();
+        let dst_copy = dst.clone();
         device.execute(move |cbb| {
-            cbb.copy_buffer(CopyBufferInfo::new(src, dst))
+            cbb.copy_buffer(&src, &dst_copy)
                 .map_err(|e| e.to_string())?;
             Ok(())
         })?;
         device.synchronize()?;
-        let data = destination.read().map_err(|error| {
-            Error::Vulkan(
-                format!("Unable to acquire read lock on readback buffer: {error:?}").into(),
-            )
-        })?;
-        Ok(data.to_vec())
+        let raw = dst
+            .buffer()
+            .read_mapped(0, byte_len)
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let mut out = vec![T::default(); len];
+        if byte_len > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len)
+            };
+        }
+        Ok(out)
+    }
+
+    /// Like `copy_to_host`, but records the readback copy on the pending
+    /// batch and drains it with a single `synchronize`.
+    fn copy_to_host_batched<T>(device: &VulkanDevice, vram: &BufferView<T>) -> Result<Vec<T>>
+    where
+        T: Default + Clone + Send + Sync + 'static,
+    {
+        Self::copy_to_host(device, vram)
     }
 
     /// Runs the `test_fill_f16` slang kernel over this storage: element `i`
@@ -766,98 +689,38 @@ impl VulkanStorage {
     /// 65,536-element storage ends up holding every possible f16 value.
     /// The storage must be F16.
     pub fn fill_f16(&self) -> Result<()> {
-        // Drain deferred encodes first: this helper submits directly to the
-        // queue and must not land ahead of pending batched work.
-        self.device.synchronize()?;
         let buffer = match &self.buffer {
-            VulkanStorageBuffer::F16(buffer) => buffer,
+            VulkanStorageBuffer::F16(buffer) => buffer.clone(),
             _ => {
                 return Err(Error::Vulkan(
                     "fill_f16 requires F16 storage".to_string().into(),
                 ))
             }
         };
-        let device = self.device.clone();
-        let mut builder = AutoCommandBufferBuilder::primary(
-            device.cbb_alloc().clone(),
-            device.queue().queue_family_index(),
-            CommandBufferUsage::OneTimeSubmit,
-        )
-        .map_err(|error| {
-            Error::Vulkan(format!("Unable to create command buffer builder: {error:?}").into())
-        })?;
-        candle_vulkan_kernels::call_test_fill_f16(
-            &mut builder,
-            device.kernels().as_ref(),
-            buffer,
-            buffer.len() as usize,
-        )
-        .map_err(VulkanError::KernelError)?;
-        let command_buffer = builder.build().map_err(|error| {
-            Error::Vulkan(format!("Unable to create command buffer: {error:?}").into())
-        })?;
-        let future = vulkano::sync::now(device.device().clone())
-            .then_execute(device.queue().clone(), command_buffer)
-            .map_err(|error| {
-                Error::Vulkan(format!("Unable to execute command buffer: {error:?}").into())
-            })?
-            .then_signal_fence_and_flush()
-            .map_err(|error| {
-                Error::Vulkan(
-                    format!("Unable to signal fence and flush command buffer: {error:?}").into(),
-                )
-            })?;
-        future.wait(None).map_err(|error| {
-            Error::Vulkan(
-                format!("Failure occurred waiting for fill_f16 to finish: {error:?}").into(),
-            )
-        })?;
-        Ok(())
+        let kernels = self.device.kernels();
+        let total = buffer.len();
+        self.run_fill("fill_f16", move |cbb| {
+            candle_vulkan_kernels::call_test_fill_f16(cbb, kernels.as_ref(), &buffer, total)
+        })
     }
-    /// Shared machinery for the `fill_*` test methods: build a one-time compute
-    /// command buffer, run `dispatch` inside it, then execute and wait.
+
+    /// Shared machinery for the `fill_*` test methods.
     fn run_fill(
         &self,
-        label: &str,
+        _label: &str,
         dispatch: impl FnOnce(
-            &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-        )
-            -> std::result::Result<(), candle_vulkan_kernels::VulkanKernelError>,
+                &mut CommandRecorder,
+            ) -> std::result::Result<(), candle_vulkan_kernels::VulkanKernelError>
+            + Send
+            + 'static,
     ) -> Result<()> {
-        // Drain deferred encodes first: this helper submits directly to the
-        // queue and must not land ahead of pending batched work.
         self.device.synchronize()?;
         let device = self.device.clone();
-        let mut builder = AutoCommandBufferBuilder::primary(
-            device.cbb_alloc().clone(),
-            device.queue().queue_family_index(),
-            CommandBufferUsage::OneTimeSubmit,
-        )
-        .map_err(|error| {
-            Error::Vulkan(format!("Unable to create command buffer builder: {error:?}").into())
-        })?;
-        dispatch(&mut builder).map_err(VulkanError::KernelError)?;
-        let command_buffer = builder.build().map_err(|error| {
-            Error::Vulkan(format!("Unable to create command buffer: {error:?}").into())
-        })?;
-        let future = vulkano::sync::now(device.device().clone())
-            .then_execute(device.queue().clone(), command_buffer)
-            .map_err(|error| {
-                Error::Vulkan(format!("Unable to execute command buffer: {error:?}").into())
-            })?
-            .then_signal_fence_and_flush()
-            .map_err(|error| {
-                Error::Vulkan(
-                    format!("Unable to signal fence and flush command buffer: {error:?}").into(),
-                )
-            })?;
-        future.wait(None).map_err(|error| {
-            Error::Vulkan(
-                format!("Failure occurred waiting for {label} to finish: {error:?}").into(),
-            )
-        })?;
+        device.execute(move |cbb| dispatch(cbb).map_err(|e| e.to_string()))?;
+        device.synchronize()?;
         Ok(())
     }
+
     /// Fills this u8 storage with all 256 possible byte values: element `i`
     /// holds `i`. The storage must be U8.
     pub fn fill_u8(&self) -> Result<()> {
@@ -870,9 +733,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_u8", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_u8(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_u8(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this i16 storage with all 65,536 possible 16-bit bit patterns:
@@ -887,9 +751,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_i16", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_i16(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_i16(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this bf16 storage with all 65,536 possible 16-bit bit patterns:
@@ -908,12 +773,13 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_bf16", move |cbb| {
             candle_vulkan_kernels::call_test_fill_bf16_emulated(
                 cbb,
                 kernels.as_ref(),
-                buffer,
+                &buffer,
                 total,
             )
         })
@@ -933,12 +799,13 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_bf16_emulated", move |cbb| {
             candle_vulkan_kernels::call_test_fill_bf16_emulated(
                 cbb,
                 kernels.as_ref(),
-                buffer,
+                &buffer,
                 total,
             )
         })
@@ -959,9 +826,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_bf16_native", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_bf16_native(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_bf16_native(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this u32 storage with 256 distinct values, each beyond the 16-bit
@@ -976,9 +844,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_u32", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_u32(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_u32(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this i32 storage with 256 distinct signed values straddling the
@@ -993,9 +862,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_i32", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_i32(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_i32(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this f32 storage with 256 distinct values, some beyond the f16
@@ -1010,9 +880,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f32", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f32(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f32(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this i64 storage with 256 distinct values, each beyond the 32-bit
@@ -1027,9 +898,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_i64", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_i64(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_i64(cbb, kernels.as_ref(), &buffer, total)
         })
     }
     /// Fills this f64 storage with 256 distinct values not exactly
@@ -1044,9 +916,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f64", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f64(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f64(cbb, kernels.as_ref(), &buffer, total)
         })
     }
 
@@ -1062,9 +935,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f4", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f4(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f4(cbb, kernels.as_ref(), &buffer, total)
         })
     }
 
@@ -1080,9 +954,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f6e2m3", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f6e2m3(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f6e2m3(cbb, kernels.as_ref(), &buffer, total)
         })
     }
 
@@ -1098,9 +973,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f6e3m2", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f6e3m2(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f6e3m2(cbb, kernels.as_ref(), &buffer, total)
         })
     }
 
@@ -1116,9 +992,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f8e4m3", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f8e4m3(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f8e4m3(cbb, kernels.as_ref(), &buffer, total)
         })
     }
 
@@ -1134,9 +1011,10 @@ impl VulkanStorage {
             }
         };
         let kernels = self.device.kernels().clone();
-        let total = buffer.len() as usize;
+        let buffer = buffer.clone();
+        let total = buffer.len();
         self.run_fill("fill_f8e8m0", move |cbb| {
-            candle_vulkan_kernels::call_test_fill_f8e8m0(cbb, kernels.as_ref(), buffer, total)
+            candle_vulkan_kernels::call_test_fill_f8e8m0(cbb, kernels.as_ref(), &buffer, total)
         })
     }
 
@@ -1205,7 +1083,7 @@ impl VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let src_buf: Subbuffer<[f32]> = match &self.buffer {
+                let src_buf: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -1215,7 +1093,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -1244,7 +1122,7 @@ impl VulkanStorage {
                     }
                     _ => candle_vulkan_kernels::KernelName::MaxPool2dF16,
                 };
-                let src_buf: Subbuffer<[half::f16]> = match &self.buffer {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -1254,7 +1132,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -1283,7 +1161,7 @@ impl VulkanStorage {
                     }
                     _ => candle_vulkan_kernels::KernelName::MaxPool2dF64,
                 };
-                let src_buf: Subbuffer<[f64]> = match &self.buffer {
+                let src_buf: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -1293,7 +1171,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -1407,7 +1285,7 @@ impl VulkanStorage {
         let dst_right_len = dst_dims[dim + 1..].iter().product::<usize>();
         let ids_left_len = ids_dims[..dim].iter().product::<usize>();
         let total = ids_left_len * ids_dim_len * ids_right_len;
-        let ids_sub: Subbuffer<[u32]> = match &ids.buffer {
+        let ids_sub: BufferView<u32> = match &ids.buffer {
             VulkanStorageBuffer::U32(b) => b
                 .clone()
                 .slice(ids_start as u64..(ids_start + ids_len) as u64),
@@ -1419,7 +1297,7 @@ impl VulkanStorage {
                 ))
             }
         };
-        let src_sub: Subbuffer<[f32]> = match &src.buffer {
+        let src_sub: BufferView<f32> = match &src.buffer {
             VulkanStorageBuffer::F32(b) => b
                 .clone()
                 .slice(src_start as u64..(src_start + src_len) as u64),
@@ -1431,7 +1309,7 @@ impl VulkanStorage {
                 ))
             }
         };
-        let dst_sub: Subbuffer<[f32]> = match &self.buffer {
+        let dst_sub: BufferView<f32> = match &self.buffer {
             VulkanStorageBuffer::F32(b) => b
                 .clone()
                 .slice(dst_start as u64..(dst_start + dst_len) as u64),
@@ -1475,7 +1353,7 @@ impl VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let src_sub: Subbuffer<[half::f16]> = match &src.buffer {
+                let src_sub: BufferView<half::f16> = match &src.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(src_start as u64..(src_start + src_len) as u64),
@@ -1485,7 +1363,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let dst_sub: Subbuffer<[half::f16]> = match &self.buffer {
+                let dst_sub: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(dst_start as u64..(dst_start + dst_len) as u64),
@@ -1514,7 +1392,7 @@ impl VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let src_sub: Subbuffer<[f64]> = match &src.buffer {
+                let src_sub: BufferView<f64> = match &src.buffer {
                     VulkanStorageBuffer::F64(b) => b
                         .clone()
                         .slice(src_start as u64..(src_start + src_len) as u64),
@@ -1524,7 +1402,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let dst_sub: Subbuffer<[f64]> = match &self.buffer {
+                let dst_sub: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => b
                         .clone()
                         .slice(dst_start as u64..(dst_start + dst_len) as u64),
@@ -1564,8 +1442,8 @@ impl VulkanStorage {
     }
     fn dispatch_to_dtype<S: Send + Sync + 'static, D: Send + Sync + 'static>(
         &self,
-        input: &Subbuffer<[S]>,
-        output: &Subbuffer<[D]>,
+        input: &BufferView<S>,
+        output: &BufferView<D>,
         source: candle_vulkan_kernels::Source,
         name: candle_vulkan_kernels::KernelName,
         len: usize,
@@ -1598,7 +1476,7 @@ impl Drop for VulkanStorage {
         if !last {
             return;
         }
-        let bytes = self.buffer.as_u8().len() as usize;
+        let bytes = self.buffer.as_u8().len();
         if bytes < crate::vulkan_backend::device::POOL_MIN_BYTES {
             return;
         }
@@ -1615,20 +1493,20 @@ impl BackendStorage for VulkanStorage {
         // The device allocation may fail with out-of-memory, hence the
         // fallible "try" (same contract as the CPU and CUDA backends).
         let n: usize = match &self.buffer {
-            VulkanStorageBuffer::U8(b) => b.len() as usize,
-            VulkanStorageBuffer::U32(b) => b.len() as usize,
-            VulkanStorageBuffer::I16(b) => b.len() as usize,
-            VulkanStorageBuffer::I32(b) => b.len() as usize,
-            VulkanStorageBuffer::I64(b) => b.len() as usize,
-            VulkanStorageBuffer::BF16(b) => b.len() as usize,
-            VulkanStorageBuffer::F16(b) => b.len() as usize,
-            VulkanStorageBuffer::F32(b) => b.len() as usize,
-            VulkanStorageBuffer::F64(b) => b.len() as usize,
-            VulkanStorageBuffer::F8E4M3(b) => b.len() as usize,
-            VulkanStorageBuffer::F6E2M3(b) => b.len() as usize,
-            VulkanStorageBuffer::F6E3M2(b) => b.len() as usize,
-            VulkanStorageBuffer::F4(b) => b.len() as usize,
-            VulkanStorageBuffer::F8E8M0(b) => b.len() as usize,
+            VulkanStorageBuffer::U8(b) => b.len(),
+            VulkanStorageBuffer::U32(b) => b.len(),
+            VulkanStorageBuffer::I16(b) => b.len(),
+            VulkanStorageBuffer::I32(b) => b.len(),
+            VulkanStorageBuffer::I64(b) => b.len(),
+            VulkanStorageBuffer::BF16(b) => b.len(),
+            VulkanStorageBuffer::F16(b) => b.len(),
+            VulkanStorageBuffer::F32(b) => b.len(),
+            VulkanStorageBuffer::F64(b) => b.len(),
+            VulkanStorageBuffer::F8E4M3(b) => b.len(),
+            VulkanStorageBuffer::F6E2M3(b) => b.len(),
+            VulkanStorageBuffer::F6E3M2(b) => b.len(),
+            VulkanStorageBuffer::F4(b) => b.len(),
+            VulkanStorageBuffer::F8E8M0(b) => b.len(),
         };
         let out = VulkanStorage::new(&self.device, n, self.dtype)?;
         match self.dtype {
@@ -1642,8 +1520,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1657,8 +1534,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1672,8 +1548,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1687,8 +1562,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1702,8 +1576,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1717,8 +1590,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1732,8 +1604,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1747,8 +1618,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1762,8 +1632,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1777,8 +1646,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1792,8 +1660,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1807,8 +1674,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1822,8 +1688,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -1837,8 +1702,7 @@ impl BackendStorage for VulkanStorage {
                     _ => return Err(Error::Vulkan("dtype mismatch".to_string().into())),
                 };
                 self.device.execute(move |cbb| {
-                    cbb.copy_buffer(CopyBufferInfo::new(src, dst))
-                        .map_err(|e| e.to_string())?;
+                    cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
                     Ok(())
                 })?;
             }
@@ -2735,7 +2599,7 @@ impl BackendStorage for VulkanStorage {
         let kernels = self.device.kernels();
         match self.dtype {
             DType::F32 => {
-                let input: Subbuffer<[f32]> = match &self.buffer {
+                let input: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -2793,7 +2657,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::F16 => {
-                let input: Subbuffer<[half::f16]> = match &self.buffer {
+                let input: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -2851,7 +2715,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::F64 => {
-                let input: Subbuffer<[f64]> = match &self.buffer {
+                let input: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -2909,7 +2773,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::BF16 => {
-                let input: Subbuffer<[half::bf16]> = match &self.buffer {
+                let input: BufferView<half::bf16> = match &self.buffer {
                     VulkanStorageBuffer::BF16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -2967,7 +2831,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::I64 => {
-                let input: Subbuffer<[i64]> = match &self.buffer {
+                let input: BufferView<i64> = match &self.buffer {
                     VulkanStorageBuffer::I64(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -3025,7 +2889,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::I32 => {
-                let input: Subbuffer<[i32]> = match &self.buffer {
+                let input: BufferView<i32> = match &self.buffer {
                     VulkanStorageBuffer::I32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -3083,7 +2947,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::U32 => {
-                let input: Subbuffer<[u32]> = match &self.buffer {
+                let input: BufferView<u32> = match &self.buffer {
                     VulkanStorageBuffer::U32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -3146,7 +3010,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::I16 => {
-                let input: Subbuffer<[i16]> = match &self.buffer {
+                let input: BufferView<i16> = match &self.buffer {
                     VulkanStorageBuffer::I16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -3204,7 +3068,7 @@ impl BackendStorage for VulkanStorage {
                 Ok(out)
             }
             DType::U8 => {
-                let input: Subbuffer<[u8]> = match &self.buffer {
+                let input: BufferView<u8> = match &self.buffer {
                     VulkanStorageBuffer::U8(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -6871,6 +6735,10 @@ impl BackendStorage for VulkanStorage {
         // The binary kernels index operand data assuming row-major strides,
         // which only holds for a contiguous (single-block) layout. Make any
         // non-contiguous operand a fresh contiguous copy first.
+        let max_elems = lhs_l.shape().elem_count().max(rhs_l.shape().elem_count());
+        if max_elems >= 65_536 && (!lhs_contiguous || !rhs_contiguous) {
+            self.device.synchronize()?;
+        }
         let lhs_own = if !lhs_contiguous {
             let mut c =
                 VulkanStorage::new(&self.device, lhs_l.shape().elem_count(), self_ref.dtype)?;
@@ -7716,6 +7584,16 @@ impl BackendStorage for VulkanStorage {
                 .into(),
             ));
         }
+        // Large where_cond materializations regress when they are batched
+        // deeply; keep them in a small batch of their own.
+        let max_elems = l
+            .shape()
+            .elem_count()
+            .max(t_l.shape().elem_count())
+            .max(f_l.shape().elem_count());
+        if max_elems >= 65_536 {
+            self.device.synchronize()?;
+        }
         // The where kernel indexes the predicate linearly, so a
         // non-contiguous predicate (broadcast or narrowed) is materialized
         // to a contiguous buffer first, then the where kernel runs on it.
@@ -7781,7 +7659,7 @@ impl BackendStorage for VulkanStorage {
                 .map(|(d, s)| if *s == 0 { 1 } else { *d })
                 .collect()
         };
-        let pred: Subbuffer<[u8]> = if self.dtype == DType::U8 {
+        let pred: BufferView<u8> = if self.dtype == DType::U8 {
             match &self.buffer {
                 VulkanStorageBuffer::U8(b) => b.clone().slice(start as u64..(start + len) as u64),
                 _ => unreachable!(),
@@ -8189,7 +8067,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let in_buf: Subbuffer<[f32]> = match &self_ref.buffer {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8199,7 +8077,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f32]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8209,7 +8087,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8233,7 +8111,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let in_buf: Subbuffer<[half::f16]> = match &self_ref.buffer {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8243,7 +8121,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[half::f16]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8253,7 +8131,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8277,7 +8155,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let in_buf: Subbuffer<[f64]> = match &self_ref.buffer {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8287,7 +8165,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f64]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8297,7 +8175,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8428,7 +8306,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let in_buf: Subbuffer<[f32]> = match &self_ref.buffer {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8438,7 +8316,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f32]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8448,7 +8326,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8472,7 +8350,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let in_buf: Subbuffer<[half::f16]> = match &self_ref.buffer {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8482,7 +8360,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[half::f16]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8492,7 +8370,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8516,7 +8394,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let in_buf: Subbuffer<[f64]> = match &self_ref.buffer {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8526,7 +8404,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f64]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8536,7 +8414,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8669,7 +8547,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let in_buf: Subbuffer<[f32]> = match &self_ref.buffer {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8679,7 +8557,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f32]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8689,7 +8567,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8713,7 +8591,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let in_buf: Subbuffer<[half::f16]> = match &self_ref.buffer {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8723,7 +8601,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[half::f16]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8733,7 +8611,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8757,7 +8635,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let in_buf: Subbuffer<[f64]> = match &self_ref.buffer {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8767,7 +8645,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f64]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8777,7 +8655,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8911,7 +8789,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let in_buf: Subbuffer<[f32]> = match &self_ref.buffer {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8921,7 +8799,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f32]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8931,7 +8809,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8955,7 +8833,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let in_buf: Subbuffer<[half::f16]> = match &self_ref.buffer {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -8965,7 +8843,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[half::f16]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -8975,7 +8853,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -8999,7 +8877,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let in_buf: Subbuffer<[f64]> = match &self_ref.buffer {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -9009,7 +8887,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[f64]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -9019,7 +8897,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9043,7 +8921,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::BF16 => {
-                let in_buf: Subbuffer<[half::bf16]> = match &self_ref.buffer {
+                let in_buf: BufferView<half::bf16> = match &self_ref.buffer {
                     VulkanStorageBuffer::BF16(b) => {
                         b.clone().slice(in_start as u64..(in_start + in_len) as u64)
                     }
@@ -9053,7 +8931,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let w_buf: Subbuffer<[half::bf16]> = match &kernel_ref.buffer {
+                let w_buf: BufferView<half::bf16> = match &kernel_ref.buffer {
                     VulkanStorageBuffer::BF16(b) => {
                         b.clone().slice(w_start as u64..(w_start + w_len) as u64)
                     }
@@ -9063,7 +8941,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::bf16]> = match &out.buffer {
+                let out_buf: BufferView<half::bf16> = match &out.buffer {
                     VulkanStorageBuffer::BF16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9183,7 +9061,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let src_buf: Subbuffer<[f32]> = match &self.buffer {
+                let src_buf: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9193,7 +9071,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9216,7 +9094,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let src_buf: Subbuffer<[half::f16]> = match &self.buffer {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9226,7 +9104,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9249,7 +9127,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let src_buf: Subbuffer<[f64]> = match &self.buffer {
+                let src_buf: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9259,7 +9137,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9351,7 +9229,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let src_buf: Subbuffer<[f32]> = match &self.buffer {
+                let src_buf: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9361,7 +9239,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9384,7 +9262,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let src_buf: Subbuffer<[half::f16]> = match &self.buffer {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9394,7 +9272,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9417,7 +9295,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let src_buf: Subbuffer<[f64]> = match &self.buffer {
+                let src_buf: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9427,7 +9305,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9547,7 +9425,7 @@ impl BackendStorage for VulkanStorage {
         };
         match self.dtype {
             DType::F32 => {
-                let src_buf: Subbuffer<[f32]> = match &self.buffer {
+                let src_buf: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9557,7 +9435,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9580,7 +9458,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let src_buf: Subbuffer<[half::f16]> = match &self.buffer {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9590,7 +9468,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9613,7 +9491,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let src_buf: Subbuffer<[f64]> = match &self.buffer {
+                let src_buf: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => {
                         b.clone().slice(start as u64..(start + len) as u64)
                     }
@@ -9623,7 +9501,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -9873,7 +9751,7 @@ impl BackendStorage for VulkanStorage {
             let total = seg.count as usize;
             match self.dtype {
                 DType::F32 => {
-                    let emb_buf: Subbuffer<[f32]> = match &self.buffer {
+                    let emb_buf: BufferView<f32> = match &self.buffer {
                         VulkanStorageBuffer::F32(b) => b
                             .clone()
                             .slice(seg.emb_off as u64..(seg.emb_off + seg.emb_n) as u64),
@@ -9883,7 +9761,7 @@ impl BackendStorage for VulkanStorage {
                             ))
                         }
                     };
-                    let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                    let out_buf: BufferView<f32> = match &out.buffer {
                         VulkanStorageBuffer::F32(b) => b.clone(),
                         _ => {
                             return Err(Error::Vulkan(
@@ -9912,7 +9790,7 @@ impl BackendStorage for VulkanStorage {
                     })?;
                 }
                 DType::F16 => {
-                    let emb_buf: Subbuffer<[half::f16]> = match &self.buffer {
+                    let emb_buf: BufferView<half::f16> = match &self.buffer {
                         VulkanStorageBuffer::F16(b) => b
                             .clone()
                             .slice(seg.emb_off as u64..(seg.emb_off + seg.emb_n) as u64),
@@ -9922,7 +9800,7 @@ impl BackendStorage for VulkanStorage {
                             ))
                         }
                     };
-                    let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                    let out_buf: BufferView<half::f16> = match &out.buffer {
                         VulkanStorageBuffer::F16(b) => b.clone(),
                         _ => {
                             return Err(Error::Vulkan(
@@ -9951,7 +9829,7 @@ impl BackendStorage for VulkanStorage {
                     })?;
                 }
                 DType::F64 => {
-                    let emb_buf: Subbuffer<[f64]> = match &self.buffer {
+                    let emb_buf: BufferView<f64> = match &self.buffer {
                         VulkanStorageBuffer::F64(b) => b
                             .clone()
                             .slice(seg.emb_off as u64..(seg.emb_off + seg.emb_n) as u64),
@@ -9961,7 +9839,7 @@ impl BackendStorage for VulkanStorage {
                             ))
                         }
                     };
-                    let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                    let out_buf: BufferView<f64> = match &out.buffer {
                         VulkanStorageBuffer::F64(b) => b.clone(),
                         _ => {
                             return Err(Error::Vulkan(
@@ -10170,22 +10048,9 @@ impl BackendStorage for VulkanStorage {
         let v_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v.as_slice()))
         };
-        let staging = Buffer::from_iter(
-            self.device.mem_alloc(),
-            &BufferCreateInfo {
-                usage: BufferUsage::TRANSFER_SRC,
-                ..Default::default()
-            },
-            &AllocationCreateInfo {
-                memory_type_filter: MemoryTypeFilter::PREFER_HOST
-                    | MemoryTypeFilter::HOST_RANDOM_ACCESS,
-                ..Default::default()
-            },
-            v_bytes.iter().copied(),
-        )
-        .map_err(|e| Error::Vulkan(format!("scatter_add staging: {e:?}").into()))?;
+        let staging = self.device.upload_u8(v_bytes)?;
         self.device.execute(move |cbb| {
-            cbb.copy_buffer(CopyBufferInfo::new(staging, dst_slice))
+            cbb.copy_buffer(&staging, &dst_slice)
                 .map_err(|e| e.to_string())?;
             Ok(())
         })?;
@@ -10288,7 +10153,7 @@ impl BackendStorage for VulkanStorage {
         // non-contiguous ids layout is materialized to a contiguous buffer
         // first.
         let ids_own: Option<VulkanStorage>;
-        let ids_buf: Subbuffer<[u32]> =
+        let ids_buf: BufferView<u32> =
             if let crate::StridedBlocks::SingleBlock { start_offset, len } = ids_l.strided_blocks()
             {
                 if len != n_ids {
@@ -10770,7 +10635,7 @@ impl BackendStorage for VulkanStorage {
         let kernels = self.device.kernels();
         match self.dtype {
             DType::F32 => {
-                let input: Subbuffer<[f32]> = match &self.buffer {
+                let input: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => b
                         .clone()
                         .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
@@ -10780,7 +10645,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let rhs_buf: Subbuffer<[f32]> = match &rhs_ref.buffer {
+                let rhs_buf: BufferView<f32> = match &rhs_ref.buffer {
                     VulkanStorageBuffer::F32(b) => b
                         .clone()
                         .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
@@ -10790,7 +10655,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f32]> = match &out.buffer {
+                let out_buf: BufferView<f32> = match &out.buffer {
                     VulkanStorageBuffer::F32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -10815,7 +10680,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let input: Subbuffer<[half::f16]> = match &self.buffer {
+                let input: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
@@ -10825,7 +10690,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let rhs_buf: Subbuffer<[half::f16]> = match &rhs_ref.buffer {
+                let rhs_buf: BufferView<half::f16> = match &rhs_ref.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
@@ -10835,7 +10700,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -10907,7 +10772,7 @@ impl BackendStorage for VulkanStorage {
                 }
             }
             DType::F64 => {
-                let input: Subbuffer<[f64]> = match &self.buffer {
+                let input: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => b
                         .clone()
                         .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
@@ -10917,7 +10782,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let rhs_buf: Subbuffer<[f64]> = match &rhs_ref.buffer {
+                let rhs_buf: BufferView<f64> = match &rhs_ref.buffer {
                     VulkanStorageBuffer::F64(b) => b
                         .clone()
                         .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
@@ -10927,7 +10792,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[f64]> = match &out.buffer {
+                let out_buf: BufferView<f64> = match &out.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -10954,7 +10819,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::BF16 => {
-                let input: Subbuffer<[half::bf16]> = match &self.buffer {
+                let input: BufferView<half::bf16> = match &self.buffer {
                     VulkanStorageBuffer::BF16(b) => b
                         .clone()
                         .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
@@ -10964,7 +10829,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let rhs_buf: Subbuffer<[half::bf16]> = match &rhs_ref.buffer {
+                let rhs_buf: BufferView<half::bf16> = match &rhs_ref.buffer {
                     VulkanStorageBuffer::BF16(b) => b
                         .clone()
                         .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
@@ -10974,7 +10839,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::bf16]> = match &out.buffer {
+                let out_buf: BufferView<half::bf16> = match &out.buffer {
                     VulkanStorageBuffer::BF16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -11133,7 +10998,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11160,7 +11025,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11187,7 +11052,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11214,7 +11079,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11241,7 +11106,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11268,7 +11133,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11295,7 +11160,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11322,7 +11187,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         self.device.execute(move |cbb| {
-                            cbb.copy_buffer(CopyBufferInfo::new(src_sub, dst_sub))
+                            cbb.copy_buffer(&src_sub, &dst_sub)
                                 .map_err(|e| e.to_string())?;
                             Ok(())
                         })?;
@@ -11577,7 +11442,7 @@ impl BackendStorage for VulkanStorage {
                         // f8e4m3 elements are a single byte, so the byte-
                         // granular u8 copy2d kernel is a drop-in.
                         let src_buf = match &self.buffer {
-                            VulkanStorageBuffer::F8E4M3(b) => b.clone().reinterpret::<[u8]>(),
+                            VulkanStorageBuffer::F8E4M3(b) => b.as_u8(),
                             _ => {
                                 return Err(Error::Vulkan(
                                     "unexpected state on the Vulkan backend".to_string().into(),
@@ -11585,7 +11450,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         let dst_buf = match &dst.buffer {
-                            VulkanStorageBuffer::F8E4M3(b) => b.clone().reinterpret::<[u8]>(),
+                            VulkanStorageBuffer::F8E4M3(b) => b.as_u8(),
                             _ => {
                                 return Err(Error::Vulkan(
                                     "unexpected state on the Vulkan backend".to_string().into(),
@@ -11625,21 +11490,8 @@ impl BackendStorage for VulkanStorage {
                     return Ok(());
                 }
                 let indices: Vec<u32> = block_start_index.map(|s| s as u32).collect();
-                let idx_buf = Buffer::from_iter(
-                    self.device.mem_alloc(),
-                    &BufferCreateInfo {
-                        usage: BufferUsage::STORAGE_BUFFER,
-                        ..Default::default()
-                    },
-                    &AllocationCreateInfo {
-                        memory_type_filter: MemoryTypeFilter::PREFER_HOST
-                            | MemoryTypeFilter::HOST_RANDOM_ACCESS,
-                        ..Default::default()
-                    },
-                    indices,
-                )
-                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
-                let idx: Subbuffer<[u32]> = idx_buf;
+                let idx_buf = self.device.upload_u32_for_blocks(&indices, block_len)?;
+                let idx: BufferView<u32> = idx_buf;
                 let kernels = self.device.kernels();
                 let params = candle_vulkan_kernels::push_constants::GatherIdxParams {
                     count: total as u64,
@@ -11876,7 +11728,7 @@ impl BackendStorage for VulkanStorage {
                         // f8e4m3 elements are a single byte, so the byte-
                         // granular u8 gather kernel is a drop-in.
                         let src_buf = match &self.buffer {
-                            VulkanStorageBuffer::F8E4M3(b) => b.clone().reinterpret::<[u8]>(),
+                            VulkanStorageBuffer::F8E4M3(b) => b.as_u8(),
                             _ => {
                                 return Err(Error::Vulkan(
                                     "unexpected state on the Vulkan backend".to_string().into(),
@@ -11884,7 +11736,7 @@ impl BackendStorage for VulkanStorage {
                             }
                         };
                         let dst_buf = match &dst.buffer {
-                            VulkanStorageBuffer::F8E4M3(b) => b.clone().reinterpret::<[u8]>(),
+                            VulkanStorageBuffer::F8E4M3(b) => b.as_u8(),
                             _ => {
                                 return Err(Error::Vulkan(
                                     "unexpected state on the Vulkan backend".to_string().into(),
@@ -12006,7 +11858,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F16 => {
-                let src_buf: Subbuffer<[half::f16]> = match &self.buffer {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12014,7 +11866,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let dst_buf: Subbuffer<[half::f16]> = match &dst.buffer {
+                let dst_buf: BufferView<half::f16> = match &dst.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12040,7 +11892,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::F64 => {
-                let src_buf: Subbuffer<[f64]> = match &self.buffer {
+                let src_buf: BufferView<f64> = match &self.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12048,7 +11900,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let dst_buf: Subbuffer<[f64]> = match &dst.buffer {
+                let dst_buf: BufferView<f64> = match &dst.buffer {
                     VulkanStorageBuffer::F64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12074,7 +11926,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::BF16 => {
-                let src_buf: Subbuffer<[half::bf16]> = match &self.buffer {
+                let src_buf: BufferView<half::bf16> = match &self.buffer {
                     VulkanStorageBuffer::BF16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12082,7 +11934,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let dst_buf: Subbuffer<[half::bf16]> = match &dst.buffer {
+                let dst_buf: BufferView<half::bf16> = match &dst.buffer {
                     VulkanStorageBuffer::BF16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12108,7 +11960,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::U8 => {
-                let src_buf: Subbuffer<[u8]> = match &self.buffer {
+                let src_buf: BufferView<u8> = match &self.buffer {
                     VulkanStorageBuffer::U8(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12116,7 +11968,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let dst_buf: Subbuffer<[u8]> = match &dst.buffer {
+                let dst_buf: BufferView<u8> = match &dst.buffer {
                     VulkanStorageBuffer::U8(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12142,7 +11994,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::U32 => {
-                let src_buf: Subbuffer<[u32]> = match &self.buffer {
+                let src_buf: BufferView<u32> = match &self.buffer {
                     VulkanStorageBuffer::U32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12150,7 +12002,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let dst_buf: Subbuffer<[u32]> = match &dst.buffer {
+                let dst_buf: BufferView<u32> = match &dst.buffer {
                     VulkanStorageBuffer::U32(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12176,7 +12028,7 @@ impl BackendStorage for VulkanStorage {
                 })?;
             }
             DType::I64 => {
-                let src_buf: Subbuffer<[i64]> = match &self.buffer {
+                let src_buf: BufferView<i64> = match &self.buffer {
                     VulkanStorageBuffer::I64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12184,7 +12036,7 @@ impl BackendStorage for VulkanStorage {
                         ))
                     }
                 };
-                let dst_buf: Subbuffer<[i64]> = match &dst.buffer {
+                let dst_buf: BufferView<i64> = match &dst.buffer {
                     VulkanStorageBuffer::I64(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12660,7 +12512,7 @@ impl VulkanStorage {
         let kernels = self.device.kernels();
         match self.dtype {
             DType::F16 => {
-                let input: Subbuffer<[half::f16]> = match &self.buffer {
+                let input: BufferView<half::f16> = match &self.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
@@ -12670,7 +12522,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let rhs_buf: Subbuffer<[half::f16]> = match &rhs.buffer {
+                let rhs_buf: BufferView<half::f16> = match &rhs.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
@@ -12680,7 +12532,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let bias_buf: Subbuffer<[half::f16]> = match &bias_ref.buffer {
+                let bias_buf: BufferView<half::f16> = match &bias_ref.buffer {
                     VulkanStorageBuffer::F16(b) => b
                         .clone()
                         .slice(bias_start as u64..(bias_start + bias_len) as u64),
@@ -12690,7 +12542,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::f16]> = match &out.buffer {
+                let out_buf: BufferView<half::f16> = match &out.buffer {
                     VulkanStorageBuffer::F16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12718,7 +12570,7 @@ impl VulkanStorage {
                 })?;
             }
             DType::BF16 => {
-                let input: Subbuffer<[half::bf16]> = match &self.buffer {
+                let input: BufferView<half::bf16> = match &self.buffer {
                     VulkanStorageBuffer::BF16(b) => b
                         .clone()
                         .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
@@ -12728,7 +12580,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let rhs_buf: Subbuffer<[half::bf16]> = match &rhs.buffer {
+                let rhs_buf: BufferView<half::bf16> = match &rhs.buffer {
                     VulkanStorageBuffer::BF16(b) => b
                         .clone()
                         .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
@@ -12738,7 +12590,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let bias_buf: Subbuffer<[half::bf16]> = match &bias_ref.buffer {
+                let bias_buf: BufferView<half::bf16> = match &bias_ref.buffer {
                     VulkanStorageBuffer::BF16(b) => b
                         .clone()
                         .slice(bias_start as u64..(bias_start + bias_len) as u64),
@@ -12748,7 +12600,7 @@ impl VulkanStorage {
                         ))
                     }
                 };
-                let out_buf: Subbuffer<[half::bf16]> = match &out.buffer {
+                let out_buf: BufferView<half::bf16> = match &out.buffer {
                     VulkanStorageBuffer::BF16(b) => b.clone(),
                     _ => {
                         return Err(Error::Vulkan(
@@ -12798,7 +12650,7 @@ impl VulkanStorage {
         &self,
         s: &VulkanStorage,
         l: &Layout,
-    ) -> Result<(Subbuffer<[f32]>, Option<VulkanStorage>)> {
+    ) -> Result<(BufferView<f32>, Option<VulkanStorage>)> {
         if s.dtype == DType::F32 {
             let (start, len) = match l.strided_blocks() {
                 crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
@@ -12836,7 +12688,7 @@ impl VulkanStorage {
         s: &VulkanStorage,
         l: &Layout,
         kv_stride: usize,
-    ) -> Result<Subbuffer<[half::f16]>> {
+    ) -> Result<BufferView<half::f16>> {
         if s.dtype != DType::F16 {
             return Err(Error::Vulkan(
                 "fused_decode_attention: k/v must be f16".to_string().into(),
@@ -12898,7 +12750,7 @@ impl VulkanStorage {
                 ))
             }
         };
-        let input: Subbuffer<[f32]> = match &self.buffer {
+        let input: BufferView<f32> = match &self.buffer {
             VulkanStorageBuffer::F32(b) => b.clone().slice(start as u64..(start + len) as u64),
             _ => {
                 return Err(Error::Vulkan(

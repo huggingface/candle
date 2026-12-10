@@ -10,8 +10,8 @@ use crate::{
     backend::{BackendDevice, BackendStorage},
     CpuStorage, DType, Layout, Result, Shape, VulkanDevice, VulkanStorage,
 };
+use candle_vulkan_kernels::BufferView;
 use candle_vulkan_kernels::{KernelName, Source};
-use vulkano::buffer::Subbuffer;
 
 pub struct QVulkanStorage {
     /// The raw quantized bytes (a `DType::U8` `VulkanStorage`).
@@ -80,11 +80,11 @@ impl QVulkanStorage {
     }
 
     pub fn storage_size_in_bytes(&self) -> usize {
-        self.bytes.buffer().as_u8().len() as usize
+        self.bytes.buffer().as_u8().len()
     }
 
     /// The raw quantized bytes as a byte-view `Subbuffer`.
-    fn src_bytes(&self) -> Subbuffer<[u8]> {
+    fn src_bytes(&self) -> BufferView<u8> {
         self.bytes.buffer().as_u8()
     }
 
@@ -223,7 +223,7 @@ impl QVulkanStorage {
     /// not 4-byte aligned).
     fn dequantize_src(
         &self,
-        src: Subbuffer<[u8]>,
+        src: BufferView<u8>,
         src_offset: u64,
         elem_count: usize,
     ) -> Result<VulkanStorage> {

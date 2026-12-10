@@ -29,6 +29,7 @@
 //! via `CANDLE_VULKAN_TEST_GPU=1`).
 #![cfg(feature = "vulkan")]
 
+use ash::vk;
 use candle_core::{backend::BackendDevice, backend::BackendStorage, VulkanDevice};
 use std::sync::LazyLock;
 
@@ -55,8 +56,7 @@ fn test_vulkan_device_properties() {
         eprintln!("skipping: no Vulkan device available");
         return;
     };
-    let phys = device.physical_device();
-    let props = phys.properties();
+    let props = device.properties();
     let api = props.api_version;
     let driver = props.driver_version;
     let driver_str = format!(
@@ -66,29 +66,22 @@ fn test_vulkan_device_properties() {
         driver & 0xFFF
     );
     let device_type = match props.device_type {
-        vulkano::device::physical::PhysicalDeviceType::DiscreteGpu => {
-            "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
-        }
-        vulkano::device::physical::PhysicalDeviceType::IntegratedGpu => {
-            "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU"
-        }
-        vulkano::device::physical::PhysicalDeviceType::VirtualGpu => {
-            "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU"
-        }
-        vulkano::device::physical::PhysicalDeviceType::Cpu => "PHYSICAL_DEVICE_TYPE_CPU",
+        vk::PhysicalDeviceType::DISCRETE_GPU => "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+        vk::PhysicalDeviceType::INTEGRATED_GPU => "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU",
+        vk::PhysicalDeviceType::VIRTUAL_GPU => "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU",
+        vk::PhysicalDeviceType::CPU => "PHYSICAL_DEVICE_TYPE_CPU",
         _ => "PHYSICAL_DEVICE_TYPE_OTHER",
     };
-    let has_bf16 = phys
-        .extension_properties()
-        .iter()
-        .any(|p| p.extension_name == "VK_KHR_shader_bfloat16");
-    let has_float8 = phys
-        .extension_properties()
-        .iter()
-        .any(|p| p.extension_name == "VK_EXT_shader_float8");
+    let has_bf16 = device.has_extension("VK_KHR_shader_bfloat16");
+    let has_float8 = device.has_extension("VK_EXT_shader_float8");
+    let device_name =
+        unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
     tracing::debug!(
-        "Vulkan device {gpu_id} name={} api_version={}.{}.{} driver_version={} type={device_type} VK_KHR_shader_bfloat16={has_bf16} VK_EXT_shader_float8={has_float8}",
-        props.device_name, api.major, api.minor, api.patch, driver_str
+        "Vulkan device {gpu_id} name={device_name} api_version={}.{}.{} driver_version={} type={device_type} VK_KHR_shader_bfloat16={has_bf16} VK_EXT_shader_float8={has_float8}",
+        vk::api_version_major(api),
+        vk::api_version_minor(api),
+        vk::api_version_patch(api),
+        driver_str
     );
 }
 
@@ -100,15 +93,8 @@ fn test_vulkan_device_f8e4m3_support() {
         eprintln!("skipping: no Vulkan device available");
         return;
     };
-    let phys = device.physical_device();
-    // The cached capability must agree with the physical device: the
-    // VK_EXT_shader_float8 extension advertised AND the shaderFloat8
-    // feature supported are exactly what device creation enables.
-    let ext = phys
-        .extension_properties()
-        .iter()
-        .any(|p| p.extension_name == "VK_EXT_shader_float8");
-    let feat = phys.supported_features().shader_float8;
+    let ext = device.supports_f8e4m3_ext();
+    let feat = device.supports_f8e4m3_feature();
     assert_eq!(
         device.supports_f8e4m3(),
         ext && feat,
@@ -128,16 +114,8 @@ fn test_vulkan_device_bf16_support() {
         eprintln!("skipping: no Vulkan device available");
         return;
     };
-    let phys = device.physical_device();
-    // The cached capability must agree with the physical device: the
-    // VK_KHR_shader_bfloat16 extension advertised AND the
-    // shaderBFloat16Type feature supported are exactly what device
-    // creation enables.
-    let ext = phys
-        .extension_properties()
-        .iter()
-        .any(|p| p.extension_name == "VK_KHR_shader_bfloat16");
-    let feat = phys.supported_features().shader_b_float16_type;
+    let ext = device.supports_bf16_ext();
+    let feat = device.supports_bf16_feature();
     assert_eq!(
         device.supports_bf16(),
         ext && feat,
@@ -6557,8 +6535,8 @@ fn printf_probe_words() -> Vec<i64> {
 /// printing one "Expected ..., actual ..." line per 64-bit word.
 fn run_test_printf(
     device: &VulkanDevice,
-    in_buf: &vulkano::buffer::Subbuffer<[i64]>,
-    out_buf: &vulkano::buffer::Subbuffer<[i64]>,
+    in_buf: &candle_vulkan_kernels::BufferView<i64>,
+    out_buf: &candle_vulkan_kernels::BufferView<i64>,
 ) -> candle_core::Result<()> {
     let kernels = device.kernels();
     let in_buf = in_buf.clone();

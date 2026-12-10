@@ -165,7 +165,7 @@ const COOPMAT_SHADERS: &[&str] = &[
 const PRECISE_FP_SHADERS: &[&str] = &["rms_norm"];
 
 fn precise_fp_flags(name: &str) -> &'static [&'static str] {
-    if PRECISE_FP_SHADERS.iter().any(|s| *s == name) {
+    if PRECISE_FP_SHADERS.contains(&name) {
         &["-fp-mode", "precise"]
     } else {
         &[]
@@ -173,7 +173,7 @@ fn precise_fp_flags(name: &str) -> &'static [&'static str] {
 }
 
 fn coopmat_flags(name: &str) -> &'static [&'static str] {
-    if COOPMAT_SHADERS.iter().any(|s| *s == name) {
+    if COOPMAT_SHADERS.contains(&name) {
         &["-capability", "spirv_1_4"]
     } else {
         &[]

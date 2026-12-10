@@ -6,26 +6,17 @@
 //! and the lhs row count: the decode variants (`*Gemm`, `m == 1`) use the
 //! single-row kernels, the prefill variants (`*GemmM`, `m > 1`) the
 //! multi-row kernels.
-use vulkano::buffer::Subbuffer;
-use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
-use vulkano::descriptor_set::{DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet};
-use vulkano::pipeline::PipelineBindPoint;
+use crate::kernels::dispatch::{buf_info, descriptor_set};
+use crate::runtime::BufferView;
+use crate::runtime::CommandRecorder;
 
 use crate::err::VulkanKernelError;
-use crate::kernel::{KernelName, Kernels};
+use crate::kernel::KernelName;
+use crate::kernel_ash::AshKernels;
 use crate::push_constants::FusedQuantGemmParams;
 use crate::source::Source;
 
 const TILE: usize = 32;
-
-fn buf_info<T>(buf: &Subbuffer<[T]>) -> DescriptorBufferInfo<'_> {
-    DescriptorBufferInfo {
-        buffer: Some(buf.buffer()),
-        offset: buf.offset(),
-        range: Some(buf.size()),
-        ..Default::default()
-    }
-}
 
 /// Records a fused dequant+GEMM dispatch onto `cbb` for an `m`-row lhs.
 /// `w` holds the raw quantized bytes of the `(n, k)` weight, `lhs` is the
@@ -36,13 +27,13 @@ fn buf_info<T>(buf: &Subbuffer<[T]>) -> DescriptorBufferInfo<'_> {
 /// multiple of the quantized block size (32 for Q4_0/Q5_0/Q5_1/Q8_0/Q8_1,
 /// 256 for Q4_K/Q5_K/Q8_K).
 pub fn call_fused_quant_gemm_slang(
-    cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-    kernels: &Kernels,
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
     source: Source,
     name: KernelName,
-    lhs: &Subbuffer<[f32]>,
-    w: &Subbuffer<[u8]>,
-    output: &Subbuffer<[f32]>,
+    lhs: &BufferView<f32>,
+    w: &BufferView<u8>,
+    output: &BufferView<f32>,
     params: &FusedQuantGemmParams,
     m: usize,
     n: usize,
@@ -52,19 +43,11 @@ pub fn call_fused_quant_gemm_slang(
     let info1 = buf_info(output);
     let info2 = buf_info(w);
 
-    let writes = vec![
-        WriteDescriptorSet::buffer(0, &info0),
-        WriteDescriptorSet::buffer(1, &info1),
-        WriteDescriptorSet::buffer(2, &info2),
-    ];
-    let set = DescriptorSet::new(kernels.dss_alloc(), &entry.set_layout, &writes, &[])
-        .map_err(|e| VulkanKernelError::DescriptorSet(e.to_string()))?;
-    cbb.bind_pipeline_compute(entry.pipeline.clone())
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    cbb.bind_descriptor_sets(PipelineBindPoint::Compute, entry.layout.clone(), 0, set)
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    cbb.push_constants(entry.layout.clone(), 0, *params)
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
+    let writes = [(0, info0), (1, info1), (2, info2)];
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
     // The prefill (*GemmM) kernels are tiled 8 rows per workgroup (dequant-once
     // per 8-row block); the decode kernels map one workgroup per row (m == 1).
     let z = match source {
@@ -75,7 +58,6 @@ pub fn call_fused_quant_gemm_slang(
         | Source::FusedQ8kGemmM => m.div_ceil(8),
         _ => m,
     };
-    unsafe { cbb.dispatch([1, (n.div_ceil(TILE)) as u32, z as u32]) }
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
+    cbb.dispatch([1, (n.div_ceil(TILE)) as u32, z as u32]);
     Ok(())
 }

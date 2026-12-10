@@ -1,11 +1,16 @@
+#![allow(clippy::too_many_arguments)]
+
 pub mod err;
 pub mod kernel;
+pub mod kernel_ash;
 pub mod kernels;
 pub mod push_constants;
+pub mod runtime;
 pub mod source;
 
 pub use err::VulkanKernelError;
-pub use kernel::{trace_counts, KernelName, Kernels};
+pub use kernel::{trace_counts, KernelName};
+pub use kernel_ash::AshKernels;
 pub use kernels::{
     call_add_rms_norm_slang, call_affine_coopmat_slang, call_affine_slang, call_argsort_slang,
     call_binary_slang, call_cmp_slang, call_const_fill_bytes, call_const_set_bf16,
@@ -28,5 +33,9 @@ pub use push_constants::{
     AffineParams, ArgsortParams, ConstFillBytesParams, ConstSetF64Params, ConstSetI64Params,
     ConstSetParams, ConstSetU32Params, DecodeAttentionParams, KvRowCopyParams, NormParams,
     ToDtypeParams, UnaryParams, UpsampleParams,
+};
+pub use runtime::{
+    buffer_usage, BufferView, CommandPoolRing, CommandRecorder, DescriptorPoolRing, FenceRing,
+    GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
 };
 pub use source::Source;

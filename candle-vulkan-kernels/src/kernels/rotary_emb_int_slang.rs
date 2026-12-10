@@ -1,33 +1,24 @@
 //! Slang rotary embedding (interleaved) dispatch.
 use crate::err::VulkanKernelError;
-use crate::kernel::{KernelName, Kernels};
+use crate::kernel::KernelName;
+use crate::kernel_ash::AshKernels;
+use crate::kernels::dispatch::{buf_info, descriptor_set};
 use crate::push_constants::RotaryEmbIntParams;
+use crate::runtime::BufferView;
+use crate::runtime::CommandRecorder;
 use crate::source::Source;
-use vulkano::buffer::Subbuffer;
-use vulkano::command_buffer::{AutoCommandBufferBuilder, PrimaryAutoCommandBuffer};
-use vulkano::descriptor_set::{DescriptorBufferInfo, DescriptorSet, WriteDescriptorSet};
-use vulkano::pipeline::PipelineBindPoint;
-
-fn buf_info<T>(buf: &Subbuffer<[T]>) -> DescriptorBufferInfo<'_> {
-    DescriptorBufferInfo {
-        buffer: Some(buf.buffer()),
-        offset: buf.offset(),
-        range: Some(buf.size()),
-        ..Default::default()
-    }
-}
 
 /// Records a `rotary_emb_int` dispatch onto `cbb`.
 /// `params` is pushed through the pipeline's push constant block.
 pub fn call_rotary_emb_int_slang<T>(
-    cbb: &mut AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>,
-    kernels: &Kernels,
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
     source: Source,
     name: KernelName,
-    src: &Subbuffer<[T]>,
-    dst: &Subbuffer<[T]>,
-    cos: &Subbuffer<[T]>,
-    sin: &Subbuffer<[T]>,
+    src: &BufferView<T>,
+    dst: &BufferView<T>,
+    cos: &BufferView<T>,
+    sin: &BufferView<T>,
     params: &RotaryEmbIntParams,
     el_count: usize,
 ) -> Result<(), VulkanKernelError> {
@@ -37,22 +28,12 @@ pub fn call_rotary_emb_int_slang<T>(
     let cos_info = buf_info(cos);
     let sin_info = buf_info(sin);
 
-    let writes = vec![
-        WriteDescriptorSet::buffer(0, &src_info),
-        WriteDescriptorSet::buffer(1, &dst_info),
-        WriteDescriptorSet::buffer(2, &cos_info),
-        WriteDescriptorSet::buffer(3, &sin_info),
-    ];
-    let set = DescriptorSet::new(kernels.dss_alloc(), &entry.set_layout, &writes, &[])
-        .map_err(|e| VulkanKernelError::DescriptorSet(e.to_string()))?;
-    cbb.bind_pipeline_compute(entry.pipeline.clone())
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    cbb.bind_descriptor_sets(PipelineBindPoint::Compute, entry.layout.clone(), 0, set)
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    cbb.push_constants(entry.layout.clone(), 0, *params)
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
-    let workgroups = (el_count as u64 + 255) / 256;
-    unsafe { cbb.dispatch([workgroups as u32, 1, 1]) }
-        .map_err(|e| VulkanKernelError::CommandBuffer(e.to_string()))?;
+    let writes = [(0, src_info), (1, dst_info), (2, cos_info), (3, sin_info)];
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    let workgroups = (el_count as u64).div_ceil(256);
+    cbb.dispatch([workgroups as u32, 1, 1]);
     Ok(())
 }

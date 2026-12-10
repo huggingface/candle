@@ -35,6 +35,9 @@ pub enum VulkanKernelError {
     #[error("buffer error: {0}")]
     Buffer(String),
 
+    #[error("vulkan runtime error: {0}")]
+    Runtime(String),
+
     #[error("{0}")]
     Message(String),
 }
