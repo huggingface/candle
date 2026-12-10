@@ -4,7 +4,7 @@ Here, we provide two examples of how to run [llama2.c](https://github.com/karpat
 
 ### Pure Rust UI
 
-To build and test the UI made in Rust you will need [Trunk](https://trunk-rs.github.io/trunk/#installing)
+To build and test the UI made in Rust you will need [Trunk](https://trunk-rs.github.io/trunk/guide/getting-started/installation.html)
 From the `candle-wasm-examples/llama2-c` directory run:
 
 Download assets:
