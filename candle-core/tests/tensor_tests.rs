@@ -149,6 +149,33 @@ fn arange(device: &Device) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn arange_step_integer_overflow() -> Result<()> {
+    fn check<D: candle_core::WithDType + std::fmt::Debug>(
+        start: D,
+        end: D,
+        step: D,
+        expected: &[D],
+    ) -> Result<()> {
+        let range = Tensor::arange_step(start, end, step, &Device::Cpu)?;
+        assert_eq!(range.to_vec1::<D>()?, expected);
+        Ok(())
+    }
+
+    check(250u8, 255, 10, &[250])?;
+    check(u32::MAX - 5, u32::MAX, 10, &[u32::MAX - 5])?;
+    check(i16::MAX - 5, i16::MAX, 10, &[i16::MAX - 5])?;
+    check(i32::MAX - 5, i32::MAX, 10, &[i32::MAX - 5])?;
+    check(i64::MAX - 5, i64::MAX, 10, &[i64::MAX - 5])?;
+    check(i16::MIN + 5, i16::MIN, -10, &[i16::MIN + 5])?;
+    check(i32::MIN + 5, i32::MIN, -10, &[i32::MIN + 5])?;
+    check(i64::MIN + 5, i64::MIN, -10, &[i64::MIN + 5])?;
+    check(5i64, 0, 1, &[])?;
+    check(0i64, 5, -1, &[])?;
+    assert!(Tensor::arange_step(0i64, 5, 0, &Device::Cpu).is_err());
+    Ok(())
+}
+
 fn add_mul(device: &Device) -> Result<()> {
     let tensor = Tensor::new(&[3f32, 1., 4.], device)?;
     let dim1 = tensor.dims1()?;
