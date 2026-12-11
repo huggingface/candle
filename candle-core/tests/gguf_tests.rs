@@ -134,3 +134,31 @@ fn rejects_string_length_above_remaining_file_bytes() {
     pad(&mut buf, 64);
     assert_rejects(buf, "string length");
 }
+
+#[test]
+fn rejects_duplicate_metadata_key() {
+    // llama.cpp rejects a repeated key ("duplicate key ... for KV pair"); the last value
+    // used to win silently here.
+    let mut buf = header(0, 2);
+    for value in [1u32, 2u32] {
+        buf.extend(length_prefixed(b"k"));
+        buf.extend_from_slice(&4u32.to_le_bytes()); // value_type = U32
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+    assert_rejects(buf, "duplicate metadata key 'k'");
+}
+
+#[test]
+fn rejects_duplicate_tensor_name() {
+    // llama.cpp rejects a repeated tensor name; the first tensor info used to win silently.
+    let mut buf = header(2, 0);
+    for offset in [0u64, 4u64] {
+        buf.extend(length_prefixed(b"t"));
+        buf.extend_from_slice(&1u32.to_le_bytes()); // one dimension
+        buf.extend_from_slice(&1u64.to_le_bytes()); // of size 1
+        buf.extend_from_slice(&0u32.to_le_bytes()); // ggml dtype = F32
+        buf.extend_from_slice(&offset.to_le_bytes());
+    }
+    pad(&mut buf, 64);
+    assert_rejects(buf, "duplicate tensor name 't'");
+}
