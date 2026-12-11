@@ -96,8 +96,8 @@ pub struct GemmPattern {
     pub bn: i64,
     // Reduction blocking. A is `[BM, BK]`, B is `[BK, BN]`.
     pub bk: i64,
-    // Loop trip count. `k == trips * bk`.
-    pub trips: i64,
+    // Loop trip count. `k == trips * bk`. `None` when the bound is a runtime value.
+    pub trips: Option<i64>,
     // Row strides of A, B and C, in elements.
     pub lda: i64,
     pub ldb: i64,
@@ -116,15 +116,26 @@ pub struct GemmPattern {
 }
 
 impl GemmPattern {
-    // The reduction extent
-    pub fn k(&self) -> i64 {
-        self.trips * self.bk
+    /// The reduction extent. `None` when the loop bound is a runtime value.
+    pub fn k(&self) -> Option<i64> {
+        self.trips.map(|t| t * self.bk)
     }
 }
 
 // Ops that have no effect on the output.
 fn is_noise(op: Opcode) -> bool {
     matches!(op, Opcode::Constant | Opcode::Assume | Opcode::MakeToken)
+}
+
+/// Drop a leading batch axis. Batched kernels put it first and it is always `1` in a tile.
+///
+/// [`strip_unit`] cannot do this when the remaining axes are themselves `1`.
+fn strip_batch(s: &[i64]) -> Vec<i64> {
+    if s.len() == 3 && s[0] == 1 {
+        s[1..].to_vec()
+    } else {
+        s.to_vec()
+    }
 }
 
 /// Strip unit axes non-destructively.
@@ -149,7 +160,7 @@ fn is_unit_reshape(ctx: &Context, op: Ptr<Operation>) -> bool {
         return false;
     };
     match (tile_shape(ctx, a), tile_shape(ctx, b)) {
-        (Some(x), Some(y)) => strip_unit(&x) == strip_unit(&y),
+        (Some(x), Some(y)) => strip_unit(&strip_batch(&x)) == strip_unit(&strip_batch(&y)),
         _ => false,
     }
 }
@@ -235,9 +246,15 @@ fn view_facts(ctx: &Context, view: Value) -> Option<(Layout, i64, crate::types::
     let axes: Vec<usize> = if pv.tile_shape.len() <= 2 {
         (0..pv.tile_shape.len()).collect()
     } else {
-        (0..pv.tile_shape.len())
+        // Filter out redundant (shape==1) dims.
+        let nonunit: Vec<usize> = (0..pv.tile_shape.len())
             .filter(|&d| pv.tile_shape[d] != 1)
-            .collect()
+            .collect();
+        match (nonunit.len(), pv.tile_shape.len(), pv.tile_shape[0]) {
+            (2, _, _) => nonunit,
+            (_, 3, 1) => vec![1, 2],
+            _ => nonunit,
+        }
     };
     let [r, c] = axes[..] else {
         return None;
@@ -325,10 +342,12 @@ pub fn match_gemm(ctx: &Context, root: Ptr<Operation>) -> Result<GemmPattern, &'
     if lo_v != 0 || step_v != 1 {
         return Err("loop does not start at 0 with step 1");
     }
-    let trips = const_i(ctx, hi, &top).ok_or("loop upper bound is not a constant")?;
-    if trips <= 0 {
-        return Err("loop trip count is not a positive constant");
-    }
+    // Support both const and runtime trip count.
+    let trips = match const_i(ctx, hi, &top) {
+        Some(t) if t > 0 => Some(t),
+        Some(_) => return Err("loop trip count is not a positive constant"),
+        None => None,
+    };
     // Accumulator starts at zero. Non-zero start is a different computation.
     if !is_zero_const(ctx, init, &top) {
         return Err("accumulator does not start at zero");
@@ -404,8 +423,8 @@ pub fn match_gemm(ctx: &Context, root: Ptr<Operation>) -> Result<GemmPattern, &'
         op_result(ctx, b_load.0, 0).ok_or("B load has no result")?,
     )
     .ok_or("B is not a tile")?;
-    let a_shape = strip_unit(&a_shape);
-    let b_shape = strip_unit(&b_shape);
+    let a_shape = strip_unit(&strip_batch(&a_shape));
+    let b_shape = strip_unit(&strip_batch(&b_shape));
     if a_shape.len() != 2 || b_shape.len() != 2 {
         return Err("A or B is not a 2D tile");
     }
@@ -554,14 +573,12 @@ impl Pass for GemmMarkPass {
             // Not a GEMM. `IRStatus::Unchanged` implies every analysis is preserved.
             return Ok(PassResult::default());
         };
-
+        let Some(k) = p.k() else {
+            // Splitting a reduction requires a K to split on.
+            return Ok(PassResult::default());
+        };
         crate::builder::set_op_attr_in(ctx, p.for_op, &ATTR_SPLIT_REDUCTION, Attribute::Bool(true));
-        crate::builder::set_op_attr_in(
-            ctx,
-            p.for_op,
-            &ATTR_SPLIT_REDUCTION_K,
-            Attribute::i32(p.k()),
-        );
+        crate::builder::set_op_attr_in(ctx, p.for_op, &ATTR_SPLIT_REDUCTION_K, Attribute::i32(k));
         self.marked = 1;
 
         let mut res = PassResult::default();
