@@ -2224,6 +2224,38 @@ fn tensor_norm() -> Result<()> {
     Ok(())
 }
 
+// https://github.com/huggingface/candle/issues/4208
+#[test]
+fn float_only_unary_ops_on_int_tensors_error() -> Result<()> {
+    type UnaryFn = fn(&Tensor) -> Result<Tensor>;
+    for dtype in [DType::U8, DType::U32, DType::I16, DType::I32, DType::I64] {
+        let t = Tensor::new(&[1u32, 2, 3], &Device::Cpu)?.to_dtype(dtype)?;
+        let float_only: [(&str, UnaryFn); 9] = [
+            ("exp", Tensor::exp),
+            ("log", Tensor::log),
+            ("sin", Tensor::sin),
+            ("cos", Tensor::cos),
+            ("tanh", Tensor::tanh),
+            ("neg", Tensor::neg),
+            ("recip", Tensor::recip),
+            ("sqr", Tensor::sqr),
+            ("sqrt", Tensor::sqrt),
+        ];
+        for (name, op) in float_only {
+            let err = match op(&t) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("{name} on {dtype:?}: expected an error"),
+            };
+            let expected = format!("unsupported dtype {dtype:?} for op {name}");
+            assert!(err.contains(&expected), "{err}");
+        }
+        // Ops with integer implementations keep working.
+        t.abs()?;
+        t.relu()?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn transfers_cuda_to_device() -> Result<()> {

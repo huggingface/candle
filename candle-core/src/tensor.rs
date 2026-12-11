@@ -81,6 +81,10 @@ macro_rules! unary_op {
     ($fn_name:ident, $op_name:ident) => {
         pub fn $fn_name(&self) -> Result<Self> {
             let shape = self.shape();
+            if !<crate::op::$op_name as crate::op::UnaryOpT>::SUPPORTS_INT && self.dtype().is_int()
+            {
+                Err(Error::UnsupportedDTypeForOp(self.dtype(), stringify!($fn_name)).bt())?
+            }
             if shape.elem_count() == 0 {
                 return Ok(self.clone());
             }
