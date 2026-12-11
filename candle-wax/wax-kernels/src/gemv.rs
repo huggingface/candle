@@ -14,10 +14,9 @@ pub mod kernels {
         v: &Tensor<E, { [1, K] }>,
     ) {
         let ts = const_shape![1, BK];
-        let row: i32 = get_tile_block_id().0;
+        let row = get_tile_block_id().0;
         let ap = a.partition(ts);
         let vp = v.partition(ts);
-        // Explicit f32 to avoid accumulating 4096 products in f16.
         let mut acc: Tile<f32, { [1, BK] }> = constant(0.0f32, ts);
         for i in 0i32..(K / BK) {
             let xa: Tile<f32, { [1, BK] }> = convert_tile(ap.load([row, i]));
