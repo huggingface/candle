@@ -502,15 +502,16 @@ impl Tensor {
         }
         let mut data = vec![];
         let mut current = start;
-        if step >= D::zero() {
-            while current < end {
-                data.push(current);
-                current += step;
-            }
+        let ascending = step >= D::zero();
+        while if ascending {
+            current < end
         } else {
-            while current > end {
-                data.push(current);
-                current += step;
+            current > end
+        } {
+            data.push(current);
+            match current.arange_step_add(step) {
+                Some(next) => current = next,
+                None => break,
             }
         }
         let len = data.len();
