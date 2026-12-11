@@ -659,6 +659,14 @@ fn simple_eval_(
                 let axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(0);
                 let axis = xs.normalize_axis(axis)?;
 
+                if indices.elem_count() == 0 {
+                    let shape =
+                        [&xs.dims()[..axis], indices.dims(), &xs.dims()[axis + 1..]].concat();
+                    let output = Tensor::zeros(shape, xs.dtype(), xs.device())?;
+                    values.insert(node.output[0].clone(), output);
+                    continue;
+                }
+
                 // index_select does not support negative indices, so normalize them
                 // to positive indices.
                 let indices = &{
