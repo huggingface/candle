@@ -49,23 +49,45 @@ pub(crate) fn mul_sum_i8_pairs_float(x: __m256i, y: __m256i) -> __m256 {
 }
 
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn vec_dot_q4_0_q8_0_block(
+    x: &BlockQ4_0,
+    y: &BlockQ8_0,
+    off: __m256i,
+    acc: &mut __m256,
+) {
+    let d = _mm256_set1_ps(f16::to_f32(x.d) * f16::to_f32(y.d));
+    let bx = bytes_from_nibbles_32(x.qs.as_ptr());
+    let bx = _mm256_sub_epi8(bx, off);
+    let by = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
+    let q = mul_sum_i8_pairs_float(bx, by);
+    *acc = _mm256_fmadd_ps(d, q, *acc);
+}
+
+#[target_feature(enable = "avx2,fma")]
 pub(crate) fn vec_dot_q4_0_q8_0(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK8_0),
         "vec_dot_q4_0_q8_0: {n} is not divisible by {QK8_0}"
     );
     unsafe {
-        let mut acc = _mm256_setzero_ps();
-        for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = _mm256_set1_ps(f16::to_f32(x.d) * f16::to_f32(y.d));
-            let bx = bytes_from_nibbles_32(x.qs.as_ptr());
-            let off = _mm256_set1_epi8(8);
-            let bx = _mm256_sub_epi8(bx, off);
-            let by = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
-            let q = mul_sum_i8_pairs_float(bx, by);
-            acc = _mm256_fmadd_ps(d, q, acc);
+        let off = _mm256_set1_epi8(8);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+
+        let mut xs_chunks = xs.chunks_exact(2);
+        let mut ys_chunks = ys.chunks_exact(2);
+
+        for (xc, yc) in (&mut xs_chunks).zip(&mut ys_chunks) {
+            vec_dot_q4_0_q8_0_block(&xc[0], &yc[0], off, &mut acc0);
+            vec_dot_q4_0_q8_0_block(&xc[1], &yc[1], off, &mut acc1);
         }
-        hsum_float_8(acc)
+
+        for (x, y) in xs_chunks.remainder().iter().zip(ys_chunks.remainder().iter()) {
+            vec_dot_q4_0_q8_0_block(x, y, off, &mut acc0);
+        }
+
+        hsum_float_8(_mm256_add_ps(acc0, acc1))
     }
 }
 
@@ -448,83 +470,108 @@ pub(crate) fn vec_dot_q3k_q8k(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32
 }
 
 #[target_feature(enable = "avx2,fma")]
-pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
-    debug_assert!(
-        n.is_multiple_of(QK_K),
-        "vec_dot_q4k_q8k: {n} is not divisible by {QK_K}"
-    );
+#[inline]
+unsafe fn vec_dot_q4k_q8k_block(
+    x: &BlockQ4K,
+    y: &BlockQ8K,
+    m4: __m256i,
+    acc: &mut __m256,
+    acc_m: &mut __m128,
+) {
     let mut utmp = [0u32; 4];
     const KMASK1: u32 = 0x3f3f3f3f;
     const KMASK2: u32 = 0x0f0f0f0f;
     const KMASK3: u32 = 0x03030303;
 
+    let d = y.d * x.d.to_f32();
+    let dmin = -y.d * x.dmin.to_f32();
+
+    LittleEndian::read_u32_into(&x.scales, &mut utmp[0..3]);
+
+    utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+    let uaux = utmp[1] & KMASK1;
+    utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+    utmp[2] = uaux;
+    utmp[0] &= KMASK1;
+
+    let mut q4 = x.qs.as_ptr();
+    let mut q8 = y.qs.as_ptr();
+
+    let mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(
+        utmp[3] as i32,
+        utmp[2] as i32,
+        utmp[1] as i32,
+        utmp[0] as i32,
+    ));
+
+    let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
+    let q8s = _mm_hadd_epi16(
+        _mm256_extracti128_si256(q8sums, 0),
+        _mm256_extracti128_si256(q8sums, 1),
+    );
+    let prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
+    *acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), *acc_m);
+
+    let sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
+    let scales = mm256_set_m128i(sc128, sc128);
+
+    let mut sumi = _mm256_setzero_si256();
+
+    for j in 0..QK_K / 64 {
+        let scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j));
+        let scale_h = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
+
+        let q4bits = _mm256_loadu_si256(q4 as *const __m256i);
+        q4 = q4.add(32);
+        let q4l = _mm256_and_si256(q4bits, m4);
+        let q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+
+        let q8l = _mm256_loadu_si256(q8 as *const __m256i);
+        q8 = q8.add(32);
+        let p16l = _mm256_maddubs_epi16(q4l, q8l);
+        let p16l = _mm256_madd_epi16(scale_l, p16l);
+        sumi = _mm256_add_epi32(sumi, p16l);
+
+        let q8h = _mm256_loadu_si256(q8 as *const __m256i);
+        q8 = q8.add(32);
+        let p16h = _mm256_maddubs_epi16(q4h, q8h);
+        let p16h = _mm256_madd_epi16(scale_h, p16h);
+        sumi = _mm256_add_epi32(sumi, p16h);
+    }
+
+    let vd = _mm256_set1_ps(d);
+    *acc = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(sumi), *acc);
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot_q4k_q8k: {n} is not divisible by {QK_K}"
+    );
+
     unsafe {
         let m4 = _mm256_set1_epi8(0xF);
 
-        let mut acc = _mm256_setzero_ps();
-        let mut acc_m = _mm_setzero_ps();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc_m0 = _mm_setzero_ps();
+        let mut acc_m1 = _mm_setzero_ps();
 
-        for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = y.d * x.d.to_f32();
-            let dmin = -y.d * x.dmin.to_f32();
+        let mut xs_chunks = xs.chunks_exact(2);
+        let mut ys_chunks = ys.chunks_exact(2);
 
-            LittleEndian::read_u32_into(&x.scales, &mut utmp[0..3]);
-
-            utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
-            let uaux = utmp[1] & KMASK1;
-            utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
-            utmp[2] = uaux;
-            utmp[0] &= KMASK1;
-
-            let mut q4 = x.qs.as_ptr();
-            let mut q8 = y.qs.as_ptr();
-
-            let mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(
-                utmp[3] as i32,
-                utmp[2] as i32,
-                utmp[1] as i32,
-                utmp[0] as i32,
-            ));
-
-            let q8sums = _mm256_loadu_si256(y.bsums.as_ptr() as *const __m256i);
-            let q8s = _mm_hadd_epi16(
-                _mm256_extracti128_si256(q8sums, 0),
-                _mm256_extracti128_si256(q8sums, 1),
-            );
-            let prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
-            acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
-
-            let sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
-            let scales = mm256_set_m128i(sc128, sc128);
-
-            let mut sumi = _mm256_setzero_si256();
-
-            for j in 0..QK_K / 64 {
-                let scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j));
-                let scale_h = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
-
-                let q4bits = _mm256_loadu_si256(q4 as *const __m256i);
-                q4 = q4.add(32);
-                let q4l = _mm256_and_si256(q4bits, m4);
-                let q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
-
-                let q8l = _mm256_loadu_si256(q8 as *const __m256i);
-                q8 = q8.add(32);
-                let p16l = _mm256_maddubs_epi16(q4l, q8l);
-                let p16l = _mm256_madd_epi16(scale_l, p16l);
-                sumi = _mm256_add_epi32(sumi, p16l);
-
-                let q8h = _mm256_loadu_si256(q8 as *const __m256i);
-                q8 = q8.add(32);
-                let p16h = _mm256_maddubs_epi16(q4h, q8h);
-                let p16h = _mm256_madd_epi16(scale_h, p16h);
-                sumi = _mm256_add_epi32(sumi, p16h);
-            }
-
-            let vd = _mm256_set1_ps(d);
-            acc = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(sumi), acc);
+        for (xc, yc) in (&mut xs_chunks).zip(&mut ys_chunks) {
+            vec_dot_q4k_q8k_block(&xc[0], &yc[0], m4, &mut acc0, &mut acc_m0);
+            vec_dot_q4k_q8k_block(&xc[1], &yc[1], m4, &mut acc1, &mut acc_m1);
         }
 
+        for (x, y) in xs_chunks.remainder().iter().zip(ys_chunks.remainder().iter()) {
+            vec_dot_q4k_q8k_block(x, y, m4, &mut acc0, &mut acc_m0);
+        }
+
+        let acc = _mm256_add_ps(acc0, acc1);
+        let acc_m = _mm_add_ps(acc_m0, acc_m1);
         let acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
         let acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
 
