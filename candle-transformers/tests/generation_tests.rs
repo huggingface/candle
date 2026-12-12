@@ -56,6 +56,25 @@ fn sample_with_top_k() -> Result<()> {
 }
 
 #[test]
+fn sample_with_top_k_then_top_p() -> Result<()> {
+    // Probabilities 0.4, 0.3, 0.2, 0.1. Top-2 keeps 0.4 and 0.3, which renormalize to 4/7 and
+    // 3/7, so top-p 0.5 keeps only the first token.
+    let logits = Tensor::new(&[0.4f32, 0.3, 0.2, 0.1], &Device::Cpu)?.log()?;
+    let mut logits_process = LogitsProcessor::from_sampling(
+        42,
+        candle_transformers::generation::Sampling::TopKThenTopP {
+            k: 2,
+            p: 0.5,
+            temperature: 1.0,
+        },
+    );
+    for _ in 0..64 {
+        assert_eq!(logits_process.sample(&logits)?, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn sample_gumbel() -> Result<()> {
     let mut logits_process = LogitsProcessor::from_sampling(
         42,
