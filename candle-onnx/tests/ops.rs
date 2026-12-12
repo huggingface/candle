@@ -1288,6 +1288,61 @@ fn test_gather_operation() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_gather_empty_indices() -> Result<()> {
+    type Case<'a> = (&'a [usize], &'a [usize], i64, Option<&'a [usize]>);
+    let cases: &[Case<'_>] = &[
+        (&[3], &[0, 2], 0, Some(&[0, 2])),
+        (&[3], &[2, 0], 0, Some(&[2, 0])),
+        (&[3], &[0], 0, Some(&[0])),
+        (&[3, 4], &[0, 2], 0, Some(&[0, 2, 4])),
+        (&[3, 4], &[2, 0], 0, Some(&[2, 0, 4])),
+        (&[3, 4], &[0, 2], 1, Some(&[3, 0, 2])),
+        (&[3, 4], &[2, 0], 1, Some(&[3, 2, 0])),
+        (&[2, 3, 4], &[0, 2, 3], -2, Some(&[2, 0, 2, 3, 4])),
+        (&[3], &[0, 2], 1, None),
+    ];
+    for &(data_shape, indices_shape, axis, expected_shape) in cases {
+        let model = create_model_proto_with_graph(Some(GraphProto {
+            node: vec![NodeProto {
+                op_type: "Gather".to_string(),
+                attribute: vec![AttributeProto {
+                    name: "axis".to_string(),
+                    r#type: AttributeType::Int as i32,
+                    i: axis,
+                    ..Default::default()
+                }],
+                input: vec![INPUT_X.to_string(), INPUT_Y.to_string()],
+                output: vec![OUTPUT_Z.to_string()],
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: OUTPUT_Z.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let data = Tensor::zeros(data_shape, DType::F32, &Device::Cpu)?;
+        let indices = Tensor::zeros(indices_shape, DType::I64, &Device::Cpu)?;
+        let inputs = HashMap::from([(INPUT_X.to_string(), data), (INPUT_Y.to_string(), indices)]);
+        let outputs = simple_eval(&model, inputs);
+        let Some(expected_shape) = expected_shape else {
+            assert!(outputs
+                .unwrap_err()
+                .to_string()
+                .contains("axis 1 is too large"));
+            continue;
+        };
+        let outputs = outputs?;
+        let output = &outputs[OUTPUT_Z];
+        assert_eq!(output.dims(), expected_shape);
+        assert_eq!(output.elem_count(), 0);
+        assert_eq!(output.dtype(), DType::F32);
+        assert!(output.device().is_cpu());
+    }
+    Ok(())
+}
+
 // GatherElements
 #[test]
 fn test_gather_elements() -> Result<()> {
