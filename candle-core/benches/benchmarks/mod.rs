@@ -80,7 +80,10 @@ impl BenchDeviceHandler {
         } else if cfg!(feature = "cuda") {
             devices.push(Device::new_cuda(0)?);
         } else if cfg!(feature = "vulkan") {
-            devices.push(Device::new_vulkan(0)?);
+            let gpu_id: usize = std::env::var("CANDLE_VULKAN_TEST_GPU")
+                .map(|value| value.parse().unwrap())
+                .unwrap_or_default();
+            devices.push(Device::new_vulkan(gpu_id)?);
         } else {
             devices.push(Device::Cpu);
         }
