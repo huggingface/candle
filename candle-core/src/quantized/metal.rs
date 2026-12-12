@@ -371,6 +371,20 @@ impl QMetalStorage {
             )
         }
 
+        // The quantized matmul kernels only take f32 activations: run f16/bf16 inputs in f32 and
+        // return the result in the input dtype, as the cpu backend does.
+        match storage.dtype() {
+            DType::F32 => {}
+            dtype @ (DType::F16 | DType::BF16) => {
+                let storage = storage.to_dtype(layout, DType::F32)?;
+                let layout = crate::Layout::contiguous(src_shape);
+                let (dst, dst_shape) = self.fwd(self_shape, &storage, &layout)?;
+                let dst = dst.to_dtype(&crate::Layout::contiguous(&dst_shape), dtype)?;
+                return Ok((dst, dst_shape));
+            }
+            dtype => crate::bail!("quantized matmul expects f32/f16/bf16 inputs, got {dtype:?}"),
+        }
+
         if src_shape.dim(D::Minus2)? == 1 {
             return self.fwd_mv(self_shape, storage, layout);
         }
@@ -388,8 +402,6 @@ impl QMetalStorage {
             .with_label("qmatmul")
             .build()?;
         let encoder = device.command_encoder()?;
-
-        assert_eq!(storage.dtype(), DType::F32);
 
         if self_shape.rank() > 4 {
             crate::bail!("weight rank ({}) must be <= 4", self_shape.rank())

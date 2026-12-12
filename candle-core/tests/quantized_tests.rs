@@ -258,7 +258,47 @@ fn qmm_batch(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+/// f16 and bf16 activations give the same result as f32 ones, in the input dtype, both for a
+/// single row (matrix-vector path) and for several rows (matrix-matrix path).
+fn qmm_half_activations(device: &Device) -> Result<()> {
+    let (n, k) = (32, 256);
+    let rhs = (0..(n * k))
+        .map(|v| v as f32 / (n * k) as f32 - 0.5)
+        .collect::<Vec<_>>();
+    let rhs = Tensor::from_slice(&rhs, (n, k), device)?;
+    let matmul =
+        quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&rhs, GgmlDType::Q8_0)?)?;
+    for m in [1, 4] {
+        let lhs = (0..(m * k))
+            .map(|v| v as f32 / (m * k) as f32)
+            .collect::<Vec<_>>();
+        let lhs = Tensor::from_slice(&lhs, (m, k), device)?;
+        let expected = matmul.forward(&lhs)?;
+        for dtype in [DType::F16, DType::BF16] {
+            let res = matmul.forward(&lhs.to_dtype(dtype)?)?;
+            assert_eq!(res.dtype(), dtype, "m={m}");
+            assert_eq!(res.dims(), [m, n], "m={m}");
+            let diff = (res.to_dtype(DType::F32)? - &expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                diff <= 1e-2 * scale,
+                "m={m} {dtype:?}: max diff {diff}, max value {scale}"
+            );
+        }
+    }
+    Ok(())
+}
+
 test_device!(quantized_matmul, qmm_cpu, qmm_cuda, qmm_metal);
+test_device!(
+    qmm_half_activations,
+    qmm_half_cpu,
+    qmm_half_cuda,
+    qmm_half_metal
+);
 test_device!(quantized_matmul_neg, qmm_n_cpu, qmm_n_cuda, qmm_n_metal);
 test_device!(qmm_batch, qmm_b_cpu, qmm_b_cuda, qmm_b_metal);
 
