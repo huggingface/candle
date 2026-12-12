@@ -1113,10 +1113,11 @@ fn simple_eval_(
             "Cast" => {
                 let input = get(&node.input[0])?;
                 let dt: i64 = *get_attr(node, "to")?;
-                let dtype = match DataType::try_from(dt as i32) {
-                    Ok(DataType::Int32) => DType::I64,
+                let output = match DataType::try_from(dt as i32) {
+                    Ok(DataType::Bool) => input.ne(&input.zeros_like()?)?,
+                    Ok(DataType::Int32) => input.to_dtype(DType::I64)?,
                     Ok(dt) => match dtype(dt) {
-                        Some(dt) => dt,
+                        Some(dt) => input.to_dtype(dt)?,
                         None => {
                             bail!("unsupported 'to' value {dt:?} for cast {}", node.name)
                         }
@@ -1125,7 +1126,6 @@ fn simple_eval_(
                         bail!("unsupported 'to' value {dt:?} for cast {}", node.name)
                     }
                 };
-                let output = input.to_dtype(dtype)?;
                 values.insert(node.output[0].clone(), output);
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#CumSum

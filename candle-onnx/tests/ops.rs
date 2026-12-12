@@ -2037,7 +2037,45 @@ fn test_prelu_operation() -> Result<()> {
 // #[test]
 
 // "Cast"
-// #[test]
+#[test]
+fn test_cast_to_bool() -> Result<()> {
+    let model = create_model_proto_with_graph(Some(GraphProto {
+        node: vec![NodeProto {
+            op_type: "Cast".to_string(),
+            attribute: vec![AttributeProto {
+                name: "to".to_string(),
+                r#type: AttributeType::Int as i32,
+                i: DataType::Bool as i64,
+                ..Default::default()
+            }],
+            input: vec![INPUT_X.to_string()],
+            output: vec![OUTPUT_Z.to_string()],
+            ..Default::default()
+        }],
+        output: vec![ValueInfoProto {
+            name: OUTPUT_Z.to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+
+    let cases = [
+        (
+            Tensor::new(&[0.5f32, -0.5, 0.0, -0.0, 2.0], &Device::Cpu)?,
+            &[1u8, 1, 0, 0, 1][..],
+        ),
+        (Tensor::new(&[-1i64, 0, 256], &Device::Cpu)?, &[1, 0, 1]),
+        (Tensor::new(&[0u8, 1, 255], &Device::Cpu)?, &[0, 1, 1]),
+        (Tensor::new(&[0u8, 1, 0], &Device::Cpu)?, &[0, 1, 0]),
+        (Tensor::new(&[] as &[f32], &Device::Cpu)?, &[]),
+    ];
+    for (input, expected) in cases {
+        let outputs = simple_eval(&model, HashMap::from([(INPUT_X.to_string(), input)]))?;
+        assert_eq!(outputs[OUTPUT_Z].to_vec1::<u8>()?, expected);
+    }
+    assert!(simple_eval(&model, HashMap::new()).is_err());
+    Ok(())
+}
 
 // "ReduceMax"
 #[test]
