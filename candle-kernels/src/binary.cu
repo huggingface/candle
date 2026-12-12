@@ -5,6 +5,7 @@
 BINARY_OP_BF16_VEC(badd_bf16, __hadd2, x + y)
 BINARY_OP_BF16_VEC(bmul_bf16, __hmul2, x * y)
 BINARY_OP(__nv_bfloat16, bdiv_bf16, x / y)
+BINARY_OP(__nv_bfloat16, bpow_bf16, powg(x, y))
 BINARY_OP(__nv_bfloat16, bsub_bf16, x - y)
 BINARY_OP(__nv_bfloat16, bmaximum_bf16, maxg(x, y))
 BINARY_OP(__nv_bfloat16, bminimum_bf16, ming(x, y))
@@ -19,6 +20,7 @@ BINARY_OP_OUT(__nv_bfloat16, uint8_t, ge_bf16, x >= y)
 
 BINARY_OP(__nv_fp8_e4m3, badd_f8_e4m3, __nv_fp8_e4m3(F8E4M3_TO_FLOAT(x) + F8E4M3_TO_FLOAT(y)))
 BINARY_OP(__nv_fp8_e4m3, bdiv_f8_e4m3, __nv_fp8_e4m3(F8E4M3_TO_FLOAT(x) / F8E4M3_TO_FLOAT(y)))
+BINARY_OP(__nv_fp8_e4m3, bpow_f8_e4m3, powg(x, y))
 BINARY_OP(__nv_fp8_e4m3, bmul_f8_e4m3, __nv_fp8_e4m3(F8E4M3_TO_FLOAT(x) * F8E4M3_TO_FLOAT(y)))
 BINARY_OP(__nv_fp8_e4m3, bsub_f8_e4m3, __nv_fp8_e4m3(F8E4M3_TO_FLOAT(x) - F8E4M3_TO_FLOAT(y)))
 BINARY_OP(__nv_fp8_e4m3, bmaximum_f8_e4m3, maxg(x, y))
@@ -34,6 +36,7 @@ BINARY_OP_OUT(__nv_fp8_e4m3, uint8_t, ge_f8_e4m3, F8E4M3_TO_FLOAT(x) >= F8E4M3_T
 #if __CUDA_ARCH__ >= 530
 BINARY_OP(__half, badd_f16, x + y)
 BINARY_OP(__half, bdiv_f16, x / y)
+BINARY_OP(__half, bpow_f16, powg(x, y))
 BINARY_OP(__half, bmul_f16, x * y)
 BINARY_OP(__half, bsub_f16, x - y)
 BINARY_OP(__half, bmaximum_f16, maxg(x, y))
@@ -54,6 +57,8 @@ BINARY_OP(uint8_t, badd_u8, x + y);
 BINARY_OP(uint32_t, badd_u32, x + y);
 BINARY_OP(int64_t, badd_i64, x + y);
 BINARY_OP(double, bdiv_f64, x / y);
+BINARY_OP(float, bpow_f32, powg(x, y));
+BINARY_OP(double, bpow_f64, powg(x, y));
 BINARY_OP(uint8_t, bdiv_u8, x / y);
 BINARY_OP(uint32_t, bdiv_u32, x / y);
 BINARY_OP(int64_t, bdiv_i64, x / y);

@@ -46,6 +46,7 @@ pub enum BinaryOp {
     Div,
     Maximum,
     Minimum,
+    Pow,
 }
 
 // Unary ops with no argument
@@ -362,6 +363,7 @@ pub trait BinaryOpT {
 
 pub struct Add;
 pub struct Div;
+pub(crate) struct Pow;
 pub struct Mul;
 pub struct Sub;
 pub struct Maximum;
@@ -391,6 +393,9 @@ pub struct Sign;
 // f32_vec/f64_vec with an optimised implementation (MKL / Accelerate / SIMD).
 macro_rules! bin_op {
     ($op:ident, $name:ident, $e:expr $(, $vec_op:ident, $scalar_op:ident)?) => {
+        bin_op!($op, $name, $e; $e $(, $vec_op, $scalar_op)?);
+    };
+    ($op:ident, $name:ident, $e:expr; $int:expr $(, $vec_op:ident, $scalar_op:ident)?) => {
         impl BinaryOpT for $op {
             const NAME: &'static str = stringify!($name);
             const KERNEL: &'static str = concat!("b", stringify!($name));
@@ -404,15 +409,15 @@ macro_rules! bin_op {
             #[inline(always)]
             fn f64(v1: f64, v2: f64) -> f64 { $e(v1, v2) }
             #[inline(always)]
-            fn u8(v1: u8, v2: u8) -> u8 { $e(v1, v2) }
+            fn u8(v1: u8, v2: u8) -> u8 { $int(v1, v2) }
             #[inline(always)]
-            fn u32(v1: u32, v2: u32) -> u32 { $e(v1, v2) }
+            fn u32(v1: u32, v2: u32) -> u32 { $int(v1, v2) }
             #[inline(always)]
-            fn i16(v1: i16, v2: i16) -> i16 { $e(v1, v2) }
+            fn i16(v1: i16, v2: i16) -> i16 { $int(v1, v2) }
             #[inline(always)]
-            fn i32(v1: i32, v2: i32) -> i32 { $e(v1, v2) }
+            fn i32(v1: i32, v2: i32) -> i32 { $int(v1, v2) }
             #[inline(always)]
-            fn i64(v1: i64, v2: i64) -> i64 { $e(v1, v2) }
+            fn i64(v1: i64, v2: i64) -> i64 { $int(v1, v2) }
             #[inline(always)]
             fn f8e4m3(v1: f8e4m3, v2: f8e4m3) -> f8e4m3 { $e(v1, v2) }
             $(
@@ -457,6 +462,7 @@ bin_op!(Add, add, |v1, v2| v1 + v2, vec_add, scalar_add);
 bin_op!(Sub, sub, |v1, v2| v1 - v2);
 bin_op!(Mul, mul, |v1, v2| v1 * v2, vec_mul, scalar_mul);
 bin_op!(Div, div, |v1, v2| v1 / v2);
+bin_op!(Pow, pow, Float::powf; |_, _| unreachable!("pow only supports floating-point tensors"));
 bin_op!(Minimum, minimum, |v1, v2| if v1 > v2 { v2 } else { v1 });
 bin_op!(Maximum, maximum, |v1, v2| if v1 < v2 { v2 } else { v1 });
 

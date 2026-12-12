@@ -210,6 +210,21 @@ impl Tensor {
                         let rhs_sum_grad = grads.or_insert(rhs)?;
                         *rhs_sum_grad = rhs_sum_grad.sub(&rhs_grad)?;
                     }
+                    Op::Binary(lhs, rhs, BinaryOp::Pow) => {
+                        let zeros = grad.zeros_like()?;
+                        let dx = rhs.mul(&lhs.pow(&(rhs - 1.)?)?)?;
+                        // x^0 is constant, including at x = 0.
+                        let dx = rhs.eq(0.)?.where_cond(&zeros, &dx)?;
+                        let lhs_sum_grad = grads.or_insert(lhs)?;
+                        *lhs_sum_grad = lhs_sum_grad.add(&grad.mul(&dx)?)?;
+
+                        // 0^y is constant for positive y, where log(0) * 0 would be NaN.
+                        let dy = node.mul(&lhs.log()?)?;
+                        let mask = lhs.eq(0.)?.mul(&rhs.gt(0.)?)?;
+                        let dy = mask.where_cond(&zeros, &dy)?;
+                        let rhs_sum_grad = grads.or_insert(rhs)?;
+                        *rhs_sum_grad = rhs_sum_grad.add(&grad.mul(&dy)?)?;
+                    }
                     Op::Binary(lhs, rhs, BinaryOp::Minimum)
                     | Op::Binary(lhs, rhs, BinaryOp::Maximum) => {
                         let mask_lhs = node.eq(lhs)?.to_dtype(grad.dtype())?;
