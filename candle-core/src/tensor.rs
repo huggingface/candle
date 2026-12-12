@@ -94,9 +94,15 @@ macro_rules! unary_op {
 }
 
 macro_rules! binary_op {
-    ($fn_name:ident, $op_name:ident) => {
+    ($(#[$attr:meta])* $fn_name:ident, $op_name:ident $(, $supports:path)?) => {
+        $(#[$attr])*
         pub fn $fn_name(&self, rhs: &Self) -> Result<Self> {
             let shape = self.same_shape_binary_op(rhs, stringify!($fn_name))?;
+            $(
+                if !$supports(&self.dtype()) {
+                    return Err(Error::UnsupportedDTypeForOp(self.dtype(), stringify!($fn_name)).bt());
+                }
+            )?
             if shape.elem_count() == 0 {
                 return Ok(self.clone());
             }
@@ -137,7 +143,8 @@ macro_rules! binary_op_scalar {
 }
 
 macro_rules! broadcast_binary_op {
-    ($fn_name:ident, $inner_fn_name:ident) => {
+    ($(#[$attr:meta])* $fn_name:ident, $inner_fn_name:ident) => {
+        $(#[$attr])*
         pub fn $fn_name(&self, rhs: &Self) -> Result<Self> {
             let lhs = self;
             let shape = lhs
@@ -2936,15 +2943,17 @@ impl Tensor {
         sum.log()? + max.squeeze_dims(&sum_dims)
     }
 
-    /// Pointwise pow operation.
-    pub fn pow(&self, rhs: &Tensor) -> Result<Self> {
-        rhs.mul(&self.log()?)?.exp()
-    }
-
-    /// Broadcasting version of `pow`.
-    pub fn broadcast_pow(&self, rhs: &Tensor) -> Result<Self> {
-        rhs.broadcast_mul(&self.log()?)?.exp()
-    }
+    binary_op!(
+        /// Raises each floating-point element to the corresponding power in `rhs`.
+        pow,
+        Pow,
+        DType::is_float
+    );
+    broadcast_binary_op!(
+        /// Broadcasting version of [`Tensor::pow`].
+        broadcast_pow,
+        pow
+    );
 
     /// Returns a new tensor with the order of elements reversed along the specified dimensions.
     /// This function makes a copy of the tensor’s data.

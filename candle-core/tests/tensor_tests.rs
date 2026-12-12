@@ -2108,17 +2108,36 @@ fn log_sum_exp() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn pow() -> Result<()> {
-    let lhs = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], &Device::Cpu)?;
+fn pow(device: &Device) -> Result<()> {
+    let lhs = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], device)?;
     let rhs = (&lhs - 2.)?;
     let res = lhs.pow(&rhs)?;
     assert_eq!(
         test_utils::to_vec2_round(&res, 3)?,
         [[1.0, 1.0, 3.0], [16.0, 125.0, 1296.0]]
     );
+
+    let bases = Tensor::new(&[[-2f32], [0.], [2.]], device)?;
+    let powers = Tensor::new(&[0f32, 2., 3.], device)?;
+    let result = bases.broadcast_pow(&powers)?;
+    assert_eq!(
+        test_utils::to_vec2_round(&result, 3)?,
+        [[1., 4., -8.], [1., 0., 0.], [1., 4., 8.]]
+    );
+
+    let bases = Tensor::new(&[-2f32, -2., 4.], device)?;
+    let powers = Tensor::new(&[-3f32, 0.5, 0.5], device)?;
+    let result = test_utils::to_vec1_round(&bases.pow(&powers)?, 3)?;
+    assert_eq!(result[0], -0.125);
+    assert!(result[1].is_nan());
+    assert_eq!(result[2], 2.);
+
+    let integers = Tensor::new(&[2u32], device)?;
+    assert!(integers.pow(&integers).is_err());
     Ok(())
 }
+
+test_device!(pow, pow_cpu, pow_gpu, pow_metal);
 
 #[test]
 fn test_flip_1d() -> Result<()> {

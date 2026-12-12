@@ -185,6 +185,7 @@ define_binary_op(badd, x + y);
 define_binary_op(bsub, x - y);
 define_binary_op(bmul, x * y);
 define_binary_op(bdiv, x / y);
+define_binary_op(bpow, precise::pow(float(x), float(y)));
 define_binary_op(bminimum, MIN(x, y));
 define_binary_op(bmaximum, MAX(x, y));
 
@@ -203,6 +204,12 @@ init_binary(bmul);
 init_binary(bdiv);
 init_binary(bminimum);
 init_binary(bmaximum);
+
+init_binary_k(bpow, bpow, f32, float, float);
+init_binary_k(bpow, bpow, f16, half, half);
+#if defined(__HAVE_BFLOAT__)
+init_binary_k(bpow, bpow, bf16, bfloat, bfloat);
+#endif
 
 init_boolean_binary(eq, beq);
 init_boolean_binary(ne, bne);

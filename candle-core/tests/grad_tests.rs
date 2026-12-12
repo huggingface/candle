@@ -526,6 +526,23 @@ fn unary_grad(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn pow_grad(device: &Device) -> Result<()> {
+    let x = Var::new(&[[-2f32], [0.], [2.]], device)?;
+    let y = Tensor::new(&[0f32, 2., 3.], device)?;
+    let grads = x.broadcast_pow(&y)?.backward()?;
+    let grad_x = grads.get(&x).context("no grad for x")?;
+    assert_eq!(test_utils::to_vec2_round(grad_x, 3)?, [[8.], [0.], [16.]]);
+
+    let x = Tensor::new(&[0f32, 2.], device)?;
+    let y = Var::new(&[2f32, 3.], device)?;
+    let grads = x.pow(&y)?.backward()?;
+    let grad_y = grads.get(&y).context("no grad for y")?;
+    assert_eq!(test_utils::to_vec1_round(grad_y, 3)?, [0., 5.545]);
+    Ok(())
+}
+
+test_device!(pow_grad, pow_grad_cpu, pow_grad_gpu, pow_grad_metal);
+
 fn binary_grad(device: &Device) -> Result<()> {
     let x = Var::new(&[3f32, 1., -4., -1.], device)?;
     let x = x.as_tensor();
