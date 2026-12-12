@@ -163,6 +163,12 @@ pub trait WithDType:
     fn cpu_storage_ref(data: &[Self]) -> CpuStorageRef<'_>;
     fn to_cpu_storage_owned(data: Vec<Self>) -> CpuStorage;
 
+    #[doc(hidden)]
+    fn arange_step_add(mut self, step: Self) -> Option<Self> {
+        self += step;
+        Some(self)
+    }
+
     fn to_cpu_storage(data: &[Self]) -> CpuStorage {
         Self::to_cpu_storage_owned(data.to_vec())
     }
@@ -172,9 +178,15 @@ pub trait WithDType:
 }
 
 macro_rules! with_dtype {
-    ($ty:ty, $dtype:ident, $from_f64:expr, $to_f64:expr) => {
+    ($ty:ty, $dtype:ident, $from_f64:expr, $to_f64:expr $(, $checked_add:path)?) => {
         impl WithDType for $ty {
             const DTYPE: DType = DType::$dtype;
+
+            $(
+                fn arange_step_add(self, step: Self) -> Option<Self> {
+                    $checked_add(self, step)
+                }
+            )?
 
             fn from_f64(v: f64) -> Self {
                 $from_f64(v)
@@ -225,11 +237,35 @@ macro_rules! with_dtype {
 use float8::F8E4M3 as f8e4m3;
 use half::{bf16, f16};
 
-with_dtype!(u8, U8, |v: f64| v as u8, |v: u8| v as f64);
-with_dtype!(u32, U32, |v: f64| v as u32, |v: u32| v as f64);
-with_dtype!(i16, I16, |v: f64| v as i16, |v: i16| v as f64);
-with_dtype!(i32, I32, |v: f64| v as i32, |v: i32| v as f64);
-with_dtype!(i64, I64, |v: f64| v as i64, |v: i64| v as f64);
+with_dtype!(u8, U8, |v: f64| v as u8, |v: u8| v as f64, u8::checked_add);
+with_dtype!(
+    u32,
+    U32,
+    |v: f64| v as u32,
+    |v: u32| v as f64,
+    u32::checked_add
+);
+with_dtype!(
+    i16,
+    I16,
+    |v: f64| v as i16,
+    |v: i16| v as f64,
+    i16::checked_add
+);
+with_dtype!(
+    i32,
+    I32,
+    |v: f64| v as i32,
+    |v: i32| v as f64,
+    i32::checked_add
+);
+with_dtype!(
+    i64,
+    I64,
+    |v: f64| v as i64,
+    |v: i64| v as f64,
+    i64::checked_add
+);
 with_dtype!(f16, F16, f16::from_f64, f16::to_f64);
 with_dtype!(bf16, BF16, bf16::from_f64, bf16::to_f64);
 with_dtype!(f32, F32, |v: f64| v as f32, |v: f32| v as f64);
