@@ -9,15 +9,17 @@
 //! Tensors can also be serialized to safetensor format using the `save` function or
 //! `Tensor::save_safetensors` method.
 //!
+use crate::backend::BackendStorage;
 use crate::op::BackpropOp;
 use crate::storage::Storage;
 use crate::tensor::from_storage;
-use crate::{DType, Device, Error, Result, Tensor, WithDType};
+use crate::{CpuStorage, DType, Device, Error, Layout, Result, Tensor, WithDType};
 use safetensors::tensor as st;
 use safetensors::tensor::SafeTensors;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use zerocopy::{Immutable, IntoBytes};
 
 impl From<DType> for st::Dtype {
     fn from(value: DType) -> Self {
@@ -181,18 +183,18 @@ fn convert_<T: WithDType>(view: &st::TensorView<'_>, device: &Device) -> Result<
     convert_slice::<T>(view.data(), view.shape(), device)
 }
 
-fn convert_back_<T: WithDType>(mut vs: Vec<T>) -> Vec<u8> {
-    let size_in_bytes = T::DTYPE.size_in_bytes();
-    let length = vs.len() * size_in_bytes;
-    let capacity = vs.capacity() * size_in_bytes;
-    let ptr = vs.as_mut_ptr() as *mut u8;
-    // Don't run the destructor for Vec<T>
-    std::mem::forget(vs);
-    // SAFETY:
-    //
-    // Every T is larger than u8, so there is no issue regarding alignment.
-    // This re-interpret the Vec<T> as a Vec<u8>.
-    unsafe { Vec::from_raw_parts(ptr, length, capacity) }
+fn convert_back_slice<T: IntoBytes + Immutable>(data: &[T], layout: &Layout) -> Vec<u8> {
+    match layout.contiguous_offsets() {
+        Some((o1, o2)) => data[o1..o2].as_bytes().to_vec(),
+        None => {
+            let mut out =
+                Vec::with_capacity(layout.shape().elem_count() * std::mem::size_of::<T>());
+            for i in layout.strided_index() {
+                out.extend_from_slice(data[i].as_bytes());
+            }
+            out
+        }
+    }
 }
 
 pub trait Load {
@@ -386,22 +388,40 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
 }
 
 fn convert_back(tensor: &Tensor) -> Result<Vec<u8>> {
-    // TODO: This makes an unnecessary copy when the tensor is on the cpu.
-    let tensor = tensor.flatten_all()?;
-    match tensor.dtype() {
-        DType::U8 => Ok(convert_back_::<u8>(tensor.to_vec1()?)),
-        DType::U32 => Ok(convert_back_::<u32>(tensor.to_vec1()?)),
-        DType::I16 => Ok(convert_back_::<i16>(tensor.to_vec1()?)),
-        DType::I32 => Ok(convert_back_::<i32>(tensor.to_vec1()?)),
-        DType::I64 => Ok(convert_back_::<i64>(tensor.to_vec1()?)),
-        DType::F16 => Ok(convert_back_::<half::f16>(tensor.to_vec1()?)),
-        DType::BF16 => Ok(convert_back_::<half::bf16>(tensor.to_vec1()?)),
-        DType::F32 => Ok(convert_back_::<f32>(tensor.to_vec1()?)),
-        DType::F64 => Ok(convert_back_::<f64>(tensor.to_vec1()?)),
-        DType::F8E4M3 => Ok(convert_back_::<float8::F8E4M3>(tensor.to_vec1()?)),
-        DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
+    // Copy directly into a fresh `Vec<u8>` instead of handing a `Vec<T>` buffer
+    // to `Vec::from_raw_parts`, which would deallocate with alignment 1.
+    let from_cpu_storage = |storage: &CpuStorage, layout: &Layout| match storage {
+        CpuStorage::U8(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::U32(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::I16(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::I32(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::I64(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::F16(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::BF16(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::F32(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::F64(data) => Ok(convert_back_slice(data, layout)),
+        CpuStorage::F8E4M3(data) => Ok(match layout.contiguous_offsets() {
+            Some((o1, o2)) => data[o1..o2].iter().map(float8::F8E4M3::to_bits).collect(),
+            None => layout.strided_index().map(|i| data[i].to_bits()).collect(),
+        }),
+        CpuStorage::F6E2M3(_)
+        | CpuStorage::F6E3M2(_)
+        | CpuStorage::F4(_)
+        | CpuStorage::F8E8M0(_) => {
             Err(Error::Msg("Internal error: dtype mismatch in storage".to_string()).bt())
         }
+    };
+    let tensor = if matches!(tensor.device(), Device::Cpu) {
+        Cow::Borrowed(tensor)
+    } else {
+        Cow::Owned(tensor.flatten_all()?)
+    };
+    let storage = tensor.storage();
+    let layout = tensor.layout();
+    match &*storage {
+        Storage::Cpu(storage) => from_cpu_storage(storage, layout),
+        Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?, layout),
+        Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?, layout),
     }
 }
 
