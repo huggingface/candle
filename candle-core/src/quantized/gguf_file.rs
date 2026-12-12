@@ -509,6 +509,9 @@ impl Content {
             let value_type = reader.read_u32::<LittleEndian>()?;
             let value_type = ValueType::from_u32(value_type)?;
             let value = Value::read(reader, value_type, &magic, 0, file_size)?;
+            if metadata.contains_key(&key) {
+                crate::bail!("gguf: duplicate metadata key '{key}'")
+            }
             metadata.insert(key, value);
         }
         let mut tensor_infos = HashMap::new();
@@ -538,6 +541,9 @@ impl Content {
             let ggml_dtype = reader.read_u32::<LittleEndian>()?;
             let ggml_dtype = GgmlDType::from_u32(ggml_dtype)?;
             let offset = reader.read_u64::<LittleEndian>()?;
+            if tensor_infos.contains_key(&tensor_name) {
+                crate::bail!("gguf: duplicate tensor name '{tensor_name}'")
+            }
             tensor_infos.insert(
                 tensor_name,
                 TensorInfo {
