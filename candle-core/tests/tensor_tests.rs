@@ -2224,6 +2224,23 @@ fn tensor_norm() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn chunk() -> Result<()> {
+    let t = Tensor::arange(0u32, 10, &Device::Cpu)?.reshape((2, 5))?;
+    let parts = t.chunk(2, 1)?;
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].to_vec2::<u32>()?, [[0, 1, 2], [5, 6, 7]]);
+    assert_eq!(parts[1].to_vec2::<u32>()?, [[3, 4], [8, 9]]);
+
+    // Asking for zero chunks is an error rather than a divide-by-zero panic.
+    assert!(t.chunk(0, 0).is_err());
+    assert!(t.chunk(0, 1).is_err());
+    let empty = Tensor::zeros((0, 3), DType::F32, &Device::Cpu)?;
+    assert!(empty.chunk(0, 0).is_err());
+    assert!(empty.chunk(2, 0)?.is_empty());
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn transfers_cuda_to_device() -> Result<()> {
