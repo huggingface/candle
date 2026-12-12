@@ -24,6 +24,7 @@ pub mod chatglm;
 pub mod chinese_clip;
 pub mod clip;
 pub mod codegeex4_9b;
+pub mod cohere_transcribe;
 pub mod colpali;
 pub mod convmixer;
 pub mod convnext;

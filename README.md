@@ -118,6 +118,8 @@ We also provide some command line based examples using state of the art models:
 
 - [SegFormer](./candle-examples/examples/segformer/): transformer based semantic segmentation model.
 - [Whisper](./candle-examples/examples/whisper/): speech recognition model.
+- [Cohere Transcribe](./candle-examples/examples/cohere-transcribe/): speech
+  recognition with word timestamps.
 - [EnCodec](./candle-examples/examples/encodec/): high-quality audio compression
   model using residual vector quantization.
 - [MetaVoice](./candle-examples/examples/metavoice/): foundational model for
@@ -248,6 +250,7 @@ If you have an addition to this list, please submit a pull request.
         - TrOCR.
     - Audio.
         - Whisper, multi-lingual speech-to-text.
+        - Cohere Transcribe 2.0, multi-lingual speech-to-text with word timestamps.
         - EnCodec, audio compression model.
         - MetaVoice-1B, text-to-speech model.
         - Parler-TTS, text-to-speech model.
