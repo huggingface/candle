@@ -1728,6 +1728,196 @@ fn qmatmul_cpu_rejects_undersized_dst() {
     let _ = k_quants::matmul((m, k, n), &lhs, &rhs_t, &mut dst);
 }
 
+fn assert_qmm_matches_contiguous(qmm: &quantized::QMatMul, xs: &Tensor, ctx: &str) -> Result<()> {
+    let got = qmm.forward(xs)?;
+    let expected = qmm.forward(&xs.contiguous()?)?;
+    assert_eq!(got.dtype(), xs.dtype(), "{ctx}: dtype mismatch");
+    assert_eq!(got.dims(), expected.dims(), "{ctx}: shape mismatch");
+    assert_eq!(
+        got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        expected
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+        "{ctx}: value mismatch"
+    );
+    Ok(())
+}
+
+fn qmatmul_non_contiguous_batched_prefill(dev: &Device) -> Result<()> {
+    let (n, k, seq_len) = (32usize, 256usize, 5usize);
+    let w = Tensor::rand(-1f32, 1f32, (n, k), dev)?;
+    let qmm = quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, GgmlDType::Q4K)?)?;
+
+    // Reproducer from #2788: batched prefill narrow on the last token yields a non-contiguous view
+    // with non-zero start_offset and stride [seq_len * k, 1] (2D) or [seq_len * k, k, 1] (3D).
+    // Covers batch = 1 (decode), batch = 2/4 (CUDA fast_mmvq), and batch = 9 (CUDA fast_mmq).
+    for batch in [1usize, 2, 4, 9] {
+        let xs = Tensor::rand(-1f32, 1f32, (batch, seq_len, k), dev)?;
+
+        let last_2d = xs.i((.., seq_len - 1, ..))?;
+        assert_eq!(last_2d.dims(), &[batch, k]);
+        assert_eq!(last_2d.layout().start_offset(), (seq_len - 1) * k);
+        assert_eq!(last_2d.is_contiguous(), batch == 1);
+        assert_qmm_matches_contiguous(&qmm, &last_2d, &format!("batch={batch} 2D"))?;
+
+        let last_3d = xs.narrow(1, seq_len - 1, 1)?;
+        assert_eq!(last_3d.dims(), &[batch, 1, k]);
+        assert_eq!(last_3d.is_contiguous(), batch == 1);
+        assert_qmm_matches_contiguous(&qmm, &last_3d, &format!("batch={batch} 3D"))?;
+    }
+
+    // Batched decode (seq_len == 1) and full prefill (seq_len > 1) with batch > 1.
+    for (batch, s) in [(4usize, 1usize), (3, 5)] {
+        let xs = Tensor::rand(-1f32, 1f32, (batch, s, k), dev)?;
+        let got = qmm.forward(&xs)?;
+        assert_eq!(got.dims(), &[batch, s, n]);
+        for b in 0..batch {
+            let row = xs.i(b)?;
+            // Metal's quantized mm path currently ignores start_offset on contiguous slices (#4054).
+            let row_in = if dev.is_metal() {
+                row.force_contiguous()?
+            } else {
+                row
+            };
+            let row_out = qmm.forward(&row_in)?;
+            let diff = (got.i(b)? - &row_out)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                diff < 1e-1,
+                "batch={batch} seq={s} row={b} max diff {diff} too large"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn qmatmul_non_contiguous_views_and_offsets(dev: &Device) -> Result<()> {
+    let (n, k) = (32usize, 256usize);
+    let w = Tensor::rand(-1f32, 1f32, (n, k), dev)?;
+    let qmm = quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, GgmlDType::Q8_0)?)?;
+
+    // Contiguous hot path (batch = 1) must not copy or allocate new storage.
+    let hot = Tensor::rand(-1f32, 1f32, (1, k), dev)?;
+    assert!(hot.is_contiguous());
+    let hot_cont = hot.contiguous()?;
+    assert_eq!(hot.id(), hot_cont.id());
+    assert!(std::ptr::eq(
+        &*hot.storage_and_layout().0,
+        &*hot_cont.storage_and_layout().0
+    ));
+    assert_eq!(qmm.forward(&hot)?.dims(), &[1, n]);
+
+    // Contiguous slice with non-zero storage offset must also avoid copying.
+    let full = Tensor::rand(-1f32, 1f32, (6, k), dev)?;
+    let offset_contig = full.narrow(0, 2, 3)?;
+    assert!(offset_contig.is_contiguous());
+    assert_eq!(offset_contig.layout().start_offset(), 2 * k);
+    let offset_cont = offset_contig.contiguous()?;
+    assert_eq!(offset_contig.id(), offset_cont.id());
+    assert!(std::ptr::eq(
+        &*offset_contig.storage_and_layout().0,
+        &*offset_cont.storage_and_layout().0
+    ));
+    // Metal's quantized mm path currently ignores start_offset on contiguous slices (#4054).
+    if !dev.is_metal() {
+        assert_eq!(
+            qmm.forward(&offset_contig)?.to_vec2::<f32>()?,
+            qmm.forward(&offset_contig.force_contiguous()?)?
+                .to_vec2::<f32>()?
+        );
+    }
+
+    // Transposed, strided 3D with non-zero offset, and broadcast (zero-stride) views.
+    let transposed = Tensor::rand(-1f32, 1f32, (k, 4), dev)?.t()?;
+    assert!(!transposed.is_contiguous());
+    assert_qmm_matches_contiguous(&qmm, &transposed, "transposed")?;
+
+    let strided_3d = Tensor::rand(-1f32, 1f32, (3, 5, k), dev)?.i((.., 1..3, ..))?;
+    assert!(!strided_3d.is_contiguous());
+    assert_eq!(strided_3d.layout().start_offset(), k);
+    assert_qmm_matches_contiguous(&qmm, &strided_3d, "strided_3d")?;
+
+    let broadcast = Tensor::rand(-1f32, 1f32, (1, k), dev)?.broadcast_as((4, k))?;
+    assert!(!broadcast.is_contiguous());
+    assert_qmm_matches_contiguous(&qmm, &broadcast, "broadcast")?;
+
+    Ok(())
+}
+
+fn qmatmul_non_contiguous_quant_dtypes(dev: &Device) -> Result<()> {
+    let (batch, seq_len, n, k) = (3usize, 4usize, 32usize, 256usize);
+    let w = Tensor::rand(-1f32, 1f32, (n, k), dev)?;
+    let xs_f32 = Tensor::rand(-1f32, 1f32, (batch, seq_len, k), dev)?;
+    let view_f32 = xs_f32.i((.., seq_len - 1, ..))?;
+    assert!(!view_f32.is_contiguous());
+
+    let mut dtypes = vec![
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+        GgmlDType::Q8_0,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+    ];
+    if dev.is_cpu() {
+        dtypes.extend([GgmlDType::Q8_1, GgmlDType::Q8K]);
+    }
+    for dtype in dtypes {
+        let qmm = quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, dtype)?)?;
+        assert_qmm_matches_contiguous(&qmm, &view_f32, &format!("F32 {dtype:?}"))?;
+    }
+
+    // F16 and BF16 non-contiguous activations across both batch<=8 and batch>8.
+    // Metal's QTensor::fwd currently asserts F32 input storage.
+    if !dev.is_metal() {
+        let qmm =
+            quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, GgmlDType::Q4K)?)?;
+        let mut act_dtypes = vec![DType::F16];
+        if dev.supports_bf16() {
+            act_dtypes.push(DType::BF16);
+        }
+        for act_batch in [3usize, 10] {
+            let act = Tensor::rand(-1f32, 1f32, (act_batch, seq_len, k), dev)?;
+            for act_dtype in &act_dtypes {
+                let view = act.to_dtype(*act_dtype)?.i((.., seq_len - 1, ..))?;
+                assert!(!view.is_contiguous());
+                assert_qmm_matches_contiguous(
+                    &qmm,
+                    &view,
+                    &format!("{act_dtype:?} batch={act_batch}"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+test_device!(
+    qmatmul_non_contiguous_batched_prefill,
+    qmm_nc_prefill_cpu,
+    qmm_nc_prefill_cuda,
+    qmm_nc_prefill_metal
+);
+test_device!(
+    qmatmul_non_contiguous_views_and_offsets,
+    qmm_nc_views_cpu,
+    qmm_nc_views_cuda,
+    qmm_nc_views_metal
+);
+test_device!(
+    qmatmul_non_contiguous_quant_dtypes,
+    qmm_nc_dtypes_cpu,
+    qmm_nc_dtypes_cuda,
+    qmm_nc_dtypes_metal
+);
+
 // Timing harness for the CPU quantized matmul prefill path, not a correctness test. Run with:
 // cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cpu
 #[test]
