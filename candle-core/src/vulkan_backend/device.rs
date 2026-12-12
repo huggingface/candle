@@ -1,0 +1,1248 @@
+//! The Vulkan device: `ash` instance/device, allocator, and command submission.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ash::vk;
+use candle_vulkan_kernels::runtime::fx::FxBuildHasher;
+use candle_vulkan_kernels::{
+    buffer_usage, AshKernels, BufferView, CommandPoolRing, DescriptorPoolRing, FenceRing,
+    GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
+};
+use gpu_allocator::MemoryLocation;
+use half::f16;
+
+use super::{VulkanStorage, VulkanStorageBuffer};
+use crate::backend::{BackendDevice, BackendStorage};
+use crate::{DType, Error, Result};
+
+/// A device that can be used to run computations with the Vulkan backend.
+#[derive(Clone)]
+pub struct VulkanDevice {
+    inner: Arc<DeviceInner>,
+}
+
+struct BufferInstance {
+    count: AtomicUsize,
+}
+
+type PendingPool = (Vec<(DType, Arc<GpuBuffer>)>, usize);
+
+struct FreePool {
+    map: std::collections::HashMap<
+        DType,
+        std::collections::BTreeMap<usize, Vec<Arc<GpuBuffer>>>,
+        FxBuildHasher,
+    >,
+    total_bytes: usize,
+}
+
+impl FreePool {
+    fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::with_hasher(FxBuildHasher),
+            total_bytes: 0,
+        }
+    }
+}
+
+struct FenceState {
+    in_use: bool,
+    generation: u64,
+    submit_time: Instant,
+}
+struct InFlightGuard<'a> {
+    counter: &'a AtomicUsize,
+    armed: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.counter
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+struct DeviceInner {
+    allocator: Arc<GpuAllocator>,
+    kernels: Arc<AshKernels>,
+    command_pool: Arc<CommandPoolRing>,
+    descriptor_pool: Arc<DescriptorPoolRing>,
+    fences: Arc<FenceRing>,
+    fence_state: Mutex<Vec<FenceState>>,
+    fence_next: AtomicUsize,
+    in_flight: AtomicUsize,
+    seed: AtomicU64,
+    pending: Mutex<Vec<Encode>>,
+    keepalive_f32: Mutex<Vec<BufferView<f32>>>,
+    keepalive_u32: Mutex<Vec<BufferView<u32>>>,
+    pool_free: Mutex<FreePool>,
+    pool_pending: Mutex<PendingPool>,
+    buffer_instances: Mutex<std::collections::HashMap<usize, Arc<BufferInstance>, FxBuildHasher>>,
+    readback: Mutex<Option<Arc<GpuBuffer>>>,
+    readback_lock: Mutex<()>,
+    id_ring: Mutex<Option<Arc<GpuBuffer>>>,
+    id_ring_next: AtomicUsize,
+    batch_ns_per_encode: AtomicU64,
+    atomic_f32: bool,
+    atomic_f64: bool,
+    atomic_f16: bool,
+    supports_f8e4m3: bool,
+    supports_bf16: bool,
+    f8e4m3_ext: bool,
+    f8e4m3_feature: bool,
+    bf16_ext: bool,
+    bf16_feature: bool,
+    supports_coopmat: bool,
+    supports_dp4a: bool,
+    coopmat_bf16: bool,
+    subgroup_size: u32,
+    vulkan_memory_model: bool,
+    coopmat_gemm_f16: std::sync::OnceLock<bool>,
+    coopmat_gemm_bf16: std::sync::OnceLock<bool>,
+    coopmat_affine_f16: std::sync::OnceLock<bool>,
+    coopmat_affine_bf16: std::sync::OnceLock<bool>,
+    gpu_id: usize,
+    /// Dropped last: destroys the `ash::Device` and `ash::Instance`.
+    context: Arc<VulkanContext>,
+}
+
+/// A deferred kernel record: `execute` appends these, `synchronize` plays
+/// them back onto one command buffer in order.
+type Encode = Box<
+    dyn FnOnce(&mut candle_vulkan_kernels::CommandRecorder) -> std::result::Result<(), String>
+        + Send,
+>;
+
+/// A submitted batch and the fence slot that signals its completion.
+pub struct SubmittedBatch {
+    pub slot: usize,
+    pub n_encodes: usize,
+    pub generation: u64,
+    retained: Mutex<Vec<Arc<GpuBuffer>>>,
+    keepalive_f32: Mutex<Vec<BufferView<f32>>>,
+    keepalive_u32: Mutex<Vec<BufferView<u32>>>,
+}
+
+/// A sampled token id that the GPU is copying (or has copied) into the
+/// pinned id-readback ring.
+pub struct PipedId {
+    device: VulkanDevice,
+    batch: SubmittedBatch,
+    id_slot: usize,
+}
+
+impl PipedId {
+    pub fn wait(self) -> Result<u32> {
+        self.device.read_id_slot(self.batch, self.id_slot)
+    }
+}
+
+const FENCE_RING_SIZE: usize = 128;
+const BATCH_TIME_LIMIT_NS: u64 = 500_000_000;
+const BATCH_EMA_INIT_NS: u64 = 2_000_000_000;
+const MAX_BATCH_OPS: usize = 256;
+const MAX_DISPATCHES_PER_ENCODE: u32 = 5;
+const MAX_STORAGE_BUFFERS_PER_DISPATCH: u32 = 5;
+const ID_RING_SLOTS: usize = 4;
+const ID_RING_SLOT_BYTES: u64 = 64;
+
+pub(crate) const POOL_MIN_BYTES: usize = 4096;
+const POOL_MAX_PER_SIZE: usize = MAX_BATCH_OPS;
+const POOL_MAX_ENTRIES: usize = 512;
+const POOL_MAX_BYTES: usize = 2048 * 1024 * 1024;
+
+impl std::fmt::Debug for VulkanDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VulkanDevice({})", self.inner.gpu_id)
+    }
+}
+
+impl VulkanDevice {
+    pub fn new(gpu_id: usize) -> Result<Self> {
+        let validation = std::env::var("CANDLE_VULKAN_VALIDATION").is_ok()
+            || std::env::var("VK_LAYER_PRINTF_ENABLE").is_ok();
+        let context = VulkanContext::new(VulkanContextOptions { gpu_id, validation })
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let allocator =
+            Arc::new(GpuAllocator::new(&context).map_err(|e| Error::Vulkan(e.to_string().into()))?);
+        let descriptor_pool = Arc::new(
+            DescriptorPoolRing::new(
+                &context.device,
+                FENCE_RING_SIZE,
+                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE * 2,
+                MAX_BATCH_OPS as u32
+                    * MAX_DISPATCHES_PER_ENCODE
+                    * MAX_STORAGE_BUFFERS_PER_DISPATCH
+                    * 2,
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let kernels = Arc::new(
+            AshKernels::new(context.clone(), allocator.clone(), descriptor_pool.clone())
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let command_pool = Arc::new(
+            CommandPoolRing::new(&context.device, context.queue_family_index, FENCE_RING_SIZE)
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let fences = Arc::new(
+            FenceRing::new(&context.device, FENCE_RING_SIZE)
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let caps = context.capabilities;
+        let mut fence_state = Vec::with_capacity(FENCE_RING_SIZE);
+        for _ in 0..FENCE_RING_SIZE {
+            fence_state.push(FenceState {
+                in_use: false,
+                generation: 0,
+                submit_time: Instant::now(),
+            });
+        }
+        Ok(Self {
+            inner: Arc::new(DeviceInner {
+                context,
+                allocator,
+                kernels,
+                command_pool,
+                descriptor_pool,
+                fences,
+                fence_state: Mutex::new(fence_state),
+                fence_next: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                seed: AtomicU64::new(0),
+                pending: Mutex::new(Vec::new()),
+                keepalive_f32: Mutex::new(Vec::new()),
+                keepalive_u32: Mutex::new(Vec::new()),
+                pool_free: Mutex::new(FreePool::new()),
+                pool_pending: Mutex::new((Vec::new(), 0)),
+                buffer_instances: Mutex::new(std::collections::HashMap::with_hasher(FxBuildHasher)),
+                readback: Mutex::new(None),
+                readback_lock: Mutex::new(()),
+                id_ring: Mutex::new(None),
+                id_ring_next: AtomicUsize::new(0),
+                batch_ns_per_encode: AtomicU64::new(BATCH_EMA_INIT_NS),
+                atomic_f32: caps.atomic_f32,
+                atomic_f64: caps.atomic_f64,
+                atomic_f16: caps.atomic_f16,
+                supports_f8e4m3: caps.f8e4m3,
+                supports_bf16: caps.bf16,
+                f8e4m3_ext: caps.f8e4m3_ext,
+                f8e4m3_feature: caps.f8e4m3_feature,
+                bf16_ext: caps.bf16_ext,
+                bf16_feature: caps.bf16_feature,
+                supports_coopmat: caps.coopmat,
+                supports_dp4a: caps.dp4a,
+                coopmat_bf16: caps.coopmat_bf16,
+                subgroup_size: caps.subgroup_size,
+                vulkan_memory_model: caps.vulkan_memory_model,
+                coopmat_gemm_f16: std::sync::OnceLock::new(),
+                coopmat_gemm_bf16: std::sync::OnceLock::new(),
+                coopmat_affine_f16: std::sync::OnceLock::new(),
+                coopmat_affine_bf16: std::sync::OnceLock::new(),
+                gpu_id,
+            }),
+        })
+    }
+
+    pub fn supports_atomic_fadd(&self, dtype: DType) -> bool {
+        match dtype {
+            DType::F32 => self.inner.atomic_f32,
+            DType::F64 => self.inner.atomic_f64,
+            DType::F16 => self.inner.atomic_f16,
+            _ => false,
+        }
+    }
+
+    pub fn supports_f8e4m3(&self) -> bool {
+        self.inner.supports_f8e4m3
+    }
+
+    pub fn supports_bf16(&self) -> bool {
+        self.inner.supports_bf16
+    }
+
+    pub fn properties(&self) -> &vk::PhysicalDeviceProperties {
+        &self.inner.context.properties
+    }
+
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.inner
+            .context
+            .extension_names
+            .iter()
+            .any(|ext| ext == name)
+    }
+
+    pub fn supports_f8e4m3_ext(&self) -> bool {
+        self.inner.f8e4m3_ext
+    }
+
+    pub fn supports_f8e4m3_feature(&self) -> bool {
+        self.inner.f8e4m3_feature
+    }
+
+    pub fn supports_bf16_ext(&self) -> bool {
+        self.inner.bf16_ext
+    }
+
+    pub fn supports_bf16_feature(&self) -> bool {
+        self.inner.bf16_feature
+    }
+
+    pub fn supports_coopmat_gemm(&self) -> bool {
+        self.inner.supports_coopmat
+            && self.inner.vulkan_memory_model
+            && self.inner.subgroup_size == 64
+    }
+
+    pub fn supports_dp4a(&self) -> bool {
+        self.inner.supports_dp4a
+    }
+
+    pub fn coopmat_gemm_available(&self, dtype: DType) -> bool {
+        if !self.supports_coopmat_gemm() {
+            return false;
+        }
+        if dtype == DType::BF16 && !self.inner.coopmat_bf16 {
+            return false;
+        }
+        let lock = match dtype {
+            DType::F16 => &self.inner.coopmat_gemm_f16,
+            DType::BF16 => &self.inner.coopmat_gemm_bf16,
+            _ => return false,
+        };
+        *lock.get_or_init(|| {
+            let (source, name) = match dtype {
+                DType::F16 => (
+                    candle_vulkan_kernels::Source::GemmCoopMatF16,
+                    candle_vulkan_kernels::KernelName::GemmCoopMatF16,
+                ),
+                _ => (
+                    candle_vulkan_kernels::Source::GemmCoopMatBf16,
+                    candle_vulkan_kernels::KernelName::GemmCoopMatBf16,
+                ),
+            };
+            if self.inner.kernels.load_entry(source, name).is_err() {
+                return false;
+            }
+            match dtype {
+                DType::F16 => self.probe_coopmat_f16(source, name),
+                _ => self.probe_coopmat_bf16(source, name),
+            }
+        })
+    }
+
+    pub(crate) fn coopmat_affine_available(&self, dtype: DType) -> bool {
+        if !self.coopmat_gemm_available(dtype) {
+            return false;
+        }
+        let lock = match dtype {
+            DType::F16 => &self.inner.coopmat_affine_f16,
+            DType::BF16 => &self.inner.coopmat_affine_bf16,
+            _ => return false,
+        };
+        *lock.get_or_init(|| match dtype {
+            DType::F16 => self.probe_coopmat_affine_f16(),
+            _ => self.probe_coopmat_affine_bf16(),
+        })
+    }
+
+    pub(crate) fn allocator(&self) -> &Arc<GpuAllocator> {
+        &self.inner.allocator
+    }
+
+    pub(crate) fn readback(&self) -> &Mutex<Option<Arc<GpuBuffer>>> {
+        &self.inner.readback
+    }
+
+    pub(crate) fn readback_lock(&self) -> &Mutex<()> {
+        &self.inner.readback_lock
+    }
+
+    pub(crate) fn pool_take(&self, dtype: DType, bytes: usize) -> Option<BufferView<u8>> {
+        let mut free = self.inner.pool_free.lock().ok()?;
+        let by_size = free.map.get_mut(&dtype)?;
+        let actual = *by_size.range(bytes..).next()?.0;
+        let buf = {
+            let entry = by_size.get_mut(&actual)?;
+            let buf = entry.pop()?;
+            if entry.is_empty() {
+                by_size.remove(&actual);
+            }
+            buf
+        };
+        free.total_bytes -= actual;
+        Some(BufferView::new(buf, 0, bytes))
+    }
+
+    pub(crate) fn pool_return(&self, dtype: DType, buf: Arc<GpuBuffer>) {
+        let pending_batch = self
+            .inner
+            .pending
+            .lock()
+            .map(|p| !p.is_empty())
+            .unwrap_or(true);
+        let in_flight = self
+            .inner
+            .in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0;
+        if pending_batch || in_flight {
+            let size = buf.size() as usize;
+            if let Ok(mut pending) = self.inner.pool_pending.lock() {
+                if pending.1.saturating_add(size) <= POOL_MAX_BYTES {
+                    pending.0.push((dtype, buf));
+                    pending.1 += size;
+                    return;
+                }
+            }
+            if self.synchronize().is_err() {
+                if let Ok(mut pending) = self.inner.pool_pending.lock() {
+                    pending.0.push((dtype, buf));
+                    pending.1 = pending.1.saturating_add(size);
+                }
+                return;
+            }
+            if self
+                .inner
+                .in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                if let Ok(mut pending) = self.inner.pool_pending.lock() {
+                    pending.0.push((dtype, buf));
+                    pending.1 = pending.1.saturating_add(size);
+                }
+                return;
+            }
+        }
+        if let Ok(mut free) = self.inner.pool_free.lock() {
+            Self::pool_insert(&mut free, dtype, buf);
+        }
+    }
+
+    fn pool_insert(free: &mut FreePool, dtype: DType, buf: Arc<GpuBuffer>) {
+        let actual = buf.size() as usize;
+        let entries: usize = free.map.values().map(|by_size| by_size.len()).sum();
+        let by_size = free.map.entry(dtype).or_default();
+        if !by_size.contains_key(&actual) && entries >= POOL_MAX_ENTRIES {
+            return;
+        }
+        let entry = by_size.entry(actual).or_default();
+        if entry.len() < POOL_MAX_PER_SIZE && free.total_bytes + actual <= POOL_MAX_BYTES {
+            entry.push(buf);
+            free.total_bytes += actual;
+        }
+    }
+
+    pub(crate) fn buffer_instance_add(&self, buffer: &Arc<GpuBuffer>) {
+        let mut map = match self.inner.buffer_instances.lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let entry = map.entry(Arc::as_ptr(buffer) as usize).or_insert_with(|| {
+            Arc::new(BufferInstance {
+                count: AtomicUsize::new(0),
+            })
+        });
+        entry
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn buffer_instance_sub(&self, buffer: &Arc<GpuBuffer>) -> bool {
+        let mut map = match self.inner.buffer_instances.lock() {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        let key = Arc::as_ptr(buffer) as usize;
+        let Some(entry) = map.get(&key).cloned() else {
+            return false;
+        };
+        let prev = entry
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if prev == 1 {
+            map.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    pub fn execute<F>(&self, encode: F) -> Result<()>
+    where
+        F: FnOnce(&mut candle_vulkan_kernels::CommandRecorder) -> std::result::Result<(), String>
+            + Send
+            + 'static,
+    {
+        let reached_cap = {
+            let mut pending = self
+                .inner
+                .pending
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            pending.push(Box::new(encode));
+            let n = pending.len() as u64;
+            let est_ns = n.saturating_mul(
+                self.inner
+                    .batch_ns_per_encode
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+            n >= MAX_BATCH_OPS as u64 || est_ns > BATCH_TIME_LIMIT_NS
+        };
+        if reached_cap {
+            self.synchronize()?;
+        }
+        Ok(())
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        match self.submit_batch()? {
+            Some(batch) => self.finish_batch(&batch),
+            None => Ok(()),
+        }
+    }
+
+    pub fn submit_batch(&self) -> Result<Option<SubmittedBatch>> {
+        let mut pending = self
+            .inner
+            .pending
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let encodes = std::mem::take(&mut *pending);
+        drop(pending);
+        if encodes.is_empty() {
+            return Ok(None);
+        }
+        self.inner
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut in_flight_guard = InFlightGuard {
+            counter: &self.inner.in_flight,
+            armed: true,
+        };
+        let n_encodes = encodes.len();
+        let t0 = Instant::now();
+        let slot = self
+            .inner
+            .fence_next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % FENCE_RING_SIZE;
+        let in_use = self
+            .inner
+            .fence_state
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?
+            .get(slot)
+            .map(|s| s.in_use)
+            .unwrap_or(false);
+        if in_use {
+            self.inner
+                .fences
+                .wait(slot, u64::MAX)
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        }
+        self.inner
+            .fences
+            .reset(slot)
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        self.inner
+            .descriptor_pool
+            .prepare(
+                slot,
+                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE,
+                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE * MAX_STORAGE_BUFFERS_PER_DISPATCH,
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let mut recorder = self
+            .inner
+            .command_pool
+            .begin(slot)
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        for encode in encodes {
+            encode(&mut recorder).map_err(|e| Error::Vulkan(e.into()))?;
+        }
+        let retained = recorder.take_retained();
+        let keepalive_f32 = std::mem::take(
+            &mut *self
+                .inner
+                .keepalive_f32
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let keepalive_u32 = std::mem::take(
+            &mut *self
+                .inner
+                .keepalive_u32
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let generation = {
+            let mut states = self
+                .inner
+                .fence_state
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            let state = states
+                .get_mut(slot)
+                .ok_or_else(|| Error::Vulkan("fence ring index out of range".into()))?;
+            state.in_use = true;
+            state.generation = state.generation.wrapping_add(1);
+            state.submit_time = Instant::now();
+            state.generation
+        };
+        let queue = *self
+            .inner
+            .context
+            .queue
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        if let Err(e) = recorder.submit(queue, self.inner.fences.fence(slot)) {
+            if let Ok(mut states) = self.inner.fence_state.lock() {
+                if let Some(state) = states.get_mut(slot) {
+                    state.in_use = false;
+                }
+            }
+            return Err(Error::Vulkan(e.to_string().into()));
+        }
+        if std::env::var("CANDLE_VULKAN_PROFILE").is_ok() {
+            tracing::debug!(
+                "vulkan profile: {} encodes, encode+build {:?}",
+                n_encodes,
+                t0.elapsed()
+            );
+        }
+        in_flight_guard.armed = false;
+
+        Ok(Some(SubmittedBatch {
+            slot,
+            n_encodes,
+            generation,
+            retained: Mutex::new(retained),
+            keepalive_f32: Mutex::new(keepalive_f32),
+            keepalive_u32: Mutex::new(keepalive_u32),
+        }))
+    }
+
+    pub fn finish_batch(&self, batch: &SubmittedBatch) -> Result<()> {
+        let t_wait = Instant::now();
+        let signaled = self
+            .inner
+            .fences
+            .wait(batch.slot, 60_000_000_000)
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        if !signaled {
+            return Err(Error::Vulkan("timed out waiting for Vulkan batch".into()));
+        }
+        if batch.n_encodes > 0 {
+            let submit_elapsed_ns = self
+                .inner
+                .fence_state
+                .lock()
+                .ok()
+                .and_then(|states| {
+                    states
+                        .get(batch.slot)
+                        .filter(|s| s.generation == batch.generation)
+                        .map(|s| s.submit_time.elapsed().as_nanos() as u64)
+                })
+                .unwrap_or(0);
+            let measured_ns = std::cmp::max(1_000, submit_elapsed_ns / batch.n_encodes as u64);
+            let old = self
+                .inner
+                .batch_ns_per_encode
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let new = if measured_ns < old {
+                measured_ns
+            } else {
+                (old.saturating_mul(3) + measured_ns) / 4
+            };
+            self.inner
+                .batch_ns_per_encode
+                .store(new, std::sync::atomic::Ordering::Relaxed);
+        }
+        let was_in_use = self
+            .inner
+            .fence_state
+            .lock()
+            .ok()
+            .and_then(|mut states| {
+                states
+                    .get_mut(batch.slot)
+                    .filter(|s| s.generation == batch.generation)
+                    .map(|state| {
+                        let was = state.in_use;
+                        state.in_use = false;
+                        was
+                    })
+            })
+            .unwrap_or(false);
+        if was_in_use {
+            self.inner
+                .in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let pending_empty = self
+            .inner
+            .pending
+            .lock()
+            .map(|p| p.is_empty())
+            .unwrap_or(false);
+        if self
+            .inner
+            .in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+            && pending_empty
+        {
+            let drained = {
+                let mut pending = self
+                    .inner
+                    .pool_pending
+                    .lock()
+                    .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+                pending.1 = 0;
+                std::mem::take(&mut pending.0)
+            };
+            if !drained.is_empty() {
+                let mut free = self
+                    .inner
+                    .pool_free
+                    .lock()
+                    .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+                for (dtype, buf) in drained {
+                    Self::pool_insert(&mut free, dtype, buf);
+                }
+            }
+        }
+        if std::env::var("CANDLE_VULKAN_PROFILE").is_ok() {
+            tracing::debug!("vulkan profile: submit+wait {:?}", t_wait.elapsed());
+        }
+        if let Ok(mut retained) = batch.retained.lock() {
+            drop(std::mem::take(&mut *retained));
+        }
+        if let Ok(mut keepalive) = batch.keepalive_f32.lock() {
+            drop(std::mem::take(&mut *keepalive));
+        }
+        if let Ok(mut keepalive) = batch.keepalive_u32.lock() {
+            drop(std::mem::take(&mut *keepalive));
+        }
+        Ok(())
+    }
+
+    fn id_ring_buffer(&self) -> Result<BufferView<u8>> {
+        let bytes = ID_RING_SLOTS as u64 * ID_RING_SLOT_BYTES;
+        let mut ring = self
+            .inner
+            .id_ring
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        if let Some(buffer) = ring.as_ref() {
+            return Ok(BufferView::new(buffer.clone(), 0, bytes as usize));
+        }
+        let buffer = Arc::new(
+            GpuBuffer::new(
+                self.inner.allocator.clone(),
+                bytes,
+                buffer_usage(),
+                MemoryLocation::CpuToGpu,
+                "id-readback-ring",
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let view = BufferView::new(buffer.clone(), 0, bytes as usize);
+        *ring = Some(buffer);
+        Ok(view)
+    }
+
+    pub fn submit_id_readback(&self, id: &VulkanStorage) -> Result<PipedId> {
+        let src = match id.buffer() {
+            VulkanStorageBuffer::U32(sub) if sub.len() == 1 && sub.offset() == 0 => {
+                id.buffer().as_u8().slice(0..4)
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    "submit_id_readback: id must be a one-element U32 storage".into(),
+                ))
+            }
+        };
+        let ring = self.id_ring_buffer()?;
+        let id_slot = self
+            .inner
+            .id_ring_next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % ID_RING_SLOTS;
+        let offset = id_slot as u64 * ID_RING_SLOT_BYTES;
+        let dst = ring.slice(offset..offset + 4);
+        {
+            let mut pending = self
+                .inner
+                .pending
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            pending.push(Box::new(move |cbb| {
+                cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
+                Ok(())
+            }));
+        }
+        let batch = self
+            .submit_batch()?
+            .ok_or_else(|| Error::Vulkan("submit_id_readback: no batch was submitted".into()))?;
+        Ok(PipedId {
+            device: self.clone(),
+            batch,
+            id_slot,
+        })
+    }
+
+    fn read_id_slot(&self, batch: SubmittedBatch, id_slot: usize) -> Result<u32> {
+        self.finish_batch(&batch)?;
+        let ring = self.id_ring_buffer()?;
+        let offset = id_slot as u64 * ID_RING_SLOT_BYTES;
+        let bytes = ring
+            .buffer()
+            .read_mapped(offset, 4)
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    pub fn upload_f32(&self, data: &[f32]) -> Result<BufferView<f32>> {
+        self.upload_typed(data, "upload-f32", false)
+    }
+
+    pub fn upload_u8(&self, data: &[u8]) -> Result<BufferView<u8>> {
+        self.upload_typed(data, "upload-u8", false)
+    }
+
+    pub fn upload_u32(&self, data: &[u32]) -> Result<BufferView<u32>> {
+        self.upload_typed(data, "upload-u32", false)
+    }
+
+    pub(crate) fn upload_u32_for_blocks(
+        &self,
+        data: &[u32],
+        block_len: usize,
+    ) -> Result<BufferView<u32>> {
+        // A host-visible index is read once per output element, so the
+        // read amplification is `block_len`. Keep large-block gathers in
+        // device-local memory; small-block copies benefit from skipping the
+        // staging allocation and copy.
+        self.upload_typed(data, "upload-u32", block_len <= 64)
+    }
+
+    fn upload_typed<T: Copy + Send + Sync + 'static>(
+        &self,
+        data: &[T],
+        name: &str,
+        direct_small: bool,
+    ) -> Result<BufferView<T>> {
+        let bytes_len = std::mem::size_of_val(data);
+        // Small index uploads are cheaper to place in host-visible memory
+        // and read directly than to allocate a separate device-local buffer
+        // plus staging buffer and record a copy.
+        const DIRECT_UPLOAD_MAX_BYTES: usize = 256 * 1024;
+        if direct_small && bytes_len <= DIRECT_UPLOAD_MAX_BYTES {
+            let buffer = Arc::new(
+                GpuBuffer::new(
+                    self.inner.allocator.clone(),
+                    bytes_len.max(1) as u64,
+                    buffer_usage(),
+                    MemoryLocation::CpuToGpu,
+                    name,
+                )
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            );
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, bytes_len) };
+            buffer
+                .write_mapped(0, bytes)
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            return Ok(BufferView::<T>::new(buffer, 0, data.len()));
+        }
+        let buffer = Arc::new(
+            GpuBuffer::new(
+                self.inner.allocator.clone(),
+                bytes_len.max(1) as u64,
+                buffer_usage(),
+                MemoryLocation::GpuOnly,
+                name,
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let staging = Arc::new(
+            GpuBuffer::new(
+                self.inner.allocator.clone(),
+                bytes_len.max(1) as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryLocation::CpuToGpu,
+                "upload-staging",
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, bytes_len) };
+        staging
+            .write_mapped(0, bytes)
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let src = BufferView::<T>::new(staging, 0, data.len());
+        let dst = BufferView::<T>::new(buffer, 0, data.len());
+        let dst_ret = dst.clone();
+        self.execute(move |cbb| {
+            cbb.copy_buffer(&src, &dst).map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+        Ok(dst_ret)
+    }
+
+    pub fn new_f32_buffer(&self, len: usize) -> Result<BufferView<f32>> {
+        let buffer = Arc::new(
+            GpuBuffer::new(
+                self.inner.allocator.clone(),
+                (len * std::mem::size_of::<f32>()).max(1) as u64,
+                buffer_usage(),
+                MemoryLocation::GpuOnly,
+                "f32-buffer",
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let view = BufferView::<f32>::new(buffer, 0, len);
+        let dst = view.clone();
+        self.execute(move |cbb| {
+            cbb.fill_buffer(&dst, 0).map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+        self.inner
+            .keepalive_f32
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?
+            .push(view.clone());
+        Ok(view)
+    }
+
+    pub fn new_u32_buffer(&self, len: usize) -> Result<BufferView<u32>> {
+        let buffer = Arc::new(
+            GpuBuffer::new(
+                self.inner.allocator.clone(),
+                (len * std::mem::size_of::<u32>()).max(1) as u64,
+                buffer_usage(),
+                MemoryLocation::GpuOnly,
+                "u32-buffer",
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+        );
+        let view = BufferView::<u32>::new(buffer, 0, len);
+        let dst = view.clone();
+        self.execute(move |cbb| {
+            cbb.fill_buffer(&dst, 0).map_err(|e| e.to_string())?;
+            Ok(())
+        })?;
+        self.inner
+            .keepalive_u32
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?
+            .push(view.clone());
+        Ok(view)
+    }
+
+    pub fn seed_atomic(&self) -> &AtomicU64 {
+        &self.inner.seed
+    }
+
+    pub fn gpu_id(&self) -> usize {
+        self.inner.gpu_id
+    }
+
+    pub fn kernels(&self) -> Arc<AshKernels> {
+        self.inner.kernels.clone()
+    }
+
+    fn probe_coopmat_f16(
+        &self,
+        source: candle_vulkan_kernels::Source,
+        name: candle_vulkan_kernels::KernelName,
+    ) -> bool {
+        let a = vec![f16::from_f32(1.0); 16 * 32];
+        let b: Vec<f16> = (0..32 * 16)
+            .map(|i| f16::from_f32((i % 16) as f32 * 0.5))
+            .collect();
+        let out = vec![0.0f32; 16 * 16];
+        let a_s = match self.storage_from_cpu_storage(&crate::CpuStorage::F16(a)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let b_s = match self.storage_from_cpu_storage(&crate::CpuStorage::F16(b)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let out_s = match self.storage_from_cpu_storage(&crate::CpuStorage::F32(out)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let (a_b, b_b, out_b) = match (a_s.buffer(), b_s.buffer(), out_s.buffer()) {
+            (
+                VulkanStorageBuffer::F16(a),
+                VulkanStorageBuffer::F16(b),
+                VulkanStorageBuffer::F32(o),
+            ) => (a.clone(), b.clone(), o.clone()),
+            _ => return false,
+        };
+        let params = candle_vulkan_kernels::push_constants::GemmParams {
+            batch: 1,
+            m: 16,
+            n: 16,
+            k: 32,
+            rhs_transposed: 0,
+            sk: 32,
+            sn: 16,
+        };
+        let kernels = self.kernels();
+        if self
+            .execute(move |cbb| {
+                candle_vulkan_kernels::call_gemm_coopmat_f32_out::<f16>(
+                    cbb, &kernels, source, name, &a_b, &b_b, &out_b, &params, 1, 16, 16,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match out_s.to_cpu_storage() {
+            Ok(cpu) => match cpu.as_slice::<f32>() {
+                Ok(got) => got
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| (v - 16.0 * (i % 16) as f32).abs() < 0.05),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn probe_coopmat_bf16(
+        &self,
+        source: candle_vulkan_kernels::Source,
+        name: candle_vulkan_kernels::KernelName,
+    ) -> bool {
+        let a = vec![half::bf16::from_f32(1.0); 256];
+        let b: Vec<half::bf16> = (0..256)
+            .map(|i| half::bf16::from_f32((i % 16) as f32 * 0.5))
+            .collect();
+        let out = vec![half::bf16::from_f32(0.0); 256];
+        let a_s = match self.storage_from_cpu_storage(&crate::CpuStorage::BF16(a)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let b_s = match self.storage_from_cpu_storage(&crate::CpuStorage::BF16(b)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let out_s = match self.storage_from_cpu_storage(&crate::CpuStorage::BF16(out)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let (a_b, b_b, out_b) = match (a_s.buffer(), b_s.buffer(), out_s.buffer()) {
+            (
+                VulkanStorageBuffer::BF16(a),
+                VulkanStorageBuffer::BF16(b),
+                VulkanStorageBuffer::BF16(o),
+            ) => (a.clone(), b.clone(), o.clone()),
+            _ => return false,
+        };
+        let params = candle_vulkan_kernels::push_constants::GemmParams {
+            batch: 1,
+            m: 16,
+            n: 16,
+            k: 16,
+            rhs_transposed: 0,
+            sk: 16,
+            sn: 16,
+        };
+        let kernels = self.kernels();
+        if self
+            .execute(move |cbb| {
+                candle_vulkan_kernels::call_gemm_slang::<half::bf16>(
+                    cbb, &kernels, source, name, &a_b, &b_b, &out_b, &params, 1, 16, 16,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match out_s.to_cpu_storage() {
+            Ok(cpu) => match cpu.as_slice::<half::bf16>() {
+                Ok(got) => got
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| (v.to_f32() - 8.0 * (i % 16) as f32).abs() < 0.5),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn probe_coopmat_affine_f16(&self) -> bool {
+        let a = vec![f16::from_f32(1.0); 256];
+        let b = vec![f16::from_f32(0.0); 256];
+        let bias: Vec<f16> = (0..16).map(|i| f16::from_f32(i as f32 * 0.5)).collect();
+        let out = vec![f16::from_f32(0.0); 256];
+        let (a_s, b_s, bias_s, out_s) = match (
+            self.storage_from_cpu_storage(&crate::CpuStorage::F16(a)),
+            self.storage_from_cpu_storage(&crate::CpuStorage::F16(b)),
+            self.storage_from_cpu_storage(&crate::CpuStorage::F16(bias)),
+            self.storage_from_cpu_storage(&crate::CpuStorage::F16(out)),
+        ) {
+            (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+            _ => return false,
+        };
+        let (a_b, b_b, bias_b, out_b) =
+            match (a_s.buffer(), b_s.buffer(), bias_s.buffer(), out_s.buffer()) {
+                (
+                    VulkanStorageBuffer::F16(a),
+                    VulkanStorageBuffer::F16(b),
+                    VulkanStorageBuffer::F16(c),
+                    VulkanStorageBuffer::F16(d),
+                ) => (a.clone(), b.clone(), c.clone(), d.clone()),
+                _ => return false,
+            };
+        let params = candle_vulkan_kernels::push_constants::GemmParams {
+            batch: 1,
+            m: 16,
+            n: 16,
+            k: 16,
+            rhs_transposed: 0,
+            sk: 16,
+            sn: 16,
+        };
+        let kernels = self.kernels();
+        if self
+            .execute(move |cbb| {
+                candle_vulkan_kernels::call_affine_coopmat_slang::<f16>(
+                    cbb,
+                    &kernels,
+                    candle_vulkan_kernels::Source::AffineCoopMatF16,
+                    candle_vulkan_kernels::KernelName::AffineCoopMatF16,
+                    &a_b,
+                    &b_b,
+                    &bias_b,
+                    &out_b,
+                    &params,
+                    1,
+                    16,
+                    16,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match out_s.to_cpu_storage() {
+            Ok(cpu) => match cpu.as_slice::<f16>() {
+                Ok(got) => got
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| (v.to_f32() - ((i % 16) as f32) * 0.5).abs() < 0.05),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn probe_coopmat_affine_bf16(&self) -> bool {
+        let a = vec![half::bf16::from_f32(1.0); 256];
+        let b = vec![half::bf16::from_f32(0.0); 256];
+        let bias: Vec<half::bf16> = (0..16)
+            .map(|i| half::bf16::from_f32(i as f32 * 0.5))
+            .collect();
+        let out = vec![half::bf16::from_f32(0.0); 256];
+        let (a_s, b_s, bias_s, out_s) = match (
+            self.storage_from_cpu_storage(&crate::CpuStorage::BF16(a)),
+            self.storage_from_cpu_storage(&crate::CpuStorage::BF16(b)),
+            self.storage_from_cpu_storage(&crate::CpuStorage::BF16(bias)),
+            self.storage_from_cpu_storage(&crate::CpuStorage::BF16(out)),
+        ) {
+            (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+            _ => return false,
+        };
+        let (a_b, b_b, bias_b, out_b) =
+            match (a_s.buffer(), b_s.buffer(), bias_s.buffer(), out_s.buffer()) {
+                (
+                    VulkanStorageBuffer::BF16(a),
+                    VulkanStorageBuffer::BF16(b),
+                    VulkanStorageBuffer::BF16(c),
+                    VulkanStorageBuffer::BF16(d),
+                ) => (a.clone(), b.clone(), c.clone(), d.clone()),
+                _ => return false,
+            };
+        let params = candle_vulkan_kernels::push_constants::GemmParams {
+            batch: 1,
+            m: 16,
+            n: 16,
+            k: 16,
+            rhs_transposed: 0,
+            sk: 16,
+            sn: 16,
+        };
+        let kernels = self.kernels();
+        if self
+            .execute(move |cbb| {
+                candle_vulkan_kernels::call_affine_coopmat_slang::<half::bf16>(
+                    cbb,
+                    &kernels,
+                    candle_vulkan_kernels::Source::AffineCoopMatBf16,
+                    candle_vulkan_kernels::KernelName::AffineCoopMatBf16,
+                    &a_b,
+                    &b_b,
+                    &bias_b,
+                    &out_b,
+                    &params,
+                    1,
+                    16,
+                    16,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match out_s.to_cpu_storage() {
+            Ok(cpu) => match cpu.as_slice::<half::bf16>() {
+                Ok(got) => got
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| (v.to_f32() - ((i % 16) as f32) * 0.5).abs() < 0.5),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum VBuf {
+    F16(BufferView<f16>),
+    F32(BufferView<f32>),
+    U32(BufferView<u32>),
+}
+
+impl VBuf {
+    pub fn as_f32(&self) -> Option<&BufferView<f32>> {
+        match self {
+            Self::F32(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32(&self) -> Option<&BufferView<u32>> {
+        match self {
+            Self::U32(b) => Some(b),
+            _ => None,
+        }
+    }
+}

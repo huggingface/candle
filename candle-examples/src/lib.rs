@@ -11,8 +11,33 @@ use candle::{Device, Result, Tensor};
 
 pub fn device(cpu: bool) -> Result<Device> {
     if cpu {
-        Ok(Device::Cpu)
-    } else if cuda_is_available() {
+        return Ok(Device::Cpu);
+    }
+    if let Ok(backend) = std::env::var("CANDLE_BACKEND") {
+        return match backend.as_str() {
+            "cpu" => Ok(Device::Cpu),
+            "cuda" => {
+                println!("Running the example using the cuda backend");
+                Device::new_cuda(0)
+            }
+            "metal" => {
+                println!("Running the example using the metal backend");
+                Device::new_metal(0)
+            }
+            "vulkan" => {
+                println!("Running the example using the vulkan backend");
+                let ordinal = std::env::var("CANDLE_VULKAN_TEST_GPU")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                Device::new_vulkan(ordinal)
+            }
+            other => candle::bail!(
+                "CANDLE_BACKEND must be one of: cpu, cuda, metal, vulkan (got {other:?})"
+            ),
+        };
+    }
+    if cuda_is_available() {
         Ok(Device::new_cuda(0)?)
     } else if metal_is_available() {
         Ok(Device::new_metal(0)?)

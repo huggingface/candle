@@ -1,5 +1,5 @@
 use candle_core::{test_device, test_utils, DType, Device, IndexOp, Result, Tensor, D};
-use float8::F8E4M3;
+use microfloat::f8e4m3;
 
 fn zeros(device: &Device) -> Result<()> {
     let tensor = Tensor::zeros((5, 2), DType::F32, device)?;
@@ -65,17 +65,17 @@ fn ones(device: &Device) -> Result<()> {
 
     if !device.is_metal() {
         assert_eq!(
-            Tensor::ones((2, 3), DType::F8E4M3, device)?.to_vec2::<F8E4M3>()?,
+            Tensor::ones((2, 3), DType::F8E4M3, device)?.to_vec2::<f8e4m3>()?,
             [
                 [
-                    F8E4M3::from_f32(1.),
-                    F8E4M3::from_f32(1.),
-                    F8E4M3::from_f32(1.)
+                    f8e4m3::from_f32(1.),
+                    f8e4m3::from_f32(1.),
+                    f8e4m3::from_f32(1.)
                 ],
                 [
-                    F8E4M3::from_f32(1.),
-                    F8E4M3::from_f32(1.),
-                    F8E4M3::from_f32(1.)
+                    f8e4m3::from_f32(1.),
+                    f8e4m3::from_f32(1.),
+                    f8e4m3::from_f32(1.)
                 ]
             ],
         );
@@ -132,16 +132,16 @@ fn arange(device: &Device) -> Result<()> {
     if !device.is_metal() {
         assert_eq!(
             Tensor::arange_step(
-                F8E4M3::from_f32(0.),
-                F8E4M3::from_f32(5.),
-                F8E4M3::from_f32(2.),
+                f8e4m3::from_f32(0.),
+                f8e4m3::from_f32(5.),
+                f8e4m3::from_f32(2.),
                 device
             )?
-            .to_vec1::<F8E4M3>()?,
+            .to_vec1::<f8e4m3>()?,
             [
-                F8E4M3::from_f32(0.),
-                F8E4M3::from_f32(2.),
-                F8E4M3::from_f32(4.),
+                f8e4m3::from_f32(0.),
+                f8e4m3::from_f32(2.),
+                f8e4m3::from_f32(4.),
             ],
         );
     }
@@ -1872,67 +1872,144 @@ fn zero_dim(device: &Device) -> Result<()> {
     Ok(())
 }
 
-test_device!(zeros, zeros_cpu, zeros_gpu, zeros_metal);
-test_device!(ones, ones_cpu, ones_gpu, ones_metal);
-test_device!(full, full_cpu, full_gpu, full_metal);
-test_device!(const_set, cs_cpu, cs_gpu, cs_metal);
-test_device!(arange, arange_cpu, arange_gpu, arange_metal);
-test_device!(add_mul, add_mul_cpu, add_mul_gpu, add_mul_metal);
-test_device!(tensor_2d, tensor_2d_cpu, tensor_2d_gpu, tensor_2d_metal);
-test_device!(narrow, narrow_cpu, narrow_gpu, narrow_metal);
-test_device!(broadcast, broadcast_cpu, broadcast_gpu, broadcast_metal);
-test_device!(slice_set, ss_cpu, ss_gpu, ss_metal);
-test_device!(cat, cat_cpu, cat_gpu, cat_metal);
-test_device!(sum, sum_cpu, sum_gpu, sum_metal);
-test_device!(min, min_cpu, min_gpu, min_metal);
-test_device!(max, max_cpu, max_gpu, max_metal);
-test_device!(argmax, argmax_cpu, argmax_gpu, argmax_metal);
-test_device!(argmin, argmin_cpu, argmin_gpu, argmin_metal);
-test_device!(transpose, transpose_cpu, transpose_gpu, transpose_metal);
-test_device!(unary_op, unary_op_cpu, unary_op_gpu, unary_op_metal);
-test_device!(binary_op, binary_op_cpu, binary_op_gpu, binary_op_metal);
-test_device!(ternary_op, ternary_op_cpu, ternary_op_gpu, ternary_op_metal);
-test_device!(embeddings, embeddings_cpu, embeddings_gpu, embeddings_metal);
-test_device!(cmp, cmp_cpu, cmp_gpu, cmp_metal);
+test_device!(zeros, zeros_cpu, zeros_gpu, zeros_metal, zeros_vulkan);
+test_device!(ones, ones_cpu, ones_gpu, ones_metal, ones_vulkan);
+test_device!(full, full_cpu, full_gpu, full_metal, full_vulkan);
+test_device!(const_set, cs_cpu, cs_gpu, cs_metal, cs_vulkan);
+test_device!(arange, arange_cpu, arange_gpu, arange_metal, arange_vulkan);
+test_device!(
+    add_mul,
+    add_mul_cpu,
+    add_mul_gpu,
+    add_mul_metal,
+    add_mul_vulkan
+);
+test_device!(
+    tensor_2d,
+    tensor_2d_cpu,
+    tensor_2d_gpu,
+    tensor_2d_metal,
+    tensor_2d_vulkan
+);
+test_device!(narrow, narrow_cpu, narrow_gpu, narrow_metal, narrow_vulkan);
+test_device!(
+    broadcast,
+    broadcast_cpu,
+    broadcast_gpu,
+    broadcast_metal,
+    broadcast_vulkan
+);
+test_device!(slice_set, ss_cpu, ss_gpu, ss_metal, ss_vulkan);
+test_device!(cat, cat_cpu, cat_gpu, cat_metal, cat_vulkan);
+test_device!(sum, sum_cpu, sum_gpu, sum_metal, sum_vulkan);
+test_device!(min, min_cpu, min_gpu, min_metal, min_vulkan);
+test_device!(max, max_cpu, max_gpu, max_metal, max_vulkan);
+test_device!(argmax, argmax_cpu, argmax_gpu, argmax_metal, argmax_vulkan);
+test_device!(argmin, argmin_cpu, argmin_gpu, argmin_metal, argmin_vulkan);
+test_device!(
+    transpose,
+    transpose_cpu,
+    transpose_gpu,
+    transpose_metal,
+    transpose_vulkan
+);
+test_device!(
+    unary_op,
+    unary_op_cpu,
+    unary_op_gpu,
+    unary_op_metal,
+    unary_op_vulkan
+);
+test_device!(
+    binary_op,
+    binary_op_cpu,
+    binary_op_gpu,
+    binary_op_metal,
+    binary_op_vulkan
+);
+test_device!(
+    ternary_op,
+    ternary_op_cpu,
+    ternary_op_gpu,
+    ternary_op_metal,
+    ternary_op_vulkan
+);
+test_device!(
+    embeddings,
+    embeddings_cpu,
+    embeddings_gpu,
+    embeddings_metal,
+    embeddings_vulkan
+);
+test_device!(cmp, cmp_cpu, cmp_gpu, cmp_metal, cmp_vulkan);
 test_device!(
     broadcasting,
     broadcasting_cpu,
     broadcasting_gpu,
-    broadcasting_metal
+    broadcasting_metal,
+    broadcasting_vulkan
 );
 test_device!(
     index_select,
     index_select_cpu,
     index_select_gpu,
-    index_select_metal
+    index_select_metal,
+    index_select_vulkan
 );
-test_device!(index_add, index_add_cpu, index_add_gpu, index_add_metal);
-test_device!(gather, gather_cpu, gather_gpu, gather_metal);
-test_device!(scatter, scatter_cpu, scatter_gpu, scatter_metal);
+test_device!(
+    index_add,
+    index_add_cpu,
+    index_add_gpu,
+    index_add_metal,
+    index_add_vulkan
+);
+test_device!(gather, gather_cpu, gather_gpu, gather_metal, gather_vulkan);
+test_device!(
+    scatter,
+    scatter_cpu,
+    scatter_gpu,
+    scatter_metal,
+    scatter_vulkan
+);
 test_device!(
     slice_scatter,
     slice_scatter_cpu,
     slice_scatter_gpu,
-    slice_scatter_metal
+    slice_scatter_metal,
+    slice_scatter_vulkan
 );
-test_device!(randn, randn_cpu, randn_gpu, randn_metal);
-test_device!(clamp, clamp_cpu, clamp_gpu, clamp_metal);
-test_device!(asort, asort_cpu, asort_gpu, asort_metal);
-test_device!(asort_big, asort_big_cpu, asort_big_gpu, asort_big_metal);
-test_device!(var, var_cpu, var_gpu, var_metal);
+test_device!(randn, randn_cpu, randn_gpu, randn_metal, randn_vulkan);
+test_device!(clamp, clamp_cpu, clamp_gpu, clamp_metal, clamp_vulkan);
+test_device!(asort, asort_cpu, asort_gpu, asort_metal, asort_vulkan);
+test_device!(
+    asort_big,
+    asort_big_cpu,
+    asort_big_gpu,
+    asort_big_metal,
+    asort_big_vulkan
+);
+test_device!(var, var_cpu, var_gpu, var_metal, var_vulkan);
 test_device!(
     repeat_with_zero_factor,
     repeat_with_zero_factor_cpu,
     repeat_with_zero_factor_gpu,
-    repeat_with_zero_factor_metal
+    repeat_with_zero_factor_metal,
+    repeat_with_zero_factor_vulkan
 );
 test_device!(
     meshgrid_with_empty_axis,
     meshgrid_with_empty_axis_cpu,
     meshgrid_with_empty_axis_gpu,
-    meshgrid_with_empty_axis_metal
+    meshgrid_with_empty_axis_metal,
+    meshgrid_with_empty_axis_vulkan
 );
-test_device!(zero_dim, zero_dim_cpu, zero_dim_gpu, zero_dim_metal);
+test_device!(
+    zero_dim,
+    zero_dim_cpu,
+    zero_dim_gpu,
+    zero_dim_metal,
+    zero_dim_vulkan
+);
 
 fn tensor_send_sync(device: &Device) -> Result<()> {
     let tensor = Tensor::new(vec![1.0f32, 2.0, 3.0], device)?;
@@ -1967,7 +2044,8 @@ test_device!(
     tensor_send_sync,
     tensor_send_sync_cpu,
     tensor_send_sync_gpu,
-    tensor_send_sync_metal
+    tensor_send_sync_metal,
+    tensor_send_sync_vulkan
 );
 
 // There was originally a bug on the CPU implementation for randn
@@ -2285,3 +2363,91 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+fn affine_matmul(device: &Device) -> Result<()> {
+    let lhs = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], device)?;
+    let rhs = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.]], device)?;
+    let bias = Tensor::new(&[0.5f32, -1.], device)?;
+    let expected = lhs.matmul(&rhs)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+
+    let lhs = Tensor::new(
+        &[[[1f32, 2., 3.], [4., 5., 6.]], [[1., 0., 1.], [2., 1., 0.]]],
+        device,
+    )?;
+    let rhs = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.]], device)?;
+    let expected = lhs.matmul(&rhs.broadcast_left(2)?)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+
+    let rhs = Tensor::new(
+        &[
+            [[1f32, 2.], [3., 4.], [5., 6.]],
+            [[1., 0.], [0., 1.], [1., 1.]],
+        ],
+        device,
+    )?;
+    let expected = lhs.matmul(&rhs)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+
+    // k = 0: the product is zero and only the bias contributes.
+    let lhs = Tensor::zeros((2, 0), DType::F32, device)?;
+    let rhs = Tensor::zeros((0, 3), DType::F32, device)?;
+    let bias = Tensor::new(&[1f32, 2., 3.], device)?;
+    let expected = Tensor::zeros((2, 3), DType::F32, device)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+    Ok(())
+}
+
+test_device!(
+    affine_matmul,
+    affine_matmul_cpu,
+    affine_matmul_gpu,
+    affine_matmul_metal,
+    affine_matmul_vulkan
+);
+
+fn kv_cache_append_rows(device: &Device) -> Result<()> {
+    let k = Tensor::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let v = Tensor::new(&[[5f32, 6.], [7., 8.]], device)?;
+    let dst_k = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    let dst_v = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    k.kv_cache_append_rows(&v, &dst_k, &dst_v, 1)?;
+    let expected_k = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    let expected_v = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    expected_k.slice_set(&k.unsqueeze(1)?, 1, 1)?;
+    expected_v.slice_set(&v.unsqueeze(1)?, 1, 1)?;
+    assert_eq!(dst_k.to_vec3::<f32>()?, expected_k.to_vec3::<f32>()?);
+    assert_eq!(dst_v.to_vec3::<f32>()?, expected_v.to_vec3::<f32>()?);
+
+    // The source rows may be non-contiguous views.
+    let k_full = Tensor::new(&[[1f32, 2., 9.], [3., 4., 9.]], device)?;
+    let v_full = Tensor::new(&[[5f32, 6., 9.], [7., 8., 9.]], device)?;
+    let k = k_full.narrow(1, 0, 2)?;
+    let v = v_full.narrow(1, 0, 2)?;
+    let dst_k = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    let dst_v = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    k.kv_cache_append_rows(&v, &dst_k, &dst_v, 2)?;
+    let expected_k = k.unsqueeze(1)?.contiguous()?.to_vec3::<f32>()?;
+    let expected_v = v.unsqueeze(1)?.contiguous()?.to_vec3::<f32>()?;
+    assert_eq!(
+        dst_k.narrow(1, 2, 1)?.contiguous()?.to_vec3::<f32>()?,
+        expected_k
+    );
+    assert_eq!(
+        dst_v.narrow(1, 2, 1)?.contiguous()?.to_vec3::<f32>()?,
+        expected_v
+    );
+    Ok(())
+}
+
+test_device!(
+    kv_cache_append_rows,
+    kv_cache_append_rows_cpu,
+    kv_cache_append_rows_gpu,
+    kv_cache_append_rows_metal,
+    kv_cache_append_rows_vulkan
+);

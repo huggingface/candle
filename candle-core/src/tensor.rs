@@ -5,7 +5,7 @@ use crate::op::{BackpropOp, BinaryOp, CmpOp, Op, ReduceOp, UnaryOp};
 use crate::scalar::TensorOrScalar;
 use crate::shape::{Dim, Dims, ShapeWithOneHole};
 use crate::storage::{StorageMutRef, StorageRef};
-use crate::{bail, storage::Storage, DType, Device, Error, Layout, Result, Shape};
+use crate::{bail, storage::Storage, DType, Device, Error, Layout, Result, Shape, D};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -678,6 +678,7 @@ impl Tensor {
             Storage::Cpu(cpu_storage) => from_cpu_storage(cpu_storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Vulkan(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -1458,6 +1459,272 @@ impl Tensor {
         self.sqr().and_then(|x| x.sum_all()).and_then(|x| x.sqrt())
     }
 
+    // RMSNorm over the last dimension, computed with the same dtype
+    // promotion as candle-nn's rms_norm_slow.
+    fn rms_norm_last_dim(&self, alpha: &Self, eps: f32) -> Result<Self> {
+        let x_dtype = self.dtype();
+        let internal_dtype = match x_dtype {
+            DType::F16 | DType::BF16 => DType::F32,
+            d => d,
+        };
+        let x = self.to_dtype(internal_dtype)?;
+        let norm_x = x.sqr()?.mean_keepdim(D::Minus1)?;
+        let inv = (norm_x + eps as f64)?.sqrt()?.recip()?;
+        let x_normed = x.broadcast_mul(&inv)?;
+        x_normed.to_dtype(x_dtype)?.broadcast_mul(alpha)
+    }
+
+    /// Fused add + RMSNorm over the last dimension.
+    ///
+    /// Returns `(residual, norm)` where `residual = self + h` and
+    /// `norm = RMSNorm(residual) * alpha`. Backends may override this
+    /// with a fused kernel; the default is the composed implementation.
+    pub fn fused_add_rms_norm(&self, h: &Self, alpha: &Self, eps: f32) -> Result<(Self, Self)> {
+        if self.dims() != h.dims() {
+            bail!(
+                "fused_add_rms_norm: shape mismatch: self {:?}, h {:?}",
+                self.dims(),
+                h.dims()
+            );
+        }
+        if self.device().is_vulkan() && self.dtype() == DType::F32 {
+            let shape = self.shape().clone();
+            let (xs, xl) = self.storage_and_layout();
+            let (hs, hl) = h.storage_and_layout();
+            let (as_, al) = alpha.storage_and_layout();
+            let (residual, norm) = match (&*xs, &*hs, &*as_) {
+                (Storage::Vulkan(xv), Storage::Vulkan(hv), Storage::Vulkan(av)) => {
+                    xv.fused_add_rms_norm(xl, hv, hl, av, al, eps as f64)?
+                }
+                _ => bail!("fused_add_rms_norm: requires f32 Vulkan tensors"),
+            };
+            let residual_t = from_storage(
+                Storage::Vulkan(residual),
+                shape.clone(),
+                BackpropOp::none(),
+                false,
+            );
+            let norm_t = from_storage(Storage::Vulkan(norm), shape, BackpropOp::none(), false);
+            return Ok((residual_t, norm_t));
+        }
+        let residual = self.add(h)?;
+        let norm = residual.rms_norm_last_dim(alpha, eps)?;
+        Ok((residual, norm))
+    }
+
+    /// Fused RMSNorm + residual add over the last dimension.
+    ///
+    /// Returns `self + RMSNorm(h) * alpha`. Backends may override this
+    /// with a fused kernel; the default is the composed implementation.
+    pub fn fused_post_norm_add(&self, h: &Self, alpha: &Self, eps: f32) -> Result<Self> {
+        if self.dims() != h.dims() {
+            bail!(
+                "fused_post_norm_add: shape mismatch: self {:?}, h {:?}",
+                self.dims(),
+                h.dims()
+            );
+        }
+        if self.device().is_vulkan() && self.dtype() == DType::F32 {
+            let shape = self.shape().clone();
+            let (xs, xl) = self.storage_and_layout();
+            let (hs, hl) = h.storage_and_layout();
+            let (as_, al) = alpha.storage_and_layout();
+            let out = match (&*xs, &*hs, &*as_) {
+                (Storage::Vulkan(xv), Storage::Vulkan(hv), Storage::Vulkan(av)) => {
+                    xv.fused_post_norm_add(xl, hv, hl, av, al, eps as f64)?
+                }
+                _ => bail!("fused_post_norm_add: requires f32 Vulkan tensors"),
+            };
+            return Ok(from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            ));
+        }
+        let norm = h.rms_norm_last_dim(alpha, eps)?;
+        self.add(&norm)
+    }
+
+    /// Fused single-query decode attention.
+    ///
+    /// `self` is the query `(num_heads, head_dim)`, `k`/`v` are the
+    /// `(num_kv_heads, kv_len, head_dim)` cache views (contiguous rows;
+    /// `strides (kv_stride, head_dim, 1)` are accepted), and `scale` is
+    /// applied to the attention scores. Query head `h` attends to KV head
+    /// `h * num_kv_heads / num_heads`, matching `repeat_kv`. The default
+    /// implementation materializes the `(num_heads, 1, kv_len)` score
+    /// matrix; it is a correctness-oriented fallback rather than a
+    /// flash-attention replacement.
+    pub fn fused_decode_attention(
+        &self,
+        k: &Self,
+        v: &Self,
+        scale: f32,
+        num_kv_heads: usize,
+    ) -> Result<Self> {
+        let (num_heads, head_dim) = self.dims2()?;
+        let (k_heads, kv_len, k_dim) = k.dims3()?;
+        let (v_heads, v_len, v_dim) = v.dims3()?;
+        if k_dim != head_dim
+            || v_dim != head_dim
+            || v_len != kv_len
+            || v_heads != k_heads
+            || k_heads != num_kv_heads
+        {
+            bail!(
+                "fused_decode_attention: shape mismatch: q {:?}, k {:?}, v {:?}",
+                self.dims(),
+                k.dims(),
+                v.dims()
+            );
+        }
+        if num_heads == 0 || num_kv_heads == 0 {
+            bail!("fused_decode_attention: num_heads and num_kv_heads must be non-zero");
+        }
+        if kv_len == 0 {
+            return Self::zeros((num_heads, head_dim), self.dtype(), self.device());
+        }
+        if self.device().is_vulkan()
+            && self.dtype() == DType::F32
+            && k.dtype() == DType::F16
+            && v.dtype() == DType::F16
+        {
+            let (qs, ql) = self.storage_and_layout();
+            let (ks, kl) = k.storage_and_layout();
+            let (vs, vl) = v.storage_and_layout();
+            if let (Storage::Vulkan(qv), Storage::Vulkan(kv), Storage::Vulkan(vv)) =
+                (&*qs, &*ks, &*vs)
+            {
+                let k_strides = kl.stride();
+                let v_strides = vl.stride();
+                let kv_stride = *k_strides.first().unwrap_or(&0);
+                if k_strides.len() != 3
+                    || v_strides.len() != 3
+                    || k_strides[2] != 1
+                    || v_strides[2] != 1
+                    || k_strides[1] != head_dim
+                    || v_strides[1] != head_dim
+                    || v_strides[0] != kv_stride
+                    || kv_stride < kv_len * head_dim
+                {
+                    bail!(
+                        "fused_decode_attention: k/v must have contiguous rows \
+                         (strides (kv_stride, head_dim, 1)): k strides {k_strides:?}, \
+                         v strides {v_strides:?}"
+                    );
+                }
+                if head_dim > 512 {
+                    bail!("fused_decode_attention: head_dim {head_dim} exceeds the kernel limit of 512");
+                }
+                let out = qv.fused_decode_attention(
+                    ql,
+                    kv,
+                    kl,
+                    vv,
+                    vl,
+                    scale,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_len,
+                    kv_stride,
+                )?;
+                return Ok(from_storage(
+                    Storage::Vulkan(out),
+                    (num_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                ));
+            }
+        }
+        // Materialize the cache views (they may be strided) and expand the
+        // KV heads to the query heads using the repeat_kv mapping. Flatten
+        // to 2D for index_select: the Vulkan backend only supports 2D
+        // sources there.
+        let k = k.contiguous()?;
+        let v = v.contiguous()?;
+        let kv_head_ids: Vec<u32> = (0..num_heads)
+            .map(|h| (h * num_kv_heads / num_heads) as u32)
+            .collect();
+        let kv_head_ids = Self::new(kv_head_ids, k.device())?;
+        let k = k
+            .reshape((num_kv_heads, kv_len * head_dim))?
+            .index_select(&kv_head_ids, 0)?
+            .reshape((num_heads, kv_len, head_dim))?;
+        let v = v
+            .reshape((num_kv_heads, kv_len * head_dim))?
+            .index_select(&kv_head_ids, 0)?
+            .reshape((num_heads, kv_len, head_dim))?;
+        let q = self.unsqueeze(1)?;
+        let scores = q.matmul(&k.transpose(1, 2)?)?;
+        let scores = (scale as f64 * scores)?;
+        let max = scores.max_keepdim(D::Minus1)?;
+        let exp = scores.broadcast_sub(&max)?.exp()?;
+        let sum = exp.sum_keepdim(D::Minus1)?;
+        let probs = exp.broadcast_div(&sum)?;
+        probs.matmul(&v)?.reshape((num_heads, head_dim))
+    }
+
+    /// Append rows to a pre-allocated key/value cache.
+    ///
+    /// `self` and `v` are the `(num_kv_heads, head_dim)` key/value rows,
+    /// and `dst_k`/`dst_v` are the `(num_kv_heads, max_len, head_dim)`
+    /// caches. Row `row` of both caches is overwritten.
+    pub fn kv_cache_append_rows(
+        &self,
+        v: &Self,
+        dst_k: &Self,
+        dst_v: &Self,
+        row: usize,
+    ) -> Result<()> {
+        let (n_heads, head_dim) = self.dims2()?;
+        let (v_heads, v_dim) = v.dims2()?;
+        let (dk_heads, max_len, dk_dim) = dst_k.dims3()?;
+        let (dv_heads, dv_len, dv_dim) = dst_v.dims3()?;
+        if v_heads != n_heads
+            || v_dim != head_dim
+            || dk_heads != n_heads
+            || dk_dim != head_dim
+            || dv_heads != n_heads
+            || dv_dim != head_dim
+            || dv_len != max_len
+        {
+            bail!(
+                "kv_cache_append_rows: shape mismatch: k {:?}, v {:?}, dst_k {:?}, dst_v {:?}",
+                self.dims(),
+                v.dims(),
+                dst_k.dims(),
+                dst_v.dims()
+            );
+        }
+        if row >= max_len {
+            bail!("kv_cache_append_rows: row {row} out of range for cache length {max_len}");
+        }
+        {
+            let (ks, kl) = self.storage_and_layout();
+            let (vs, vl) = v.storage_and_layout();
+            let (dks, dkl) = dst_k.storage_and_layout();
+            let (dvs, dvl) = dst_v.storage_and_layout();
+            if dst_k.dtype() == DType::F16 && dst_v.dtype() == DType::F16 {
+                if let (
+                    Storage::Vulkan(kx),
+                    Storage::Vulkan(vx),
+                    Storage::Vulkan(kdx),
+                    Storage::Vulkan(vdx),
+                ) = (&*ks, &*vs, &*dks, &*dvs)
+                {
+                    return kx.kv_cache_append_rows(kl, vx, vl, kdx, dkl, vdx, dvl, row);
+                }
+            }
+        }
+        let src_k = self.unsqueeze(1)?.contiguous()?;
+        let src_v = v.unsqueeze(1)?.contiguous()?;
+        dst_k.slice_set(&src_k, 1, row)?;
+        dst_v.slice_set(&src_v, 1, row)?;
+        Ok(())
+    }
+
     /// Performs strict matrix-vector multiplication (`[m, n] * [n] = [m]`).
     ///
     /// - If `self` is a matrix (`[m, n]`) and `rhs` is a vector (`[n]`), returns a vector (`[m]`).
@@ -1547,6 +1814,91 @@ impl Tensor {
             rhs.layout(),
         )?;
         let op = BackpropOp::new2(self, rhs, Op::Matmul);
+        Ok(from_storage(storage, c_shape, op, false))
+    }
+
+    /// Returns the affine matrix product `self @ rhs + bias`.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - A tensor with dimensions `m, k` or `b, m, k`.
+    /// * `rhs` - A tensor with dimensions `k, n` or `b, k, n` (the batch
+    ///   dimension, when present, must match `self`'s).
+    /// * `bias` - A 1D tensor with `n` elements, added to every row of the
+    ///   product.
+    ///
+    /// The resulting tensor has dimensions `m, n` or `b, m, n`. Backends
+    /// with a fused kernel compute the product and the bias addition in a
+    /// single dispatch; otherwise this is the `matmul` followed by the
+    /// broadcast add.
+    pub fn affine_matmul(&self, rhs: &Self, bias: &Self) -> Result<Self> {
+        let a_dims = self.dims();
+        let b_dims = rhs.dims();
+        let bias_dims = bias.dims();
+        let (m, k, n, bsz) = match (a_dims.len(), b_dims.len()) {
+            (2, 2) => (a_dims[0], a_dims[1], b_dims[1], 1),
+            (3, 2) => (a_dims[1], a_dims[2], b_dims[1], a_dims[0]),
+            (3, 3) if a_dims[0] == b_dims[0] => (a_dims[1], a_dims[2], b_dims[2], a_dims[0]),
+            _ => {
+                return Err(Error::ShapeMismatchBinaryOp {
+                    lhs: self.shape().clone(),
+                    rhs: rhs.shape().clone(),
+                    op: "affine_matmul",
+                }
+                .bt())
+            }
+        };
+        if b_dims[b_dims.len() - 2] != k || bias_dims.len() != 1 || bias_dims[0] != n {
+            return Err(Error::ShapeMismatchBinaryOp {
+                lhs: self.shape().clone(),
+                rhs: rhs.shape().clone(),
+                op: "affine_matmul",
+            }
+            .bt());
+        }
+        let c_shape = if a_dims.len() == 2 {
+            Shape::from((m, n))
+        } else {
+            Shape::from((a_dims[0], m, n))
+        };
+        let op = BackpropOp::new3(self, rhs, bias, Op::AffineMatmul);
+        if c_shape.elem_count() == 0 {
+            let lhs_storage = self.storage();
+            let rhs_storage = rhs.storage();
+            let bias_storage = bias.storage();
+            lhs_storage.same_device(&rhs_storage, "affine_matmul")?;
+            lhs_storage.same_dtype(&rhs_storage, "affine_matmul")?;
+            lhs_storage.same_device(&bias_storage, "affine_matmul")?;
+            lhs_storage.same_dtype(&bias_storage, "affine_matmul")?;
+            let storage = self.device().zeros(&c_shape, self.dtype())?;
+            return Ok(from_storage(storage, c_shape, op, false));
+        }
+        if k == 0 {
+            // matmul with a zero-sized reduction dimension is the zero
+            // tensor; only the broadcast bias contributes.
+            let zeros = self.device().zeros(&c_shape, self.dtype())?;
+            let out_l = Layout::contiguous(c_shape.clone());
+            let bias_l = bias.layout().broadcast_as(c_shape.clone())?;
+            let storage = zeros.binary_impl::<crate::op::Add>(&bias.storage(), &out_l, &bias_l)?;
+            return Ok(from_storage(storage, c_shape, op, false));
+        }
+        let rhs_broadcast;
+        let rhs = if b_dims.len() == 2 && bsz > 1 {
+            // A rank-2 rhs is shared across the batch; materialize the
+            // broadcast so backend storage calls see a rank-3 rhs.
+            rhs_broadcast = rhs.broadcast_left(bsz)?;
+            &rhs_broadcast
+        } else {
+            rhs
+        };
+        let storage = self.storage().affine_matmul(
+            &rhs.storage(),
+            &bias.storage(),
+            (bsz, m, n, k),
+            self.layout(),
+            rhs.layout(),
+            bias.layout(),
+        )?;
         Ok(from_storage(storage, c_shape, op, false))
     }
 
@@ -1982,6 +2334,7 @@ impl Tensor {
             Storage::Cpu(storage) => from_cpu_storage(storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Vulkan(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -2013,6 +2366,7 @@ impl Tensor {
             Storage::Cpu(storage) => from_cpu_storage(storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Vulkan(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -2054,6 +2408,7 @@ impl Tensor {
             Storage::Cpu(storage) => from_cpu_storage(storage),
             Storage::Cuda(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
             Storage::Metal(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
+            Storage::Vulkan(storage) => from_cpu_storage(&storage.to_cpu_storage()?),
         }
     }
 
@@ -2410,8 +2765,12 @@ impl Tensor {
                 (Storage::Cpu(storage), Device::Metal(metal)) => {
                     Storage::Metal(metal.storage_from_cpu_storage(storage)?)
                 }
+                (Storage::Cpu(storage), Device::Vulkan(metal)) => {
+                    Storage::Vulkan(metal.storage_from_cpu_storage(storage)?)
+                }
                 (Storage::Cuda(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
                 (Storage::Metal(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
+                (Storage::Vulkan(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
                 (Storage::Cuda(storage), Device::Cuda(cuda)) => {
                     // can't clone storage if it's the same device because of the underlying device ptr
                     let dst_storage = storage.transfer_to_device(cuda)?;

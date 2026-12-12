@@ -5,6 +5,7 @@ extern crate intel_mkl_src;
 extern crate accelerate_src;
 
 use candle::{test_device, test_utils::to_vec3_round, Device, IndexOp, Result, Tensor};
+use candle_nn::Module;
 
 fn softmax(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
@@ -365,18 +366,244 @@ fn sigmoid(device: &Device) -> Result<()> {
     Ok(())
 }
 
-test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
-test_device!(rope, rope_cpu, rope_gpu, rope_metal);
-test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
-test_device!(softmax, softmax_cpu, softmax_gpu, softmax_metal);
-test_device!(rms_norm, rms_norm_cpu, rms_norm_gpu, rms_norm_metal);
-test_device!(rms_norml, rms_norml_cpu, rms_norml_gpu, rms_norml_metal);
+test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal, ropei_vulkan);
+test_device!(rope, rope_cpu, rope_gpu, rope_metal, rope_vulkan);
+test_device!(
+    rope_thd,
+    rope_thd_cpu,
+    rope_thd_gpu,
+    rope_thd_metal,
+    rope_thd_vulkan
+);
+test_device!(
+    softmax,
+    softmax_cpu,
+    softmax_gpu,
+    softmax_metal,
+    softmax_vulkan
+);
+test_device!(
+    rms_norm,
+    rms_norm_cpu,
+    rms_norm_gpu,
+    rms_norm_metal,
+    rms_norm_vulkan
+);
+test_device!(
+    rms_norml,
+    rms_norml_cpu,
+    rms_norml_gpu,
+    rms_norml_metal,
+    rms_norml_vulkan
+);
 test_device!(
     rms_norm_large_magnitude,
     rms_norm_large_magnitude_cpu,
     rms_norm_large_magnitude_gpu,
-    rms_norm_large_magnitude_metal
+    rms_norm_large_magnitude_metal,
+    rms_norm_large_magnitude_vulkan
 );
-test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
-test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
-test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
+test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal, ln_vulkan);
+test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal, lnl_vulkan);
+test_device!(
+    sigmoid,
+    sigmoid_cpu,
+    sigmoid_gpu,
+    sigmoid_metal,
+    sigmoid_vulkan
+);
+
+fn assert_tensor_close(a: &Tensor, b: &Tensor, tol: f32) -> Result<()> {
+    let a = a
+        .to_dtype(candle::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let b = b
+        .to_dtype(candle::DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    assert_eq!(a.len(), b.len());
+    let max_diff = a
+        .iter()
+        .zip(b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(max_diff < tol, "max difference {max_diff}");
+    Ok(())
+}
+
+fn fused_add_rms_norm(device: &Device) -> Result<()> {
+    let x = Tensor::new(
+        &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]],
+        device,
+    )?;
+    let h = Tensor::new(
+        &[
+            [[1f32, 0., -1.], [2., 1., 0.]],
+            [[0.5, -1., 2.], [1., 2., -0.5]],
+        ],
+        device,
+    )?;
+    let alpha = Tensor::new(&[1f32, 2., 3.], device)?;
+    let (residual, norm) = x.fused_add_rms_norm(&h, &alpha, 1e-5)?;
+    let expected_residual = (&x + &h)?;
+    let expected_norm = candle_nn::ops::rms_norm(&expected_residual, &alpha, 1e-5)?;
+    assert_tensor_close(&residual, &expected_residual, 1e-6)?;
+    assert_tensor_close(&norm, &expected_norm, 1e-5)?;
+    Ok(())
+}
+
+test_device!(
+    fused_add_rms_norm,
+    fused_add_rms_norm_cpu,
+    fused_add_rms_norm_gpu,
+    fused_add_rms_norm_metal,
+    fused_add_rms_norm_vulkan
+);
+
+fn fused_post_norm_add(device: &Device) -> Result<()> {
+    let x = Tensor::new(
+        &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]],
+        device,
+    )?;
+    let h = Tensor::new(
+        &[
+            [[1f32, 0., -1.], [2., 1., 0.]],
+            [[0.5, -1., 2.], [1., 2., -0.5]],
+        ],
+        device,
+    )?;
+    let alpha = Tensor::new(&[1f32, 2., 3.], device)?;
+    let actual = x.fused_post_norm_add(&h, &alpha, 1e-5)?;
+    let expected = (&x + candle_nn::ops::rms_norm(&h, &alpha, 1e-5)?)?;
+    assert_tensor_close(&actual, &expected, 1e-5)?;
+    Ok(())
+}
+
+test_device!(
+    fused_post_norm_add,
+    fused_post_norm_add_cpu,
+    fused_post_norm_add_gpu,
+    fused_post_norm_add_metal,
+    fused_post_norm_add_vulkan
+);
+
+fn naive_gqa(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    num_kv_heads: usize,
+) -> Result<Tensor> {
+    let (num_heads, _) = q.dims2()?;
+    let mut outs = Vec::with_capacity(num_heads);
+    for h in 0..num_heads {
+        let kv = h * num_kv_heads / num_heads;
+        let qh = q.i(h)?;
+        let kh = k.i(kv)?;
+        let vh = v.i(kv)?;
+        let scores = (qh.unsqueeze(0)?.matmul(&kh.t()?)? * scale as f64)?.squeeze(0)?;
+        let probs = candle_nn::ops::softmax(&scores, 0)?;
+        outs.push(probs.unsqueeze(0)?.matmul(&vh)?.squeeze(0)?);
+    }
+    Tensor::stack(&outs, 0)
+}
+
+fn check_fused_decode_attention(
+    device: &Device,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    max_len: usize,
+) -> Result<()> {
+    let q_data: Vec<f32> = (0..num_heads * head_dim)
+        .map(|i| (i as f32 * 0.013).sin())
+        .collect();
+    let k_data: Vec<f32> = (0..num_kv_heads * max_len * head_dim)
+        .map(|i| (i as f32 * 0.007).cos())
+        .collect();
+    let v_data: Vec<f32> = (0..num_kv_heads * max_len * head_dim)
+        .map(|i| (i as f32 * 0.011).sin())
+        .collect();
+    let q = Tensor::from_vec(q_data, (num_heads, head_dim), device)?;
+    let k_cache = Tensor::from_vec(k_data, (num_kv_heads, max_len, head_dim), device)?;
+    let v_cache = Tensor::from_vec(v_data, (num_kv_heads, max_len, head_dim), device)?;
+    let k = k_cache.narrow(1, 0, kv_len)?;
+    let v = v_cache.narrow(1, 0, kv_len)?;
+    let scale = 1. / (head_dim as f32).sqrt();
+    let actual = q.fused_decode_attention(&k, &v, scale, num_kv_heads)?;
+    let expected = naive_gqa(&q, &k, &v, scale, num_kv_heads)?;
+    assert_tensor_close(&actual, &expected, 1e-5)?;
+    Ok(())
+}
+
+fn fused_decode_attention(device: &Device) -> Result<()> {
+    // Strided cache view, contiguous cache, and a non-divisible GQA ratio.
+    check_fused_decode_attention(device, 4, 2, 8, 5, 16)?;
+    check_fused_decode_attention(device, 4, 2, 8, 16, 16)?;
+    check_fused_decode_attention(device, 6, 4, 8, 7, 16)?;
+    Ok(())
+}
+
+test_device!(
+    fused_decode_attention,
+    fused_decode_attention_cpu,
+    fused_decode_attention_gpu,
+    fused_decode_attention_metal,
+    fused_decode_attention_vulkan
+);
+
+fn linear_fused_biases(device: &Device) -> Result<()> {
+    let weight = Tensor::new(
+        &[
+            [0.1f32, 0.2, 0.3, 0.4],
+            [0.5, 0.6, 0.7, 0.8],
+            [-0.1, -0.2, -0.3, -0.4],
+        ],
+        device,
+    )?;
+    let x = Tensor::new(&[[1f32, 2., 3., 4.], [5., 6., 7., 8.]], device)?;
+
+    // Rank-1 bias uses the affine path.
+    let bias = Tensor::new(&[0.1f32, 0.2, 0.3], device)?;
+    let linear = candle_nn::Linear::new(weight.clone(), Some(bias.clone()));
+    let actual = linear.forward(&x)?;
+    let expected = x.matmul(&weight.t()?)?.broadcast_add(&bias)?;
+    assert_tensor_close(&actual, &expected, 1e-6)?;
+
+    let x3 = Tensor::new(
+        &[
+            [[1f32, 2., 3., 4.], [5., 6., 7., 8.]],
+            [[1., 0., -1., 2.], [3., -2., 1., 0.]],
+        ],
+        device,
+    )?;
+    let actual = linear.forward(&x3)?;
+    let expected = x3
+        .matmul(&weight.broadcast_left(2)?.t()?)?
+        .broadcast_add(&bias)?;
+    assert_tensor_close(&actual, &expected, 1e-6)?;
+
+    // Scalar and broadcast biases keep the matmul + broadcast_add path.
+    let scalar = Tensor::new(0.5f32, device)?;
+    let linear = candle_nn::Linear::new(weight.clone(), Some(scalar.clone()));
+    let actual = linear.forward(&x)?;
+    let expected = x.matmul(&weight.t()?)?.broadcast_add(&scalar)?;
+    assert_tensor_close(&actual, &expected, 1e-6)?;
+
+    let broadcast_bias = Tensor::new(&[[0.1f32], [0.2]], device)?;
+    let linear = candle_nn::Linear::new(weight.clone(), Some(broadcast_bias.clone()));
+    let actual = linear.forward(&x)?;
+    let expected = x.matmul(&weight.t()?)?.broadcast_add(&broadcast_bias)?;
+    assert_tensor_close(&actual, &expected, 1e-6)?;
+    Ok(())
+}
+
+test_device!(
+    linear_fused_biases,
+    linear_fused_biases_cpu,
+    linear_fused_biases_gpu,
+    linear_fused_biases_metal,
+    linear_fused_biases_vulkan
+);
