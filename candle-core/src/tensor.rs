@@ -1071,9 +1071,16 @@ impl Tensor {
     /// Returns the unbiased variance over the selected dimension.
     pub fn var_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
         let dim = dim.to_index(self.shape(), "var")?;
+        let n = self.dim(dim)?;
+        if n == 0 {
+            bail!(
+                "var: cannot compute the variance over empty dim {dim} of shape {:?}",
+                self.shape()
+            )
+        }
         let mean = self.mean_keepdim(dim)?;
         let squares = self.broadcast_sub(&mean)?.sqr()?;
-        squares.sum_impl(dim, true)? / (self.dim(dim)? - 1) as f64
+        squares.sum_impl(dim, true)? / (n - 1) as f64
     }
 
     /// Returns the unbiased variance over the selected dimension.
