@@ -275,6 +275,9 @@ impl Tensor {
             None => crate::bail!("empty last-dim in arg-sort"),
             Some(last_dim) => *last_dim,
         };
+        if self.elem_count() == 0 {
+            return Tensor::zeros(self.shape(), crate::DType::U32, self.device());
+        }
         // No need for a backward pass for arg sort.
         self.apply_op1_no_bwd(&ArgSort { asc, last_dim })
     }
