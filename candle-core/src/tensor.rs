@@ -2982,6 +2982,9 @@ impl Tensor {
         } else {
             sizes[dim]
         };
+        if step == 0 {
+            bail!("unfold: step must be greater than 0")
+        }
         if size > max_len {
             bail!(
                 "unsqueeze: maximum size for tensor at dimension {dim} is {max_len} but size is {size}"

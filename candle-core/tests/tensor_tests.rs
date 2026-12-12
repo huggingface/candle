@@ -2285,3 +2285,10 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+#[test]
+fn unfold_zero_step_returns_err() -> Result<()> {
+    let t = Tensor::arange(0f32, 6.0, &Device::Cpu)?;
+    assert!(t.unfold(0, 2, 0).is_err());
+    Ok(())
+}
