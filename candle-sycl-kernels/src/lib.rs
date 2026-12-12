@@ -138,6 +138,21 @@ fn check(status: c_int, what: &str) -> Result<()> {
     }
 }
 
+/// [`check`] for a kernel launch. With `CANDLE_SYCL_SYNC=1` it also waits for
+/// the kernel to finish: slower, but no GPU job ever holds more than one kernel,
+/// and a device fault is reported at the kernel that hit it. An opt-in for
+/// drivers that fail under deep queues (Intel xe on Arc B70 faults in its own
+/// copy-engine queue around large allocate/free bursts).
+fn check_q(q: &Queue, status: c_int, what: &str) -> Result<()> {
+    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    check(status, what)?;
+    if *SYNC.get_or_init(|| std::env::var_os("CANDLE_SYCL_SYNC").is_some_and(|v| v != "0")) {
+        q.synchronize()
+            .map_err(|e| SyclError(format!("{what}: {}", e.0)))?;
+    }
+    Ok(())
+}
+
 /// Row/strided layout passed to elementwise kernels. `dense()` is the common
 /// contiguous, zero-offset case.
 #[repr(C)]
@@ -198,6 +213,10 @@ pub struct Queue {
     /// Buffers the pool declined, waiting to be freed behind a synchronize.
     /// See [`Queue::defer_free`].
     pending_free: std::sync::Mutex<PendingFree>,
+    /// While a graph is recorded ([`Queue::begin_capture`]): the buffers
+    /// freed meanwhile, which the graph keeps (see [`Graph`]).
+    captured_frees: std::sync::Mutex<Option<Vec<(*mut c_void, usize)>>>,
+    capturing: std::sync::atomic::AtomicBool,
 }
 
 /// Declined buffers awaiting their batched free, and how many bytes they hold.
@@ -246,7 +265,82 @@ impl Queue {
             raw,
             pool: std::sync::Mutex::new(Pool::default()),
             pending_free: std::sync::Mutex::new(PendingFree::default()),
+            captured_frees: std::sync::Mutex::new(None),
+            capturing: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Start recording what is submitted to this queue into a [`Graph`], up
+    /// to [`Queue::end_capture`]. Nothing recorded runs until the graph is
+    /// launched, and anything that needs the device's results meanwhile
+    /// (a download, [`Queue::synchronize`]) fails. Buffers freed while
+    /// recording are kept by the graph, whose kernels hold their addresses,
+    /// and uploads are staged in host buffers it keeps: what the host held at
+    /// capture is what every launch copies.
+    pub fn begin_capture(&self) -> Result<()> {
+        self.synchronize()?;
+        *self.captured_frees.lock().unwrap() = Some(Vec::new());
+        self.capturing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = unsafe { candle_sycl_capture_begin(self.raw) };
+        if status != 0 {
+            self.capturing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            *self.captured_frees.lock().unwrap() = None;
+        }
+        check(status, "capture_begin")
+    }
+
+    /// Stop recording. With `finalize`, the graph to launch; without (the
+    /// recording is abandoned, e.g. after an error), `Ok(None)`.
+    pub fn end_capture(self: &Arc<Self>, finalize: bool) -> Result<Option<Graph>> {
+        let raw = unsafe { candle_sycl_capture_end(self.raw, c_int::from(finalize)) };
+        self.capturing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let held = self
+            .captured_frees
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_default();
+        if raw.is_null() {
+            // Nothing recorded ran: the buffers are as free as any dropped one.
+            for (ptr, len) in held {
+                self.release(ptr, len);
+            }
+            return if finalize {
+                Err(SyclError(
+                    "finalizing the recorded SYCL graph failed".into(),
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        Ok(Some(Graph {
+            raw,
+            held,
+            queue: self.clone(),
+        }))
+    }
+
+    /// A timestamp marker at this point of the queue (see [`Marker`]);
+    /// `None` while a graph is recorded.
+    pub fn marker(&self) -> Option<Marker> {
+        let raw = unsafe { candle_sycl_marker(self.raw) };
+        (!raw.is_null()).then_some(Marker { raw })
+    }
+
+    /// Return a dropped buffer to the pool, or free it once the device is done.
+    fn release(&self, ptr: *mut c_void, len: usize) {
+        if self.capturing.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(held) = self.captured_frees.lock().unwrap().as_mut() {
+                held.push((ptr, len));
+                return;
+            }
+        }
+        if !self.pool_give(len, ptr) {
+            self.defer_free(ptr, len);
+        }
     }
 
     fn pool_take(&self, len: usize) -> Option<*mut c_void> {
@@ -277,18 +371,28 @@ impl Queue {
     ///
     /// `sycl::free` does not wait for work already submitted to the queue, so
     /// freeing a buffer whose kernels are merely enqueued is a use-after-free.
-    /// Batch the frees and pay one synchronize per [`PENDING_FREE_FLUSH`]
-    /// buffers or [`PENDING_FREE_MAX_BYTES`], whichever comes first.
+    /// Frees are batched per [`PENDING_FREE_FLUSH`] buffers or
+    /// [`PENDING_FREE_MAX_BYTES`]. A count flush (the steady state of decode,
+    /// where caches grow by a few bytes per token) frees behind a queued
+    /// barrier without waiting; a byte flush (a prefill releasing large
+    /// temporaries) synchronizes, so the memory is back before the next
+    /// allocation.
     fn defer_free(&self, ptr: *mut c_void, len: usize) {
-        let batch = {
+        let (batch, by_bytes) = {
             let mut pending = self.pending_free.lock().unwrap();
             pending.ptrs.push(ptr);
             pending.bytes += len;
-            if pending.ptrs.len() < PENDING_FREE_FLUSH && pending.bytes < PENDING_FREE_MAX_BYTES {
+            let by_bytes = pending.bytes >= PENDING_FREE_MAX_BYTES;
+            if pending.ptrs.len() < PENDING_FREE_FLUSH && !by_bytes {
                 return;
             }
-            std::mem::take(&mut *pending).ptrs
+            (std::mem::take(&mut *pending).ptrs, by_bytes)
         };
+        if !by_bytes
+            && unsafe { candle_sycl_free_deferred(self.raw, batch.as_ptr(), batch.len()) } == 0
+        {
+            return;
+        }
         let _ = self.synchronize();
         for p in batch {
             unsafe { candle_sycl_free(self.raw, p) }
@@ -524,9 +628,69 @@ impl Drop for DeviceBuffer {
         }
         // Park the allocation in the queue's cache; if the cache declines it,
         // hand it to `defer_free` rather than freeing here — see that method.
-        if !self.queue.pool_give(self.len_bytes, self.ptr) {
-            self.queue.defer_free(self.ptr, self.len_bytes);
+        // While a graph is recorded the graph keeps it instead.
+        self.queue.release(self.ptr, self.len_bytes);
+    }
+}
+
+/// A recorded sequence of submissions ([`Queue::begin_capture`]), replayed
+/// with one [`Graph::launch`]: kernels, copies and fills with the arguments
+/// and addresses they had at capture. Dropping it synchronizes, then frees
+/// what it kept.
+pub struct Graph {
+    raw: *mut CandleSyclGraph,
+    held: Vec<(*mut c_void, usize)>,
+    queue: Arc<Queue>,
+}
+unsafe impl Send for Graph {}
+unsafe impl Sync for Graph {}
+
+impl Graph {
+    /// Enqueue one run of the graph, in order with other submissions.
+    pub fn launch(&self) -> Result<()> {
+        check(
+            unsafe { candle_sycl_graph_launch(self.queue.raw, self.raw) },
+            "graph_launch",
+        )
+    }
+}
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        let _ = self.queue.synchronize();
+        unsafe { candle_sycl_graph_free(self.queue.raw, self.raw) };
+        for (ptr, len) in std::mem::take(&mut self.held) {
+            self.queue.release(ptr, len);
         }
+    }
+}
+
+/// A point in a queue ([`Queue::marker`]): when the device had finished
+/// everything submitted before it. Read it once that has happened (after a
+/// synchronize); timestamps need a queue created with `CANDLE_SYCL_PROFILE=1`.
+pub struct Marker {
+    raw: *mut c_void,
+}
+unsafe impl Send for Marker {}
+unsafe impl Sync for Marker {}
+
+impl Marker {
+    /// Device time in nanoseconds, or `None` without profiling.
+    pub fn ns(&self) -> Option<u64> {
+        let ns = unsafe { candle_sycl_marker_ns(self.raw) };
+        (ns != 0).then_some(ns)
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        unsafe { candle_sycl_marker_free(self.raw) }
+    }
+}
+
+impl std::fmt::Debug for Graph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sycl::Graph({:p})", self.raw)
     }
 }
 
@@ -543,7 +707,8 @@ impl std::fmt::Debug for DeviceBuffer {
 // ---- kernel entry points --------------------------------------------------
 
 pub fn fill(q: &Queue, dt: SyclDType, dst: &DeviceBuffer, numel: usize, value: f64) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_fill(q.raw, dt as u32, dst.ptr, numel, value) },
         "fill",
     )
@@ -557,7 +722,8 @@ pub fn fill_strided(
     numel: usize,
     value: f64,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_fill_strided(q.raw, dt as u32, lin, dst.ptr, numel, value) },
         "fill_strided",
     )
@@ -574,7 +740,8 @@ pub fn affine(
     mul: f64,
     add: f64,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_affine(q.raw, dt as u32, lin, inp.ptr, out.ptr, numel, mul, add) },
         "affine",
     )
@@ -590,7 +757,8 @@ pub fn elu(
     numel: usize,
     alpha: f64,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_elu(q.raw, dt as u32, lin, inp.ptr, out.ptr, numel, alpha) },
         "elu",
     )
@@ -606,7 +774,8 @@ pub fn powf(
     numel: usize,
     exponent: f64,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_powf(q.raw, dt as u32, lin, inp.ptr, out.ptr, numel, exponent) },
         "powf",
     )
@@ -621,7 +790,8 @@ pub fn unary(
     out: &DeviceBuffer,
     numel: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_unary(q.raw, op as u32, dt as u32, lin, inp.ptr, out.ptr, numel) },
         "unary",
     )
@@ -639,7 +809,8 @@ pub fn binary(
     out: &DeviceBuffer,
     numel: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_binary(
                 q.raw, op as u32, dt as u32, lhs_l, lhs.ptr, rhs_l, rhs.ptr, out.ptr, numel,
@@ -658,7 +829,8 @@ pub fn cast(
     out: &DeviceBuffer,
     numel: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_cast(
                 q.raw,
@@ -684,7 +856,8 @@ pub fn copy_strided(
     dst_offset: usize,
     numel: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_copy_strided(q.raw, dt as u32, lin, inp.ptr, out.ptr, dst_offset, numel)
         },
@@ -705,7 +878,8 @@ pub fn copy2d(
     src_offset: usize,
     dst_offset: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_copy2d(
                 q.raw,
@@ -726,7 +900,7 @@ pub fn copy2d(
 
 #[allow(clippy::too_many_arguments)]
 pub fn reduce(
-    q: &Queue,
+    q: &Arc<Queue>,
     op: ReduceOp,
     dt: SyclDType,
     lin: &Layout,
@@ -735,15 +909,48 @@ pub fn reduce(
     out_el: usize,
     reduce_el: usize,
 ) -> Result<()> {
-    check(
+    // Few, long reductions (a sampler's argmax over the vocabulary) are split
+    // across work-groups, through a scratch of per-chunk partials (see
+    // `reduce.cpp`): one work-group per output would run a 250k-element
+    // argmax on a single core, ~0.65 ms on an Arc Pro B70 against ~10 us split.
+    let parts = if out_el <= REDUCE_SPLIT_MAX_OUT && reduce_el >= 2 * REDUCE_SPLIT_CHUNK {
+        (reduce_el / REDUCE_SPLIT_CHUNK).min(REDUCE_SPLIT_MAX_PARTS)
+    } else {
+        1
+    };
+    // Accumulators are at most 8 bytes wide, indices 4.
+    let scratch = if parts > 1 {
+        Some(DeviceBuffer::alloc(q, out_el * parts * 12)?)
+    } else {
+        None
+    };
+    let scratch_ptr = scratch.as_ref().map_or(std::ptr::null_mut(), |s| s.ptr);
+    check_q(
+        q,
         unsafe {
             candle_sycl_reduce(
-                q.raw, op as u32, dt as u32, lin, inp.ptr, out.ptr, out_el, reduce_el,
+                q.raw,
+                op as u32,
+                dt as u32,
+                lin,
+                inp.ptr,
+                out.ptr,
+                out_el,
+                reduce_el,
+                scratch_ptr,
+                parts,
             )
         },
         "reduce",
     )
 }
+
+/// Split a reduction only when it has at most this many outputs...
+const REDUCE_SPLIT_MAX_OUT: usize = 16;
+/// ...into chunks of about this many elements...
+const REDUCE_SPLIT_CHUNK: usize = 4096;
+/// ...and at most this many chunks per output.
+const REDUCE_SPLIT_MAX_PARTS: usize = 128;
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmp(
@@ -757,7 +964,8 @@ pub fn cmp(
     out: &DeviceBuffer,
     numel: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_cmp(
                 q.raw, op as u32, dt as u32, lhs_l, lhs.ptr, rhs_l, rhs.ptr, out.ptr, numel,
@@ -781,7 +989,8 @@ pub fn where_cond(
     out: &DeviceBuffer,
     numel: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_where(
                 q.raw,
@@ -815,7 +1024,8 @@ pub fn index_select(
     ids_dim: usize,
     right: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_index_select(
                 q.raw, dt as u32, idt as u32, lin, inp.ptr, ids.ptr, out.ptr, left, src_dim,
@@ -840,7 +1050,8 @@ pub fn gather(
     ids_dim: usize,
     right: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_gather(
                 q.raw, dt as u32, idt as u32, lin, inp.ptr, ids.ptr, out.ptr, left, src_dim,
@@ -865,7 +1076,8 @@ pub fn scatter(
     dst_dim: usize,
     right: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_scatter(
                 q.raw,
@@ -898,7 +1110,8 @@ pub fn index_add(
     dst_dim: usize,
     right: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_index_add(
                 q.raw, dt as u32, idt as u32, out.ptr, ids.ptr, src.ptr, left, ids_dim, dst_dim,
@@ -918,7 +1131,8 @@ pub fn argsort(
     nrows: usize,
     ncols: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_argsort(
                 q.raw,
@@ -946,7 +1160,8 @@ pub fn avg_pool2d(
     h_out: usize,
     w_out: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_avg_pool2d(
                 q.raw,
@@ -978,7 +1193,8 @@ pub fn max_pool2d(
     h_out: usize,
     w_out: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_max_pool2d(
                 q.raw,
@@ -1007,7 +1223,8 @@ pub fn upsample_nearest2d(
     dst_h: usize,
     dst_w: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_upsample_nearest2d(
                 q.raw,
@@ -1031,7 +1248,8 @@ pub fn upsample_nearest1d(
     src: &[i64; 7],
     dst_w: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_upsample_nearest1d(q.raw, dt as u32, inp.ptr, out.ptr, src.as_ptr(), dst_w)
         },
@@ -1052,7 +1270,8 @@ pub fn upsample_bilinear2d(
     scale_h: f64,
     scale_w: f64,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_upsample_bilinear2d(
                 q.raw,
@@ -1084,7 +1303,8 @@ pub fn im2col2d(
     dilation: usize,
     out: (usize, usize),
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_im2col2d(
                 q.raw,
@@ -1118,7 +1338,8 @@ pub fn im2col1d(
     dilation: usize,
     out_l: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_im2col1d(
                 q.raw,
@@ -1152,7 +1373,8 @@ pub fn conv_transpose2d(
     conv: (usize, usize, usize),
 ) -> Result<()> {
     let (b, c_in, c_out) = dims;
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_conv_transpose2d(
                 q.raw,
@@ -1194,7 +1416,8 @@ pub fn conv_transpose1d(
     conv: (usize, usize, usize),
 ) -> Result<()> {
     let (b, c_in, c_out) = dims;
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_conv_transpose1d(
                 q.raw,
@@ -1242,7 +1465,8 @@ pub fn mmvq(
         _ => 32,
     };
     let (tmp, ch) = mmvq_scratch(q, n, m, k / blk)?;
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_mmvq(
                 q.raw,
@@ -1264,6 +1488,7 @@ pub fn mmvq(
 /// Per-(row, chunk) partial-sum scratch for the mat-vec kernels. One weight
 /// block per work-item is fastest, so the chunk size `ch` only grows enough to
 /// keep the scratch bounded on very large `n * m * nblk` (a vocab head).
+
 fn mmvq_scratch(q: &Arc<Queue>, n: usize, m: usize, nblk: usize) -> Result<(DeviceBuffer, usize)> {
     const MAX_ITEMS: usize = 1 << 24;
     let ch = (n * m * nblk).div_ceil(MAX_ITEMS).max(1);
@@ -1292,12 +1517,44 @@ pub fn mmvq_q8(
         Some(b) if k.is_multiple_of(b) => b,
         _ => return Ok(false),
     };
+    // One row of 32-wide blocks (every decode linear on Q4_0 / Q8_0 weights):
+    // one launch (Q8_0, float activations) or two (Q4_0) instead of three,
+    // near memory bandwidth. Q8_0 then skips the activations' int8 rounding,
+    // and every row's partials are reduced across threads rather than in
+    // order, so it rounds differently from the batched path.
+    if m == 1 && blk == 32 {
+        // Q8_0 takes the one-launch float path, which needs no scratch.
+        let scratch_len = if dt == GgmlDType::Q8_0 { 1 } else { k + k / 8 };
+        let scratch = DeviceBuffer::alloc(q, scratch_len)?;
+        // `w` must be the whole `n x k` tensor: its Q8_0 scales follow all of
+        // its quants.
+        check_q(
+            q,
+            unsafe {
+                candle_sycl_mmvq_q8_one(
+                    q.raw,
+                    dt as u32,
+                    w.ptr,
+                    act.ptr,
+                    c_int::from(act_f16),
+                    out.ptr,
+                    c_int::from(out_f16),
+                    n,
+                    k,
+                    scratch.ptr,
+                )
+            },
+            "mmvq_q8_one",
+        )?;
+        return Ok(true);
+    }
     let nblk = m * (k / blk);
     let q8 = DeviceBuffer::alloc(q, m * k)?;
     let d8 = DeviceBuffer::alloc(q, nblk * 4)?;
     let s32 = DeviceBuffer::alloc(q, nblk * 8 * 4)?;
     let (tmp, ch) = mmvq_scratch(q, n, m, k / blk)?;
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_mmvq_q8(
                 q.raw,
@@ -1343,8 +1600,10 @@ pub fn get_rows(
     dst: &DeviceBuffer,
     n_ids: usize,
     row_blocks: usize,
+    table_rows: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_get_rows(
                 q.raw,
@@ -1354,6 +1613,7 @@ pub fn get_rows(
                 dst.ptr,
                 n_ids,
                 row_blocks,
+                table_rows,
             )
         },
         "get_rows",
@@ -1368,7 +1628,8 @@ pub fn dequantize(
     dst: &DeviceBuffer,
     n_blocks: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_dequantize(q.raw, dt as u32, src.ptr, dst.ptr, n_blocks) },
         "dequantize",
     )
@@ -1383,7 +1644,8 @@ pub fn dequantize_f16(
     dst: &DeviceBuffer,
     n_blocks: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_dequantize_f16(q.raw, dt as u32, src.ptr, dst.ptr, n_blocks) },
         "dequantize_f16",
     )
@@ -1398,7 +1660,8 @@ pub fn softmax_lastdim(
     rows: usize,
     d: usize,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe { candle_sycl_softmax_lastdim(q.raw, dt as u32, inp.ptr, out.ptr, rows, d) },
         "softmax_lastdim",
     )
@@ -1415,7 +1678,8 @@ pub fn rms_norm(
     d: usize,
     eps: f32,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_rms_norm(q.raw, dt as u32, inp.ptr, alpha.ptr, out.ptr, rows, d, eps)
         },
@@ -1436,7 +1700,8 @@ pub fn layer_norm(
     d: usize,
     eps: f32,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_layer_norm(
                 q.raw, dt as u32, inp.ptr, alpha.ptr, beta.ptr, out.ptr, rows, d, eps,
@@ -1462,7 +1727,8 @@ pub fn rope(
     d: usize,
     cos_batched: bool,
 ) -> Result<()> {
-    check(
+    check_q(
+        q,
         unsafe {
             candle_sycl_rope(
                 q.raw,
@@ -1531,8 +1797,8 @@ pub fn gemm(
     };
     let status = run();
     if status == 0 {
-        return Ok(());
+        return check_q(q, 0, "gemm");
     }
     q.drain_pool();
-    check(run(), "gemm")
+    check_q(q, run(), "gemm")
 }

@@ -22,6 +22,34 @@ struct BQ6K { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; f16 d; };
 struct BQ8K { float d; int8_t qs[256]; int16_t bsums[16]; };
 #pragma pack(pop)
 
+// Q8_0 is stored reordered on the device: the `n_blocks * 32` quants of all
+// blocks first, then their `n_blocks` f16 scales (`QSyclStorage` converts at
+// upload and back in `data()`). The quants are then 32-byte aligned, so they
+// load in wide, coalesced reads, where GGUF's 34-byte blocks leave them
+// 2-byte aligned. Every other type keeps GGUF's layout. `Blocks<Blk>` reads
+// block `i` of a tensor of `n_blocks` blocks either way.
+template <typename Blk> struct Blocks {
+  const Blk *b;
+  Blocks(const void *p, size_t) : b(static_cast<const Blk *>(p)) {}
+  const Blk &operator[](size_t i) const { return b[i]; }
+};
+template <> struct Blocks<BQ8_0> {
+  const int8_t *qs;
+  const f16 *d;
+  Blocks(const void *p, size_t n_blocks)
+      : qs(static_cast<const int8_t *>(p)),
+        d(reinterpret_cast<const f16 *>(static_cast<const int8_t *>(p) + n_blocks * 32)) {}
+  BQ8_0 operator[](size_t i) const {
+    BQ8_0 r;
+    r.d = d[i];
+    const sycl::int4 *src = reinterpret_cast<const sycl::int4 *>(qs + i * 32);
+    const sycl::int4 lo = src[0], hi = src[1];
+    std::memcpy(r.qs, &lo, 16);
+    std::memcpy(r.qs + 16, &hi, 16);
+    return r;
+  }
+};
+
 // Kernel-local dtype ids (candle source order). The Rust side maps
 // `quantized::GgmlDType` -> these; see `GgmlDType` in src/lib.rs.
 enum {

@@ -3,15 +3,57 @@
 #include "candle_sycl.h"
 #include <sycl/sycl.hpp>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 using f16 = sycl::half;
 
 // Real definition of the handle that candle_sycl.h forward-declares for C.
+//
+// Besides the in-order queue it owns the host-side bookkeeping that lets
+// copies and frees run without waiting for the device: device buffers whose
+// free waits on a queued barrier (`retired`), and pinned host buffers that
+// stage small uploads (`staging_busy` until their copy completes, then
+// `staging_free`). Both lists complete in queue order, so they are polled
+// from the front. `mu` guards them: a queue may be shared across threads.
 struct CandleSyclQueue {
+  struct Retired {
+    sycl::event ev;
+    std::vector<void *> ptrs;
+  };
+  struct Staging {
+    sycl::event ev;
+    void *ptr;
+    size_t bytes;
+  };
+
   sycl::queue q;
-  explicit CandleSyclQueue(const sycl::device &d)
-      : q(d, sycl::property::queue::in_order{}) {}
+  // While a graph is being recorded on `q` (`candle_sycl_capture_begin`):
+  // the graph, and the pinned host buffers that stage its uploads. Those
+  // stay alive with the finished graph, which replays the copies.
+  std::unique_ptr<sycl::ext::oneapi::experimental::command_graph<
+      sycl::ext::oneapi::experimental::graph_state::modifiable>>
+      recording;
+  std::vector<void *> recording_host;
+  std::mutex mu;
+  std::deque<Retired> retired;
+  std::deque<Staging> staging_busy;
+  std::vector<std::pair<size_t, void *>> staging_free;
+
+  // `profiling` records device timestamps on every command (for
+  // `candle_sycl_marker`), at a small cost per submission.
+  CandleSyclQueue(const sycl::device &d, bool profiling)
+      : q(d, profiling ? sycl::property_list{sycl::property::queue::in_order{},
+                                             sycl::property::queue::enable_profiling{}}
+                       : sycl::property_list{sycl::property::queue::in_order{}}) {}
+  ~CandleSyclQueue();
+
+  // Release what the device has finished with; `all` after a full wait.
+  // Callers hold `mu`.
+  void reclaim(bool all);
 };
 
 // Compute the flat index into a strided source for dense output position `i`.

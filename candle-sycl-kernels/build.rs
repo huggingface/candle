@@ -75,6 +75,10 @@ fn main() {
         "-std=c++20".into(),
         "-fno-fast-math".into(),
         "-ffp-contract=off".into(),
+        // IEEE-rounded f32 `/` and `sqrt` (the SYCL default allows a few ulp),
+        // so a kernel fused out of these ops reproduces them bit for bit.
+        "-foffload-fp32-prec-div".into(),
+        "-foffload-fp32-prec-sqrt".into(),
         "-Wno-unknown-pragmas".into(),
         "-Wno-deprecated-declarations".into(),
     ];
@@ -183,7 +187,10 @@ fn main() {
 fn preload_libs(runtime_dirs: &[String]) -> Vec<String> {
     let mut args = vec!["-Wl,--push-state,--no-as-needed".to_string()];
     for (lib, file) in [("hwloc", "libhwloc.so.15"), ("umf", "libumf.so.1")] {
-        if runtime_dirs.iter().any(|d| Path::new(d).join(file).exists()) {
+        if runtime_dirs
+            .iter()
+            .any(|d| Path::new(d).join(file).exists())
+        {
             args.push(format!("-l{lib}"));
         }
     }

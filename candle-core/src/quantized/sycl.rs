@@ -51,6 +51,46 @@ fn to_k_dtype(dt: GgmlDType) -> k::GgmlDType {
     }
 }
 
+/// Q8_0 is stored on the device reordered, all `32 * n` quants then the `n`
+/// f16 scales, so its mat-vec reads aligned quants in wide loads (see
+/// `Blocks` in the kernels' `quant_blocks.hpp`). Other types keep GGUF's
+/// layout. These convert GGUF bytes to and from the device layout.
+fn to_device_layout(dtype: GgmlDType, gguf: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if dtype != GgmlDType::Q8_0 {
+        return std::borrow::Cow::Borrowed(gguf);
+    }
+    let n = gguf.len() / 34;
+    let mut out = vec![0u8; gguf.len()];
+    let (qs, ds) = out.split_at_mut(32 * n);
+    for (i, blk) in gguf.chunks_exact(34).enumerate() {
+        ds[2 * i..2 * i + 2].copy_from_slice(&blk[..2]);
+        qs[32 * i..32 * i + 32].copy_from_slice(&blk[2..]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn from_device_layout(dtype: GgmlDType, dev: Vec<u8>) -> Vec<u8> {
+    if dtype != GgmlDType::Q8_0 {
+        return dev;
+    }
+    let n = dev.len() / 34;
+    let (qs, ds) = dev.split_at(32 * n);
+    let mut out = vec![0u8; dev.len()];
+    for (i, blk) in out.chunks_exact_mut(34).enumerate() {
+        blk[..2].copy_from_slice(&ds[2 * i..2 * i + 2]);
+        blk[2..].copy_from_slice(&qs[32 * i..32 * i + 32]);
+    }
+    out
+}
+
+/// Upload GGUF-layout `bytes` of `dtype` in the device layout.
+fn upload(device: &SyclDevice, dtype: GgmlDType, bytes: &[u8]) -> Result<k::DeviceBuffer> {
+    let data = device.alloc_bytes(bytes.len())?;
+    data.copy_from_host(&to_device_layout(dtype, bytes))
+        .map_err(|e| crate::Error::Sycl(SyclError::msg(e.to_string()).into()))?;
+    Ok(data)
+}
+
 pub struct QSyclStorage {
     data: k::DeviceBuffer,
     dtype: GgmlDType,
@@ -67,9 +107,7 @@ impl QSyclStorage {
     ) -> Result<Self> {
         let bytes = cpu.storage_size_in_bytes();
         let host = unsafe { std::slice::from_raw_parts(cpu.as_ptr(), bytes) };
-        let data = device.alloc_bytes(bytes)?;
-        data.copy_from_host(host)
-            .map_err(|e| crate::Error::Sycl(SyclError::msg(e.to_string()).into()))?;
+        let data = upload(device, dtype, host)?;
         Ok(Self {
             data,
             dtype,
@@ -106,14 +144,17 @@ impl QSyclStorage {
         self.data.len_bytes()
     }
 
+    /// The blocks in GGUF's layout.
     pub fn data(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.data.len_bytes()];
         self.data
             .copy_to_host(&mut out)
             .map_err(|e| crate::Error::Sycl(SyclError::msg(e.to_string()).into()))?;
-        Ok(out)
+        Ok(from_device_layout(self.dtype, out))
     }
 
+    /// The device buffer, in the device layout: GGUF's, except Q8_0's (see
+    /// `to_device_layout`).
     pub fn device_ptr(&self) -> Result<*const u8> {
         Ok(self.data.as_ptr() as *const u8)
     }
@@ -325,6 +366,7 @@ impl QSyclStorage {
                 out.buf(),
                 n_ids,
                 hidden / blk,
+                rows,
             )
             .map_err(|e| crate::Error::Sycl(SyclError::msg(e.to_string()).into()))?;
             return Ok(out);
@@ -380,9 +422,7 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
 ) -> Result<QStorage> {
     let bytes = std::mem::size_of_val(data);
     let host = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, bytes) };
-    let buf = device.alloc_bytes(bytes)?;
-    buf.copy_from_host(host)
-        .map_err(|e| crate::Error::Sycl(SyclError::msg(e.to_string()).into()))?;
+    let buf = upload(device, T::DTYPE, host)?;
     Ok(QStorage::Sycl(QSyclStorage {
         data: buf,
         dtype: T::DTYPE,

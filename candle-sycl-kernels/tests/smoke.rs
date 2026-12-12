@@ -361,3 +361,275 @@ fn tiny_gemm_overhead() {
     let tot = t.elapsed().as_secs_f64() * 1e6 / 1000.0;
     println!("mmvq q4k 2048x1024 m=1: enqueue {enq:.1}us  total {tot:.1}us");
 }
+
+/// Q8_0 blocks in the device layout: all quants, then all scales (see
+/// `Blocks` in quant_blocks.hpp).
+fn q8_0_device_layout(gguf: &[u8]) -> Vec<u8> {
+    let n = gguf.len() / 34;
+    let mut out = vec![0u8; gguf.len()];
+    for (i, blk) in gguf.chunks_exact(34).enumerate() {
+        out[32 * n + 2 * i..32 * n + 2 * i + 2].copy_from_slice(&blk[..2]);
+        out[32 * i..32 * i + 32].copy_from_slice(&blk[2..]);
+    }
+    out
+}
+
+/// The single-row decode mat-vec (`m == 1`), for Q4_0 / Q8_0 weights, f32 and
+/// f16 activations and outputs, at the decode shapes of a hyper-connection
+/// model (narrow-and-deep down projections, wide-and-shallow up projections)
+/// and a ragged row count. Q8_0 dots float activations: checked against an
+/// f64 host reference. Q4_0 quantizes them as the three-launch path does
+/// (reached here with `m == 2`, the same row twice): checked against it. Both
+/// reduce each row as a tree, so they agree to rounding.
+#[test]
+fn mmvq_q8_one_matches_three_launch_path() {
+    let q = Queue::new(0).unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // A finite f16 bit pattern of moderate magnitude, either sign, from `r`.
+    let half = |r: u64, exp_lo: u64, exp_span: u64| -> u16 {
+        let sign = ((r >> 63) as u16) << 15;
+        let exp = ((exp_lo + (r >> 20) % exp_span) as u16) << 10;
+        sign | exp | (r as u16 & 0x3ff)
+    };
+    let f16_to_f32 = |b: [u8; 2]| -> f32 {
+        let h = u16::from_le_bytes(b);
+        let (sign, exp, man) = (
+            (h >> 15) as u32,
+            ((h >> 10) & 0x1f) as i32,
+            (h & 0x3ff) as f32,
+        );
+        let v = if exp == 0 {
+            man * 2f32.powi(-24)
+        } else {
+            (1.0 + man / 1024.0) * 2f32.powi(exp - 15)
+        };
+        if sign == 1 {
+            -v
+        } else {
+            v
+        }
+    };
+    for (dt, blk_bytes) in [(GgmlDType::Q8_0, 34usize), (GgmlDType::Q4_0, 18)] {
+        for (n, k) in [(260usize, 8192usize), (8192, 256), (37, 2048), (1, 32)] {
+            let nblk = k / 32;
+            let mut wb = vec![0u8; n * nblk * blk_bytes];
+            for blk in wb.chunks_mut(blk_bytes) {
+                blk[..2].copy_from_slice(&half(next(), 5, 6).to_le_bytes()); // scale ~1e-3..1e-1
+                for b in &mut blk[2..] {
+                    *b = next() as u8;
+                }
+            }
+            // Row-major dequantized weights, for the Q8_0 reference.
+            let wf: Vec<f64> = if dt == GgmlDType::Q8_0 {
+                wb.chunks_exact(34)
+                    .flat_map(|b| {
+                        let d = f64::from(f16_to_f32([b[0], b[1]]));
+                        b[2..].iter().map(move |&q| d * f64::from(q as i8))
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            if dt == GgmlDType::Q8_0 {
+                wb = q8_0_device_layout(&wb);
+            }
+            let w = DeviceBuffer::alloc(&q, wb.len()).unwrap();
+            w.copy_from_host(&wb).unwrap();
+            for act_f16 in [false, true] {
+                let row: Vec<u8> = if act_f16 {
+                    (0..k)
+                        .flat_map(|_| half(next(), 12, 6).to_le_bytes())
+                        .collect()
+                } else {
+                    (0..k)
+                        .flat_map(|_| ((next() as i32 as f32) / 2f32.powi(31)).to_le_bytes())
+                        .collect()
+                };
+                let xf: Vec<f64> = if act_f16 {
+                    row.chunks_exact(2)
+                        .map(|c| f64::from(f16_to_f32([c[0], c[1]])))
+                        .collect()
+                } else {
+                    row.chunks_exact(4)
+                        .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                        .collect()
+                };
+                let act = DeviceBuffer::alloc(&q, 2 * row.len()).unwrap();
+                act.copy_from_host(&[row.clone(), row].concat()).unwrap();
+                for out_f16 in [false, true] {
+                    let width = if out_f16 { 2 } else { 4 };
+                    let one = DeviceBuffer::alloc(&q, n * width).unwrap();
+                    let two = DeviceBuffer::alloc(&q, 2 * n * width).unwrap();
+                    assert!(mmvq_q8(&q, dt, &w, &act, act_f16, &one, out_f16, n, k, 1).unwrap());
+                    assert!(mmvq_q8(&q, dt, &w, &act, act_f16, &two, out_f16, n, k, 2).unwrap());
+                    let mut got = vec![0u8; n * width];
+                    let mut want = vec![0u8; 2 * n * width];
+                    one.copy_to_host(&mut got).unwrap();
+                    two.copy_to_host(&mut want).unwrap();
+                    let vals = |b: &[u8]| -> Vec<f32> {
+                        if out_f16 {
+                            b.chunks_exact(2)
+                                .map(|c| f16_to_f32([c[0], c[1]]))
+                                .collect()
+                        } else {
+                            b.chunks_exact(4)
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect()
+                        }
+                    };
+                    let (got, mut want) = (vals(&got), vals(&want));
+                    assert_eq!(want[..n], want[n..], "the batched path's two rows differ");
+                    if dt == GgmlDType::Q8_0 {
+                        for (i, w) in want[..n].iter_mut().enumerate() {
+                            let r = &wf[i * k..(i + 1) * k];
+                            *w = r.iter().zip(&xf).map(|(a, b)| a * b).sum::<f64>() as f32;
+                        }
+                    }
+                    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+                    let tol = if out_f16 { 2e-3 } else { 1e-5 };
+                    for (i, (g, w)) in got.iter().zip(&want[..n]).enumerate() {
+                        assert!(
+                            (g - w).abs() / scale <= tol,
+                            "{dt:?} n={n} k={k} act_f16={act_f16} out_f16={out_f16} row {i}: {g} vs {w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A recorded graph replays an upload (from the host buffer it kept) and a
+/// copy through a buffer dropped mid-capture, which the graph keeps out of
+/// the pool; downloads fail while recording.
+#[test]
+fn graph_capture_replays_and_keeps_buffers() {
+    let q = Queue::new(0).unwrap();
+    let out = DeviceBuffer::alloc(&q, 64).unwrap();
+    let want: Vec<u32> = (1..=16).collect();
+
+    q.begin_capture().unwrap();
+    let tmp = DeviceBuffer::alloc(&q, 64).unwrap();
+    let tmp_ptr = tmp.as_ptr();
+    let mut host = want.clone();
+    tmp.copy_from_host(bytes_of(&host)).unwrap();
+    host.fill(0); // the graph copies what the host held at capture
+    out.copy_from_device(&tmp, 64).unwrap();
+    drop(tmp);
+    let mut probe = [0u32; 16];
+    assert!(out.copy_to_host(bytes_of_mut(&mut probe)).is_err());
+    let graph = q.end_capture(true).unwrap().unwrap();
+
+    let other = DeviceBuffer::alloc(&q, 64).unwrap();
+    assert_ne!(
+        other.as_ptr(),
+        tmp_ptr,
+        "a buffer the graph uses was pooled"
+    );
+    for _ in 0..2 {
+        out.memset_zero().unwrap();
+        graph.launch().unwrap();
+        let mut got = [0u32; 16];
+        out.copy_to_host(bytes_of_mut(&mut got)).unwrap();
+        assert_eq!(got.as_slice(), want.as_slice());
+    }
+    drop(graph);
+    // Abandoned recordings give nothing back and leave the queue usable.
+    q.begin_capture().unwrap();
+    assert!(q.end_capture(false).unwrap().is_none());
+    q.synchronize().unwrap();
+}
+
+/// Few long reductions take the split two-pass path; check it against a host
+/// reference for every op, including first-index ties for arg*, a length that
+/// leaves a ragged last chunk, and a strided (transposed) source.
+#[test]
+fn split_reduce_matches_host() {
+    let q = Queue::new(0).unwrap();
+    for (rows, n) in [(1usize, 248_320usize), (3, 70_001), (1, 9_000)] {
+        // Values with many exact ties, and the extremes placed twice.
+        let mut host: Vec<f32> = (0..rows * n)
+            .map(|i| ((i * 7919) % 1013) as f32 - 500.0)
+            .collect();
+        for r in 0..rows {
+            host[r * n + n / 3] = 1e6;
+            host[r * n + n - 2] = 1e6;
+            host[r * n + n / 2] = -1e6;
+            host[r * n + n - 1] = -1e6;
+        }
+        let inp = DeviceBuffer::alloc(&q, host.len() * 4).unwrap();
+        inp.copy_from_host(bytes_of(&host)).unwrap();
+        for op in [
+            ReduceOp::Sum,
+            ReduceOp::Min,
+            ReduceOp::Max,
+            ReduceOp::ArgMin,
+            ReduceOp::ArgMax,
+        ] {
+            let out = DeviceBuffer::alloc(&q, rows * 4).unwrap();
+            reduce(
+                &q,
+                op,
+                SyclDType::F32,
+                &Layout::dense(),
+                &inp,
+                &out,
+                rows,
+                n,
+            )
+            .unwrap();
+            let mut got = vec![0u32; rows];
+            out.copy_to_host(bytes_of_mut(&mut got)).unwrap();
+            for r in 0..rows {
+                let row = &host[r * n..(r + 1) * n];
+                let first = |want: f32| row.iter().position(|&v| v == want).unwrap() as u32;
+                let mx = row.iter().copied().fold(f32::MIN, f32::max);
+                let mn = row.iter().copied().fold(f32::MAX, f32::min);
+                match op {
+                    ReduceOp::ArgMax => assert_eq!(got[r], first(mx), "argmax rows={rows} n={n}"),
+                    ReduceOp::ArgMin => assert_eq!(got[r], first(mn), "argmin rows={rows} n={n}"),
+                    ReduceOp::Max => assert_eq!(f32::from_bits(got[r]), mx),
+                    ReduceOp::Min => assert_eq!(f32::from_bits(got[r]), mn),
+                    ReduceOp::Sum => {
+                        let want: f64 = row.iter().map(|&v| f64::from(v)).sum();
+                        let g = f64::from(f32::from_bits(got[r]));
+                        assert!(
+                            (g - want).abs() <= 1e-3 * want.abs().max(1.0),
+                            "sum {g} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Strided: argmax down the columns of a [n, 2] matrix (reduce dim moved last).
+    let n = 100_000usize;
+    let host: Vec<f32> = (0..2 * n)
+        .map(|i| {
+            if i == 2 * 77_777 + 1 {
+                9.0
+            } else {
+                (i % 5) as f32
+            }
+        })
+        .collect();
+    let inp = DeviceBuffer::alloc(&q, host.len() * 4).unwrap();
+    inp.copy_from_host(bytes_of(&host)).unwrap();
+    let out = DeviceBuffer::alloc(&q, 8).unwrap();
+    let lin = Layout::strided(&[2, n], &[1, 2], 0).unwrap();
+    reduce(&q, ReduceOp::ArgMax, SyclDType::F32, &lin, &inp, &out, 2, n).unwrap();
+    let mut got = vec![0u32; 2];
+    out.copy_to_host(bytes_of_mut(&mut got)).unwrap();
+    let col0 = (0..n).map(|r| host[2 * r]).collect::<Vec<_>>();
+    let m0 = col0.iter().copied().fold(f32::MIN, f32::max);
+    assert_eq!(
+        got,
+        vec![col0.iter().position(|&v| v == m0).unwrap() as u32, 77_777]
+    );
+}

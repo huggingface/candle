@@ -1,6 +1,6 @@
 [package]
 name = "candle-sycl-kernels"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2021"
 description = "SYCL (Intel oneAPI) kernels and host runtime for Candle"
 repository = "https://github.com/huggingface/candle"

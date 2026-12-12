@@ -5,6 +5,10 @@ use std::ffi::{c_int, c_void};
 pub struct CandleSyclQueue {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct CandleSyclGraph {
+    _private: [u8; 0],
+}
 
 #[repr(C)]
 pub struct CandleSyclDeviceInfo {
@@ -34,6 +38,21 @@ extern "C" {
 
     pub fn candle_sycl_malloc(q: *mut CandleSyclQueue, bytes: usize) -> *mut c_void;
     pub fn candle_sycl_free(q: *mut CandleSyclQueue, ptr: *mut c_void);
+    pub fn candle_sycl_free_deferred(
+        q: *mut CandleSyclQueue,
+        ptrs: *const *mut c_void,
+        n: usize,
+    ) -> c_int;
+    pub fn candle_sycl_capture_begin(q: *mut CandleSyclQueue) -> c_int;
+    pub fn candle_sycl_capture_end(
+        q: *mut CandleSyclQueue,
+        finalize: c_int,
+    ) -> *mut CandleSyclGraph;
+    pub fn candle_sycl_graph_launch(q: *mut CandleSyclQueue, g: *mut CandleSyclGraph) -> c_int;
+    pub fn candle_sycl_graph_free(q: *mut CandleSyclQueue, g: *mut CandleSyclGraph);
+    pub fn candle_sycl_marker(q: *mut CandleSyclQueue) -> *mut c_void;
+    pub fn candle_sycl_marker_ns(marker: *mut c_void) -> u64;
+    pub fn candle_sycl_marker_free(marker: *mut c_void);
     pub fn candle_sycl_memcpy_htod(
         q: *mut CandleSyclQueue,
         dst: *mut c_void,
@@ -164,6 +183,8 @@ extern "C" {
         out: *mut c_void,
         out_el: usize,
         reduce_el: usize,
+        scratch: *mut c_void,
+        split_parts: usize,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
     pub fn candle_sycl_cmp(
@@ -415,6 +436,7 @@ extern "C" {
         dst: *mut c_void,
         n_ids: usize,
         row_blocks: usize,
+        table_rows: usize,
     ) -> c_int;
     pub fn candle_sycl_mmvq_q8(
         q: *mut CandleSyclQueue,
@@ -432,6 +454,18 @@ extern "C" {
         s32: *mut i32,
         tmp: *mut f32,
         ch: usize,
+    ) -> c_int;
+    pub fn candle_sycl_mmvq_q8_one(
+        q: *mut CandleSyclQueue,
+        dt: u32,
+        w: *const c_void,
+        act: *const c_void,
+        act_f16: c_int,
+        out: *mut c_void,
+        out_f16: c_int,
+        n: usize,
+        k: usize,
+        scratch: *mut c_void,
     ) -> c_int;
     pub fn candle_sycl_softmax_lastdim(
         q: *mut CandleSyclQueue,

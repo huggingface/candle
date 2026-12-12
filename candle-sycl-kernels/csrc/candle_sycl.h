@@ -70,6 +70,28 @@ int candle_sycl_device_info(CandleSyclQueue *q, CandleSyclDeviceInfo *out);
 // USM device allocation. Returns NULL on failure.
 void *candle_sycl_malloc(CandleSyclQueue *q, size_t bytes);
 void candle_sycl_free(CandleSyclQueue *q, void *ptr);
+int candle_sycl_free_deferred(CandleSyclQueue *q, void *const *ptrs, size_t n);
+
+// SYCL graphs: record what is submitted to the queue between capture_begin
+// and capture_end, then replay it with one submission. While recording,
+// uploads are staged in buffers the graph keeps, and anything that waits on
+// the device (synchronize, downloads) fails. capture_end returns the
+// finalized graph, or null when `finalize` is 0 or finalizing fails; the
+// recording ends either way.
+typedef struct CandleSyclGraph CandleSyclGraph;
+int candle_sycl_capture_begin(CandleSyclQueue *q);
+CandleSyclGraph *candle_sycl_capture_end(CandleSyclQueue *q, int finalize);
+int candle_sycl_graph_launch(CandleSyclQueue *q, CandleSyclGraph *g);
+// Only once no launch of `g` can still be running (after a synchronize).
+void candle_sycl_graph_free(CandleSyclQueue *q, CandleSyclGraph *g);
+
+// A point in the queue: the device time (ns) at which everything submitted
+// before it had finished, readable once it has (after a synchronize), from a
+// queue created with CANDLE_SYCL_PROFILE=1; 0 otherwise. Null while
+// recording a graph.
+void *candle_sycl_marker(CandleSyclQueue *q);
+uint64_t candle_sycl_marker_ns(void *marker);
+void candle_sycl_marker_free(void *marker);
 int candle_sycl_memcpy_htod(CandleSyclQueue *q, void *dst, const void *src, size_t bytes);
 int candle_sycl_memcpy_dtoh(CandleSyclQueue *q, void *dst, const void *src, size_t bytes);
 int candle_sycl_memcpy_dtod(CandleSyclQueue *q, void *dst, const void *src, size_t bytes);
@@ -111,9 +133,12 @@ int candle_sycl_copy2d(CandleSyclQueue *q, CandleSyclDType dt, const void *inp, 
 // ---- reduce / compare / select ----------------------------------------
 // op: 0 sum, 1 min, 2 max, 3 argmin, 4 argmax. `lin` has the reduced dims moved
 // last; output is `out_el` elements (T for sum/min/max, u32 for arg*).
+// With `split_parts > 1`, each output is reduced in that many chunks through
+// `scratch` (`out_el * split_parts * 12` bytes), then the chunks; pass NULL, 1
+// for the one-pass reduction.
 int candle_sycl_reduce(CandleSyclQueue *q, uint32_t op, CandleSyclDType dt,
                        const CandleSyclLayout *lin, const void *inp, void *out,
-                       size_t out_el, size_t reduce_el);
+                       size_t out_el, size_t reduce_el, void *scratch, size_t split_parts);
 
 // op: 0 eq,1 ne,2 lt,3 le,4 gt,5 ge. Output is u8.
 int candle_sycl_cmp(CandleSyclQueue *q, uint32_t op, CandleSyclDType dt,
@@ -189,8 +214,11 @@ int candle_sycl_dequantize_f16(CandleSyclQueue *q, uint32_t ggml_dtype, const vo
                                void *dst_f16, size_t n_blocks);
 // Dequantize the `n_ids` rows named by `ids` (each `row_blocks` blocks) of a
 // quantized matrix into `dst_f32`.
+// Quant tensors are in GGUF's block layout, except Q8_0, which is reordered:
+// all quants, then all f16 scales (see `Blocks` in quant_blocks.hpp).
 int candle_sycl_get_rows(CandleSyclQueue *q, uint32_t ggml_dtype, const void *src,
-                         const uint32_t *ids, void *dst_f32, size_t n_ids, size_t row_blocks);
+                         const uint32_t *ids, void *dst_f32, size_t n_ids, size_t row_blocks,
+                         size_t table_rows);
 // Fused quantized mat-vec: weight (n rows x k/blk blocks) @ act^T (f32, m x k),
 // m <= 8. out is f32 (m x n). `tmp`/`ch` are partial-sum scratch, see mmvq.cpp.
 int candle_sycl_mmvq(CandleSyclQueue *q, uint32_t dt, const void *w, const float *act,
@@ -201,6 +229,11 @@ int candle_sycl_mmvq(CandleSyclQueue *q, uint32_t dt, const void *w, const float
 int candle_sycl_mmvq_q8(CandleSyclQueue *q, uint32_t dt, const void *w, const void *act,
                         int act_f16, void *out, int out_f16, size_t n, size_t k, size_t m,
                         int8_t *q8, float *d8, int32_t *s32, float *tmp, size_t ch);
+// One activation row (m == 1) of Q4_0 / Q8_0: two launches, with `scratch`
+// of `k + k / 8` bytes for the quantized row.
+int candle_sycl_mmvq_q8_one(CandleSyclQueue *q, uint32_t dt, const void *w, const void *act,
+                            int act_f16, void *out, int out_f16, size_t n, size_t k,
+                            void *scratch);
 
 // ---- candle-nn fused ops -----------------------------------------
 int candle_sycl_softmax_lastdim(CandleSyclQueue *q, CandleSyclDType dt, const void *inp,
