@@ -380,7 +380,8 @@ fn q8_0_device_layout(gguf: &[u8]) -> Vec<u8> {
 /// and a ragged row count. Q8_0 dots float activations: checked against an
 /// f64 host reference. Q4_0 quantizes them as the three-launch path does
 /// (reached here with `m == 2`, the same row twice): checked against it. Both
-/// reduce each row as a tree, so they agree to rounding.
+/// reduce each row as a tree, so they agree to rounding. (Q8_0 at `m == 2` is
+/// the multi-row path, which `mmvq_q8_rows_match_one_row` covers.)
 #[test]
 fn mmvq_q8_one_matches_three_launch_path() {
     let q = Queue::new(0).unwrap();
@@ -497,6 +498,99 @@ fn mmvq_q8_one_matches_three_launch_path() {
                         assert!(
                             (g - w).abs() / scale <= tol,
                             "{dt:?} n={n} k={k} act_f16={act_f16} out_f16={out_f16} row {i}: {g} vs {w}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Q8_0 at `m` = 2..8 activation rows (a speculative verify): every output
+/// row is bit-identical to the single-row mat-vec of that activation row
+/// alone, for f32 and f16 activations and outputs, at hyper-connection decode
+/// shapes, a ragged row count and a single block.
+#[test]
+fn mmvq_q8_rows_match_one_row() {
+    let q = Queue::new(0).unwrap();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // A finite f16 bit pattern with exponent in `exp_lo..exp_lo + span`.
+    let mut half = move |exp_lo: u64, span: u64| -> u16 {
+        let r = next();
+        (((r >> 63) as u16) << 15)
+            | (((exp_lo + (r >> 20) % span) as u16) << 10)
+            | (r as u16 & 0x3ff)
+    };
+    for (n, k) in [(260usize, 8192usize), (8192, 256), (37, 2048), (1, 32)] {
+        let nblk = k / 32;
+        let mut wb = vec![0u8; n * nblk * 34];
+        for blk in wb.chunks_mut(34) {
+            blk[..2].copy_from_slice(&half(5, 6).to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = half(0, 31) as u8;
+            }
+        }
+        let wb = q8_0_device_layout(&wb);
+        let w = DeviceBuffer::alloc(&q, wb.len()).unwrap();
+        w.copy_from_host(&wb).unwrap();
+        for act_f16 in [false, true] {
+            let ab = if act_f16 { 2 } else { 4 };
+            let rows: Vec<Vec<u8>> = (0..8)
+                .map(|_| {
+                    (0..k)
+                        .flat_map(|_| {
+                            let h = half(12, 6);
+                            if act_f16 {
+                                h.to_le_bytes().to_vec()
+                            } else {
+                                // An f32 with the same spread.
+                                let v = f32::from_bits(
+                                    (u32::from(h >> 15) << 31)
+                                        | ((u32::from((h >> 10) & 0x1f) + 112) << 23)
+                                        | (u32::from(h & 0x3ff) << 13),
+                                );
+                                v.to_le_bytes().to_vec()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            for out_f16 in [false, true] {
+                let ob = if out_f16 { 2 } else { 4 };
+                // Each row alone.
+                let mut alone = Vec::new();
+                for row in &rows {
+                    let a = DeviceBuffer::alloc(&q, k * ab).unwrap();
+                    a.copy_from_host(row).unwrap();
+                    let o = DeviceBuffer::alloc(&q, n * ob).unwrap();
+                    assert!(
+                        mmvq_q8(&q, GgmlDType::Q8_0, &w, &a, act_f16, &o, out_f16, n, k, 1)
+                            .unwrap()
+                    );
+                    let mut got = vec![0u8; n * ob];
+                    o.copy_to_host(&mut got).unwrap();
+                    alone.push(got);
+                }
+                for m in 2..=8usize {
+                    let a = DeviceBuffer::alloc(&q, m * k * ab).unwrap();
+                    a.copy_from_host(&rows[..m].concat()).unwrap();
+                    let o = DeviceBuffer::alloc(&q, m * n * ob).unwrap();
+                    assert!(
+                        mmvq_q8(&q, GgmlDType::Q8_0, &w, &a, act_f16, &o, out_f16, n, k, m)
+                            .unwrap()
+                    );
+                    let mut got = vec![0u8; m * n * ob];
+                    o.copy_to_host(&mut got).unwrap();
+                    for (mi, want) in alone[..m].iter().enumerate() {
+                        assert!(
+                            got[mi * n * ob..(mi + 1) * n * ob] == want[..],
+                            "n={n} k={k} act_f16={act_f16} out_f16={out_f16} m={m}: row {mi} differs"
                         );
                     }
                 }

@@ -13,7 +13,8 @@
 // which writes a partial sum to `tmp`, then one per output row to sum its
 // chunks. `ch` is picked by the caller to bound `tmp`; 1 is fastest.
 // `candle_sycl_mmvq_q8_one` serves a single activation row (decode) of 32-wide
-// blocks with work-groups that split each row over threads.
+// blocks with work-groups that split each row over threads, and Q8_0 up to 8
+// rows (a speculative verify) with the same per-row arithmetic.
 //
 // Q8_0 weights are in the device layout (`Blocks` in quant_blocks.hpp).
 #include "quant_blocks.hpp"
@@ -367,14 +368,35 @@ template <> struct OneRow<BQ8_0> {
     return dot8(g, p, sycl::float4(v[0], v[1], v[2], v[3]), sycl::float4(v[4], v[5], v[6], v[7]));
   }
 
-private:
-  float dot8(size_t g, size_t p, sycl::float4 lo, sycl::float4 hi) const {
-    const sycl::uint2 wv = *reinterpret_cast<const sycl::uint2 *>(qs + g * QK + 8 * p);
+  // Lane `p`'s 8 quants of block `g` and the block's scale, loaded once for
+  // several activation rows (`run_mmvq_q8_rows`).
+  sycl::uint2 quants(size_t g, size_t p) const {
+    return *reinterpret_cast<const sycl::uint2 *>(qs + g * QK + 8 * p);
+  }
+  float scale(size_t g) const { return (float)d[g]; }
+  // `dot8` on preloaded quants and scale: the same arithmetic.
+  static float dot8w(sycl::uint2 wv, float dg, sycl::float4 lo, sycl::float4 hi) {
     const float s = float(int8_t(wv.x())) * lo.x() + float(int8_t(wv.x() >> 8)) * lo.y() +
                     float(int8_t(wv.x() >> 16)) * lo.z() + float(int8_t(wv.x() >> 24)) * lo.w() +
                     float(int8_t(wv.y())) * hi.x() + float(int8_t(wv.y() >> 8)) * hi.y() +
                     float(int8_t(wv.y() >> 16)) * hi.z() + float(int8_t(wv.y() >> 24)) * hi.w();
-    return (float)d[g] * s;
+    return dg * s;
+  }
+  // Lane `p`'s 8 activations of a 32-wide block, as floats.
+  static void load8(const float *y, size_t p, sycl::float4 &lo, sycl::float4 &hi) {
+    const sycl::float4 *yv = reinterpret_cast<const sycl::float4 *>(y + 8 * p);
+    lo = yv[0];
+    hi = yv[1];
+  }
+  static void load8(const f16 *y, size_t p, sycl::float4 &lo, sycl::float4 &hi) {
+    const sycl::vec<f16, 8> v = *reinterpret_cast<const sycl::vec<f16, 8> *>(y + 8 * p);
+    lo = sycl::float4(v[0], v[1], v[2], v[3]);
+    hi = sycl::float4(v[4], v[5], v[6], v[7]);
+  }
+
+private:
+  float dot8(size_t g, size_t p, sycl::float4 lo, sycl::float4 hi) const {
+    return dot8w(quants(g, p), scale(g), lo, hi);
   }
 };
 template <> struct OneRow<BQ4_0> {
@@ -384,6 +406,95 @@ template <> struct OneRow<BQ4_0> {
     return dot_part(b[g], y, dy, p);
   }
 };
+
+// `M` activation rows (2..8: a speculative verify) against Q8_0 weights, as
+// `run_mmvq_q8_one` does one: every row of the output is computed with
+// exactly its arithmetic (the same threads per weight row, blocks in the same
+// order, the same reductions), so row `mi` equals the mat-vec of activation
+// row `mi` alone, bit for bit. Each lane loads a weight block's quants and
+// scale once and dots them with all `M` rows, so the weights stream once.
+// The activations, `M * k` values, are reread per weight row from cache.
+template <int M, typename Y>
+void run_mmvq_q8_rows(sycl::queue &q, const OneRow<BQ8_0> wr, const Y *act, void *out,
+                      bool out_f16, size_t n, size_t k) {
+  constexpr size_t SG = 16;
+  const size_t nblk = k / QK;
+  const size_t T = one_row_threads(nblk), S = T / SG;
+  size_t frows = 1;
+  while (frows * T < 512 && frows * 64 <= n) frows *= 2;
+  const size_t FWG = frows * T;
+  const size_t fgroups = (n + frows - 1) / frows;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> part(sycl::range<1>(frows * S * M), h);
+    h.parallel_for(sycl::nd_range<1>(fgroups * FWG, FWG),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const size_t lid = it.get_local_linear_id();
+      const size_t r = lid / T, t = lid - r * T;
+      const size_t row = it.get_group_linear_id() * frows + r;
+      float acc[M];
+#pragma unroll
+      for (int mi = 0; mi < M; ++mi) acc[mi] = 0.f;
+      if (row < n) {
+        const size_t p = t % ONE_LPB;
+        for (size_t b = t / ONE_LPB; b < nblk; b += T / ONE_LPB) {
+          const size_t g = row * nblk + b;
+          const sycl::uint2 wv = wr.quants(g, p);
+          const float dg = wr.scale(g);
+#pragma unroll
+          for (int mi = 0; mi < M; ++mi) {
+            sycl::float4 lo, hi;
+            OneRow<BQ8_0>::load8(act + mi * k + b * QK, p, lo, hi);
+            acc[mi] += OneRow<BQ8_0>::dot8w(wv, dg, lo, hi);
+          }
+        }
+      }
+      // Per activation row, `row_sum` of `run_mmvq_q8_one`: a sub-group
+      // reduction, then the row's sub-groups added in order.
+      const auto sg = it.get_sub_group();
+#pragma unroll
+      for (int mi = 0; mi < M; ++mi) {
+        acc[mi] = sycl::reduce_over_group(sg, acc[mi], sycl::plus<float>());
+        if (S > 1 && t % SG == 0) part[(mi * frows + r) * S + t / SG] = acc[mi];
+      }
+      if (S > 1) {
+        sycl::group_barrier(it.get_group());
+        if (t == 0) {
+#pragma unroll
+          for (int mi = 0; mi < M; ++mi) {
+            float a = 0.f;
+            for (size_t s = 0; s < S; ++s) a += part[(mi * frows + r) * S + s];
+            acc[mi] = a;
+          }
+        }
+      }
+      if (t == 0 && row < n) {
+#pragma unroll
+        for (int mi = 0; mi < M; ++mi) {
+          if (out_f16)
+            static_cast<f16 *>(out)[mi * n + row] = (f16)acc[mi];
+          else
+            static_cast<float *>(out)[mi * n + row] = acc[mi];
+        }
+      }
+    });
+  });
+}
+
+// `run_mmvq_q8_rows` for `m` in 2..`ONE_MAX_M`.
+constexpr size_t ONE_MAX_M = 8;
+template <typename Y>
+void run_mmvq_q8_rows_m(sycl::queue &q, const OneRow<BQ8_0> wr, const Y *act, void *out,
+                        bool out_f16, size_t n, size_t k, size_t m) {
+  switch (m) {
+  case 2: return run_mmvq_q8_rows<2>(q, wr, act, out, out_f16, n, k);
+  case 3: return run_mmvq_q8_rows<3>(q, wr, act, out, out_f16, n, k);
+  case 4: return run_mmvq_q8_rows<4>(q, wr, act, out, out_f16, n, k);
+  case 5: return run_mmvq_q8_rows<5>(q, wr, act, out, out_f16, n, k);
+  case 6: return run_mmvq_q8_rows<6>(q, wr, act, out, out_f16, n, k);
+  case 7: return run_mmvq_q8_rows<7>(q, wr, act, out, out_f16, n, k);
+  default: return run_mmvq_q8_rows<8>(q, wr, act, out, out_f16, n, k);
+  }
+}
 
 // One activation row (decode) against 32-wide blocks, where `run_mmvq_q8`
 // takes three launches plus scratch at any batch. Q8_0 weights take one
@@ -400,7 +511,7 @@ template <> struct OneRow<BQ4_0> {
 // changes no row's arithmetic.
 template <typename Blk>
 int run_mmvq_q8_one(CandleSyclQueue *cq, const void *w, const void *act, bool act_f16,
-                    void *out, bool out_f16, size_t n, size_t k, void *scratch) {
+                    void *out, bool out_f16, size_t n, size_t k, size_t m, void *scratch) {
   constexpr size_t SG = 16;
   const size_t nblk = k / QK;
   const size_t T = one_row_threads(nblk), S = T / SG;
@@ -429,6 +540,18 @@ int run_mmvq_q8_one(CandleSyclQueue *cq, const void *w, const void *act, bool ac
       static_cast<float *>(out)[row] = acc;
   };
   if constexpr (std::is_same_v<Blk, BQ8_0>) {
+    if (m > 1) {
+      if (m > ONE_MAX_M) return CANDLE_SYCL_ERR_INVALID;
+      try {
+        if (act_f16)
+          run_mmvq_q8_rows_m(cq->q, wr, static_cast<const f16 *>(act), out, out_f16, n, k, m);
+        else
+          run_mmvq_q8_rows_m(cq->q, wr, static_cast<const float *>(act), out, out_f16, n, k, m);
+        return CANDLE_SYCL_OK;
+      } catch (...) {
+        return CANDLE_SYCL_ERR_LAUNCH;
+      }
+    }
     size_t frows = 1;
     while (frows * T < 512 && frows * 64 <= n) frows *= 2;
     const size_t FWG = frows * T;
@@ -463,6 +586,7 @@ int run_mmvq_q8_one(CandleSyclQueue *cq, const void *w, const void *act, bool ac
       return CANDLE_SYCL_ERR_LAUNCH;
     }
   }
+  if (m != 1) return CANDLE_SYCL_ERR_INVALID; // Q4_0: one row only
   int8_t *q8 = static_cast<int8_t *>(scratch);
   float *d8 = reinterpret_cast<float *>(q8 + k);
   try {
@@ -505,17 +629,19 @@ int run_mmvq_q8_one(CandleSyclQueue *cq, const void *w, const void *act, bool ac
 // as they are) or two for Q4_0 (int8). `scratch` holds `k + k / 8` bytes (`k` int8,
 // then `k / 32` f32 scales); the one-launch path does not touch it.
 // `n` rows of `k` (a multiple of 32); `act` / `out` as for
-// `candle_sycl_mmvq_q8`. Returns CANDLE_SYCL_ERR_UNSUPPORTED_DTYPE for types
-// it does not cover (anything but Q4_0 / Q8_0) and CANDLE_SYCL_ERR_INVALID
-// for a `k` it does not; the caller then uses `candle_sycl_mmvq_q8`.
+// `candle_sycl_mmvq_q8`. `m` activation rows: 1, or up to 8 for Q8_0
+// (`run_mmvq_q8_rows`, each row bit-identical to it alone). Returns
+// CANDLE_SYCL_ERR_UNSUPPORTED_DTYPE for types it does not cover (anything but
+// Q4_0 / Q8_0) and CANDLE_SYCL_ERR_INVALID for a `k` or `m` it does not; the
+// caller then uses `candle_sycl_mmvq_q8`.
 extern "C" int candle_sycl_mmvq_q8_one(CandleSyclQueue *q, uint32_t dt, const void *w,
                                        const void *act, int act_f16, void *out, int out_f16,
-                                       size_t n, size_t k, void *scratch) {
-  if (k == 0 || k % QK != 0) return CANDLE_SYCL_ERR_INVALID;
+                                       size_t n, size_t k, size_t m, void *scratch) {
+  if (k == 0 || k % QK != 0 || m == 0) return CANDLE_SYCL_ERR_INVALID;
   const bool af = act_f16 != 0, of = out_f16 != 0;
   switch (dt) {
-  case G_Q4_0: return run_mmvq_q8_one<BQ4_0>(q, w, act, af, out, of, n, k, scratch);
-  case G_Q8_0: return run_mmvq_q8_one<BQ8_0>(q, w, act, af, out, of, n, k, scratch);
+  case G_Q4_0: return run_mmvq_q8_one<BQ4_0>(q, w, act, af, out, of, n, k, m, scratch);
+  case G_Q8_0: return run_mmvq_q8_one<BQ8_0>(q, w, act, af, out, of, n, k, m, scratch);
   default: return CANDLE_SYCL_ERR_UNSUPPORTED_DTYPE;
   }
 }

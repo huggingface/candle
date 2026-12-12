@@ -1496,6 +1496,9 @@ fn mmvq_scratch(q: &Arc<Queue>, n: usize, m: usize, nblk: usize) -> Result<(Devi
     Ok((tmp, ch))
 }
 
+/// Most activation rows the Q8_0 path of `candle_sycl_mmvq_q8_one` takes.
+pub const MMVQ_ONE_MAX_M: usize = 8;
+
 /// Integer quantized mat-vec: quantizes `act` to int8 blocks on the device, then
 /// integer-dots each weight row (the CPU `vec_dot` numerics). `act` and `out`
 /// are dense f32, or f16 when `act_f16` / `out_f16`. Returns `Ok(false)` without
@@ -1521,8 +1524,10 @@ pub fn mmvq_q8(
     // one launch (Q8_0, float activations) or two (Q4_0) instead of three,
     // near memory bandwidth. Q8_0 then skips the activations' int8 rounding,
     // and every row's partials are reduced across threads rather than in
-    // order, so it rounds differently from the batched path.
-    if m == 1 && blk == 32 {
+    // order, so it rounds differently from the batched path. Q8_0 takes up
+    // to `MMVQ_ONE_MAX_M` rows (a speculative verify) the same way, each row
+    // bit-identical to it alone, streaming the weights once.
+    if blk == 32 && (m == 1 || (dt == GgmlDType::Q8_0 && m <= MMVQ_ONE_MAX_M)) {
         // Q8_0 takes the one-launch float path, which needs no scratch.
         let scratch_len = if dt == GgmlDType::Q8_0 { 1 } else { k + k / 8 };
         let scratch = DeviceBuffer::alloc(q, scratch_len)?;
@@ -1541,6 +1546,7 @@ pub fn mmvq_q8(
                     c_int::from(out_f16),
                     n,
                     k,
+                    m,
                     scratch.ptr,
                 )
             },

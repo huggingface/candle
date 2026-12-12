@@ -465,6 +465,7 @@ extern "C" {
         out_f16: c_int,
         n: usize,
         k: usize,
+        m: usize,
         scratch: *mut c_void,
     ) -> c_int;
     pub fn candle_sycl_softmax_lastdim(

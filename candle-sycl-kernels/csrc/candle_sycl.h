@@ -232,7 +232,7 @@ int candle_sycl_mmvq_q8(CandleSyclQueue *q, uint32_t dt, const void *w, const vo
 // One activation row (m == 1) of Q4_0 / Q8_0: two launches, with `scratch`
 // of `k + k / 8` bytes for the quantized row.
 int candle_sycl_mmvq_q8_one(CandleSyclQueue *q, uint32_t dt, const void *w, const void *act,
-                            int act_f16, void *out, int out_f16, size_t n, size_t k,
+                            int act_f16, void *out, int out_f16, size_t n, size_t k, size_t m,
                             void *scratch);
 
 // ---- candle-nn fused ops -----------------------------------------
