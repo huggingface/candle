@@ -84,6 +84,9 @@ impl Device {
                 let storage = cuda::QCudaStorage::zeros(cuda, elem_count, dtype)?;
                 Ok(QStorage::Cuda(storage))
             }
+            Device::Vulkan(_) => Err(crate::Error::Msg(
+                "quantized tensors are not yet supported on Vulkan".to_string(),
+            )),
         }
     }
 }
@@ -133,6 +136,9 @@ impl QStorage {
                 GgmlDType::Q8K => cuda::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
+            Device::Vulkan(_) => Err(crate::Error::Msg(
+                "quantized tensors are not yet supported on Vulkan".to_string(),
+            )),
         }
     }
 
