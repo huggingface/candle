@@ -1415,13 +1415,26 @@ fn gemm_config<T>(
     let rhs_m2 = rhs_stride[rhs_stride.len() - 2];
     let lhs_m1 = lhs_stride[lhs_stride.len() - 1];
     let lhs_m2 = lhs_stride[lhs_stride.len() - 2];
-    // The a tensor has dims batching, k, n (rhs)
-    // We also allow for the case where the stride on the minor dimension is not as expected but
-    // there is a single element.
-    let (lda, transa) = if (rhs_m1 == 1 || n == 1) && (rhs_m2 == n || k == 1) {
-        (n as i32, cublasOperation_t::CUBLAS_OP_N)
-    } else if (rhs_m1 == k || n == 1) && (rhs_m2 == 1 || k == 1) {
-        (k as i32, cublasOperation_t::CUBLAS_OP_T)
+
+    let min_m = m.max(1);
+    let min_n = n.max(1);
+    let min_k = k.max(1);
+
+    // The a tensor has dims batching, k, n (rhs).
+    // Row-major (k, n) with contiguous columns (rhs_m1 == 1) maps to col-major (n, k) with
+    // leading dimension lda = rhs_m2 >= max(1, n) (OP_N). Transposed (rhs_m2 == 1) maps to
+    // col-major (k, n) with lda = rhs_m1 >= max(1, k) (OP_T).
+    // When a matrix dimension is 1, its stride is never indexed so we use the minimal valid ld.
+    let (lda, transa) = if (rhs_m1 == 1 || n == 1) && (rhs_m2 >= min_n || k == 1) {
+        (
+            if k == 1 { min_n } else { rhs_m2 },
+            cublasOperation_t::CUBLAS_OP_N,
+        )
+    } else if (rhs_m2 == 1 || k == 1) && (rhs_m1 >= min_k || n == 1) {
+        (
+            if n == 1 { min_k } else { rhs_m1 },
+            cublasOperation_t::CUBLAS_OP_T,
+        )
     } else {
         Err(CudaError::MatMulNonContiguous {
             lhs_stride: lhs_l.clone(),
@@ -1429,13 +1442,20 @@ fn gemm_config<T>(
             mnk: (m, n, k),
         })?
     };
-    // The b tensor has dims batching, m, k (lhs)
-    // We also allow for the case where the stride on the minor dimension is not as expected but
-    // there is a single element.
-    let (ldb, transb) = if (lhs_m1 == 1 || k == 1) && (lhs_m2 == k || m == 1) {
-        (k as i32, cublasOperation_t::CUBLAS_OP_N)
-    } else if (lhs_m1 == m || k == 1) && (lhs_m2 == 1 || m == 1) {
-        (m as i32, cublasOperation_t::CUBLAS_OP_T)
+    // The b tensor has dims batching, m, k (lhs).
+    // Row-major (m, k) with contiguous columns (lhs_m1 == 1) maps to col-major (k, m) with
+    // leading dimension ldb = lhs_m2 >= max(1, k) (OP_N). Transposed (lhs_m2 == 1) maps to
+    // col-major (m, k) with ldb = lhs_m1 >= max(1, m) (OP_T).
+    let (ldb, transb) = if (lhs_m1 == 1 || k == 1) && (lhs_m2 >= min_k || m == 1) {
+        (
+            if m == 1 { min_k } else { lhs_m2 },
+            cublasOperation_t::CUBLAS_OP_N,
+        )
+    } else if (lhs_m2 == 1 || m == 1) && (lhs_m1 >= min_m || k == 1) {
+        (
+            if k == 1 { min_m } else { lhs_m1 },
+            cublasOperation_t::CUBLAS_OP_T,
+        )
     } else {
         Err(CudaError::MatMulNonContiguous {
             lhs_stride: lhs_l.clone(),
@@ -1443,27 +1463,37 @@ fn gemm_config<T>(
             mnk: (m, n, k),
         })?
     };
+
+    let to_i32 = |v: usize, name: &str| -> Result<i32> {
+        i32::try_from(v)
+            .map_err(|_| crate::Error::Msg(format!("cublas gemm {name} {v} exceeds i32::MAX")).bt())
+    };
+    let to_i64 = |v: usize, name: &str| -> Result<i64> {
+        i64::try_from(v)
+            .map_err(|_| crate::Error::Msg(format!("cublas gemm {name} {v} exceeds i64::MAX")).bt())
+    };
+
     // The setup below was copied from:
     // https://github.com/lebedov/scikit-cuda/blob/7e7300474286019c917a6c8a4bca59405c64fbce/tests/test_cublas.py#L531
     let gemm = GemmConfig {
         alpha,
         beta,
-        m: n as i32,
-        n: m as i32,
-        k: k as i32,
-        lda,
-        ldb,
-        ldc: n as i32,
+        m: to_i32(n, "m")?,
+        n: to_i32(m, "n")?,
+        k: to_i32(k, "k")?,
+        lda: to_i32(lda, "lda")?,
+        ldb: to_i32(ldb, "ldb")?,
+        ldc: to_i32(min_n, "ldc")?,
         transa,
         transb,
     };
 
     let stride_b: usize = match lhs_stride[..lhs_stride.len() - 2] {
-        [s1, stride] if s1 == stride * lhs_l.dims()[1] => stride,
+        [s1, stride] if stride.checked_mul(lhs_l.dims()[1]) == Some(s1) => stride,
         [_, stride] if lhs_l.dims()[0] == 1 => stride,
         [stride, _] if lhs_l.dims()[1] == 1 => stride,
         [stride] => stride,
-        [] => m * k,
+        [] => 0,
         _ => Err(CudaError::MatMulNonContiguous {
             lhs_stride: lhs_l.clone(),
             rhs_stride: rhs_l.clone(),
@@ -1471,23 +1501,28 @@ fn gemm_config<T>(
         })?,
     };
     let stride_a: usize = match rhs_stride[..rhs_stride.len() - 2] {
-        [s1, stride] if s1 == stride * rhs_l.dims()[1] => stride,
+        [s1, stride] if stride.checked_mul(rhs_l.dims()[1]) == Some(s1) => stride,
         [_, stride] if rhs_l.dims()[0] == 1 => stride,
         [stride, _] if rhs_l.dims()[1] == 1 => stride,
         [stride] => stride,
-        [] => n * k,
+        [] => 0,
         _ => Err(CudaError::MatMulNonContiguous {
             lhs_stride: lhs_l.clone(),
             rhs_stride: rhs_l.clone(),
             mnk: (m, n, k),
         })?,
     };
+    let stride_a = if b <= 1 { 0 } else { stride_a };
+    let stride_b = if b <= 1 { 0 } else { stride_b };
+    let stride_c = m.checked_mul(n).ok_or_else(|| {
+        crate::Error::Msg(format!("cublas gemm stride_c overflow: {m} * {n}")).bt()
+    })?;
     Ok(StridedBatchedConfig {
-        batch_size: b as i32,
+        batch_size: to_i32(b, "batch_size")?,
         gemm,
-        stride_a: stride_a as i64,
-        stride_b: stride_b as i64,
-        stride_c: (m * n) as i64,
+        stride_a: to_i64(stride_a, "stride_a")?,
+        stride_b: to_i64(stride_b, "stride_b")?,
+        stride_c: to_i64(stride_c, "stride_c")?,
     })
 }
 
@@ -2749,4 +2784,95 @@ unsafe fn gemm_strided_batched_bf16(
         compute_type,
         sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     )
+}
+
+#[cfg(test)]
+mod gemm_config_tests {
+    use super::gemm_config;
+    use crate::Layout;
+    use cudarc::cublas::sys::cublasOperation_t;
+
+    #[test]
+    fn gemm_config_padded_ld_and_transpose() {
+        // SAM MaskDecoder layout: [64, 256] stride [1792, 1] x [256, 256] stride [1, 256].
+        let lhs = Layout::new((64, 256).into(), vec![1792, 1], 256);
+        let rhs = Layout::new((256, 256).into(), vec![1, 256], 0);
+        let cfg = gemm_config(1.0f32, 0.0, (1, 64, 256, 256), &lhs, &rhs).unwrap();
+        assert_eq!(cfg.gemm.m, 256);
+        assert_eq!(cfg.gemm.n, 64);
+        assert_eq!(cfg.gemm.k, 256);
+        assert_eq!(cfg.gemm.lda, 256);
+        assert_eq!(cfg.gemm.ldb, 1792);
+        assert_eq!(cfg.gemm.ldc, 256);
+        assert_eq!(cfg.gemm.transa, cublasOperation_t::CUBLAS_OP_T);
+        assert_eq!(cfg.gemm.transb, cublasOperation_t::CUBLAS_OP_N);
+        assert_eq!(cfg.batch_size, 1);
+
+        // Transposed padded views on both lhs and rhs.
+        let lhs_t = Layout::new((8, 5).into(), vec![1, 14], 4);
+        let rhs_t = Layout::new((5, 6).into(), vec![1, 12], 5);
+        let cfg = gemm_config(1.0f32, 0.0, (1, 8, 6, 5), &lhs_t, &rhs_t).unwrap();
+        assert_eq!(cfg.gemm.lda, 12);
+        assert_eq!(cfg.gemm.ldb, 14);
+        assert_eq!(cfg.gemm.transa, cublasOperation_t::CUBLAS_OP_T);
+        assert_eq!(cfg.gemm.transb, cublasOperation_t::CUBLAS_OP_T);
+    }
+
+    #[test]
+    fn gemm_config_singletons_produce_valid_ld() {
+        // m=1 with stride 0 on outer dim -> ldb must be >= k (never 0).
+        let lhs = Layout::new((1, 4).into(), vec![0, 1], 0);
+        let rhs = Layout::new((4, 3).into(), vec![7, 1], 0);
+        let cfg = gemm_config(1.0f32, 0.0, (1, 1, 3, 4), &lhs, &rhs).unwrap();
+        assert_eq!(cfg.gemm.ldb, 4);
+        assert_eq!(cfg.gemm.lda, 7);
+        assert_eq!(cfg.gemm.transa, cublasOperation_t::CUBLAS_OP_N);
+        assert_eq!(cfg.gemm.transb, cublasOperation_t::CUBLAS_OP_N);
+
+        // k=1 with transposed strided row rhs [1, 5] stride [1, 7].
+        let lhs = Layout::new((6, 1).into(), vec![5, 1], 4);
+        let rhs = Layout::new((1, 5).into(), vec![1, 7], 6);
+        let cfg = gemm_config(1.0f32, 0.0, (1, 6, 5, 1), &lhs, &rhs).unwrap();
+        assert_eq!(cfg.gemm.ldb, 5);
+        assert_eq!(cfg.gemm.lda, 7);
+        assert_eq!(cfg.gemm.transb, cublasOperation_t::CUBLAS_OP_N);
+        assert_eq!(cfg.gemm.transa, cublasOperation_t::CUBLAS_OP_T);
+        assert_eq!(cfg.stride_a, 0);
+        assert_eq!(cfg.stride_b, 0);
+
+        // 4D singleton batch dim [2, 1, 4, 5] with padded outer stride [120, 20, 5, 1].
+        let lhs_4d = Layout::new((2, 1, 4, 5).into(), vec![120, 20, 5, 1], 0);
+        let rhs_4d = Layout::new((2, 1, 5, 3).into(), vec![45, 15, 3, 1], 0);
+        let cfg = gemm_config(1.0f32, 0.0, (2, 4, 3, 5), &lhs_4d, &rhs_4d).unwrap();
+        assert_eq!(cfg.batch_size, 2);
+        assert_eq!(cfg.stride_b, 120);
+        assert_eq!(cfg.stride_a, 45);
+        assert_eq!(cfg.stride_c, 12);
+    }
+
+    #[test]
+    fn gemm_config_rejects_overlap_and_i32_overflow() {
+        let rhs = Layout::contiguous((4, 4));
+        // Overlapping intra-matrix stride (2 < k=4).
+        let overlap = Layout::new((4, 4).into(), vec![2, 1], 0);
+        assert!(gemm_config(1.0f32, 0.0, (1, 4, 4, 4), &overlap, &rhs).is_err());
+        // Intra-matrix broadcast (stride 0 with m=4 > 1).
+        let bcast = Layout::new((4, 4).into(), vec![0, 1], 0);
+        assert!(gemm_config(1.0f32, 0.0, (1, 4, 4, 4), &bcast, &rhs).is_err());
+        // Both matrix strides > 1.
+        let both = Layout::new((4, 4).into(), vec![8, 2], 0);
+        assert!(gemm_config(1.0f32, 0.0, (1, 4, 4, 4), &both, &rhs).is_err());
+
+        // Overflow i32::MAX on ldb must return Err instead of silently wrapping.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let huge_ld = (i32::MAX as usize) + 1;
+            let lhs_huge = Layout::new((4, 4).into(), vec![huge_ld, 1], 0);
+            let err = gemm_config(1.0f32, 0.0, (1, 4, 4, 4), &lhs_huge, &rhs).unwrap_err();
+            assert!(
+                err.to_string().contains("exceeds i32::MAX"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }
