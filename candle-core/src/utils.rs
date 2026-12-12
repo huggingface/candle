@@ -380,6 +380,11 @@ pub fn init_global_threadpool() {
 }
 
 fn default_num_threads() -> usize {
+    static NUM_THREADS: OnceLock<usize> = OnceLock::new();
+    *NUM_THREADS.get_or_init(detect_default_num_threads)
+}
+
+fn detect_default_num_threads() -> usize {
     let physical = {
         #[cfg(target_os = "macos")]
         {
