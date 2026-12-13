@@ -3,7 +3,7 @@
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
-use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
+use crate::{CpuStorage, CpuStorageRef, CustomOp1, DType, Error, Layout, Result, Shape, Tensor, D};
 use candle_metal_kernels::{
     metal::{Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
@@ -84,6 +84,59 @@ pub struct MetalStorage {
     count: usize,
     /// The dtype is kept since buffers are untyped.
     dtype: DType,
+}
+
+pub(crate) struct CumsumLast;
+
+impl CustomOp1 for CumsumLast {
+    fn name(&self) -> &'static str {
+        "metal-cumsum"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        crate::bail!("metal-cumsum requires Metal storage")
+    }
+
+    fn metal_fwd(&self, storage: &MetalStorage, layout: &Layout) -> Result<(MetalStorage, Shape)> {
+        let device = storage.device();
+        let shape = layout.shape();
+        let count = shape.elem_count();
+        let columns = shape.dims()[shape.rank() - 1];
+        let dtype = storage.dtype();
+        let name = match dtype {
+            DType::F32 => "cumsum_f32",
+            DType::F16 => "cumsum_f16",
+            DType::BF16 => "cumsum_bf16",
+            dtype => crate::bail!("Metal cumsum does not support {dtype:?}"),
+        };
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(count, dtype)
+            .with_label("cumsum")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        candle_metal_kernels::call_cumsum(
+            &device.device,
+            &encoder,
+            &device.kernels,
+            name,
+            count / columns,
+            u32::try_from(columns)
+                .map_err(|_| Error::Msg("Metal cumsum axis is too long".into()))?,
+            buffer_o(storage.buffer(), layout, dtype),
+            &output,
+        )
+        .map_err(MetalError::from)?;
+        Ok((
+            MetalStorage::new(output, device.clone(), count, dtype),
+            shape.clone(),
+        ))
+    }
+
+    fn bwd(&self, _: &Tensor, _: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
+        let axis = [grad.rank() - 1];
+        Ok(Some(grad.flip(&axis)?.cumsum(D::Minus1)?.flip(&axis)?))
+    }
 }
 
 impl BackendStorage for MetalStorage {

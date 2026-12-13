@@ -2852,6 +2852,19 @@ impl Tensor {
             return Ok(self.clone());
         }
         let n_axis = self.dim(dim)?;
+        #[cfg(feature = "metal")]
+        if self.device().is_metal() && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if self.elem_count() == 0 || n_axis == 1 {
+                return Ok(self.clone());
+            }
+            let last = rank - 1;
+            return self
+                .transpose(dim, last)?
+                .contiguous()?
+                .apply_op1(crate::metal_backend::CumsumLast)?
+                .transpose(dim, last);
+        }
         let triu = Tensor::triu2(n_axis, self.dtype(), self.device())?;
         if rank == 1 {
             self.unsqueeze(0)?.matmul(&triu)?.squeeze(0)

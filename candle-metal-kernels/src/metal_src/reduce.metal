@@ -1552,3 +1552,84 @@ impl_rms_norm(rmsnorm_bf16, bfloat)
 impl_layer_norm(layernorm_bf16, bfloat)
 ROPE(rope_bf16, rope_i_bf16, rope_thd_bf16, bfloat)
 #endif
+
+template <typename T>
+METAL_FUNC void cumsum_row(
+    uint columns,
+    const device T *input,
+    device T *output,
+    threadgroup float *group_totals,
+    threadgroup float &carry,
+    uint thread_id,
+    uint group_size,
+    uint simd_group,
+    uint lane,
+    uint simd_size
+) {
+    constexpr uint values_per_thread = 4;
+    const uint simd_groups = group_size / simd_size;
+    if (thread_id == 0) {
+        carry = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Scan chunks of a row, retaining the previous chunk's sum in float32.
+    for (size_t start = 0; start < columns; start += group_size * values_per_thread) {
+        const size_t column = start + thread_id * values_per_thread;
+        float local[values_per_thread];
+        float total = 0.0f;
+        for (uint i = 0; i < values_per_thread; ++i) {
+            if (column + i < columns) {
+                total += float(input[column + i]);
+            }
+            local[i] = total;
+        }
+
+        const float within_group = simd_prefix_exclusive_sum(total);
+        if (lane == simd_size - 1) {
+            group_totals[simd_group] = within_group + total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float offset = carry;
+        for (uint i = 0; i < simd_group; ++i) {
+            offset += group_totals[i];
+        }
+        offset += within_group;
+        for (uint i = 0; i < values_per_thread && column + i < columns; ++i) {
+            output[column + i] = T(offset + local[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (thread_id == 0) {
+            for (uint i = 0; i < simd_groups; ++i) {
+                carry += group_totals[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#define CUMSUM(T, NAME)                                                               \
+kernel void NAME(                                                                     \
+    constant uint &columns [[buffer(0)]],                                             \
+    const device T *input [[buffer(1)]],                                              \
+    device T *output [[buffer(2)]],                                                   \
+    uint row [[threadgroup_position_in_grid]],                                        \
+    uint thread_id [[thread_index_in_threadgroup]],                                   \
+    uint group_size [[threads_per_threadgroup]],                                      \
+    uint simd_group [[simdgroup_index_in_threadgroup]],                                \
+    uint lane [[thread_index_in_simdgroup]],                                          \
+    uint simd_size [[threads_per_simdgroup]]                                           \
+) {                                                                                  \
+    threadgroup float group_totals[128];                                             \
+    threadgroup float carry;                                                         \
+    const size_t row_start = size_t(row) * columns;                                   \
+    cumsum_row(columns, input + row_start, output + row_start, group_totals, carry,    \
+               thread_id, group_size, simd_group, lane, simd_size);                   \
+}
+
+CUMSUM(float, cumsum_f32)
+CUMSUM(half, cumsum_f16)
+#if defined(__HAVE_BFLOAT__)
+CUMSUM(bfloat, cumsum_bf16)
+#endif
