@@ -29,3 +29,29 @@ fn test_pth_fortran_contiguous() {
         ]
     );
 }
+
+/// Pickle memoizes a container while it is still empty and fills it afterwards, so a later
+/// reference to the same container must see its final contents.
+#[test]
+fn test_pickle_shared_containers() {
+    use candle_core::pickle::{Object, Stack};
+
+    // Output of `pickle.dumps({"model": d, "ema": d, "l1": l, "l2": l}, protocol=2)`
+    // with `d = {"w": 1}` and `l = [2]`.
+    let data: &[u8] = b"\x80\x02}q\x00(X\x05\x00\x00\x00modelq\x01}q\x02X\x01\x00\x00\x00wq\x03K\x01sX\x03\x00\x00\x00emaq\x04h\x02X\x02\x00\x00\x00l1q\x05]q\x06K\x02aX\x02\x00\x00\x00l2q\x07h\x06u.";
+    let mut stack = Stack::empty();
+    stack.read_loop(&mut std::io::Cursor::new(data)).unwrap();
+    let dict = stack.finalize().unwrap().dict().unwrap();
+    let get = |key: &str| {
+        dict.iter()
+            .find(|(k, _)| k == &Object::Unicode(key.to_string()))
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    let d = Object::Dict(vec![(Object::Unicode("w".to_string()), Object::Int(1))]);
+    let l = Object::List(vec![Object::Int(2)]);
+    assert_eq!(get("model"), d);
+    assert_eq!(get("ema"), d);
+    assert_eq!(get("l1"), l);
+    assert_eq!(get("l2"), l);
+}
