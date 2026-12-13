@@ -297,7 +297,7 @@ impl RotatingCache {
     /// Returns the positions corresponding to all the elements that will be returned
     /// *after* adding `seq_len` to the cache.
     pub fn positions(&self, seq_len: usize) -> Vec<usize> {
-        if seq_len <= self.max_seq_len {
+        if seq_len < self.max_seq_len {
             let upd_offset = (self.offset + seq_len) % self.max_seq_len;
             let cache_out_len = (self.current_seq_len + seq_len).min(self.max_seq_len);
             (0..cache_out_len)
