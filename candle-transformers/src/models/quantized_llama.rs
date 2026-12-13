@@ -113,13 +113,15 @@ impl Module for MlpOrMoe {
                 // routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
                 // expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=self.num_experts).permute(2, 1, 0)
 
+                let update_rows =
+                    b_size * seq_len > 1 && xs.device().is_cpu() && xs.dtype() == DType::F32;
                 let mut ys = xs.zeros_like()?;
                 for (expert_idx, expert_layer) in experts.iter().enumerate() {
-                    let top_x = &top_x[expert_idx];
-                    if top_x.is_empty() {
+                    let rows = &top_x[expert_idx];
+                    if rows.is_empty() {
                         continue;
                     }
-                    let top_x = Tensor::new(top_x.as_slice(), xs.device())?;
+                    let top_x = Tensor::new(rows.as_slice(), xs.device())?;
                     let selected_rws =
                         Tensor::new(selected_rws[expert_idx].as_slice(), xs.device())?
                             .reshape(((), 1))?;
@@ -131,7 +133,17 @@ impl Module for MlpOrMoe {
                     let current_hidden_states = expert_layer.forward(&current_state)?;
                     let current_hidden_states =
                         current_hidden_states.broadcast_mul(&selected_rws)?;
-                    ys = ys.index_add(&top_x, &current_hidden_states, 0)?;
+                    if update_rows && !ys.track_op() && !current_hidden_states.track_op() {
+                        // index_add would copy the full output for each active expert.
+                        for (i, &row) in rows.iter().enumerate() {
+                            let row = row as usize;
+                            let sum =
+                                (ys.narrow(0, row, 1)? + current_hidden_states.narrow(0, i, 1)?)?;
+                            ys.slice_set(&sum, 0, row)?;
+                        }
+                    } else {
+                        ys = ys.index_add(&top_x, &current_hidden_states, 0)?;
+                    }
                 }
 
                 let ys = ys.reshape((b_size, seq_len, hidden_dim))?;
