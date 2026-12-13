@@ -996,6 +996,10 @@ impl Tensor {
     {
         let dim = dim.to_index(self.shape(), "roll")?;
         let dim_size = self.dim(dim)?;
+        if dim_size == 0 {
+            // Rolling an empty dimension is a no-op, and would otherwise divide by zero below.
+            return Ok(self.clone());
+        }
         let shift = shift.rem_euclid(dim_size as i32) as usize;
         if shift == 0 {
             Ok(self.clone())

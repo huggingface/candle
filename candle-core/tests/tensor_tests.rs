@@ -1869,6 +1869,10 @@ fn zero_dim(device: &Device) -> Result<()> {
     assert_eq!(t_mm.dims3()?, (4, 0, 3));
     let t_mm = t.t()?.matmul(&t)?;
     assert_eq!(t_mm.dims3()?, (4, 1, 1));
+    let t_roll = t.roll(1, 1)?;
+    assert_eq!(t_roll.dims3()?, (4, 0, 1));
+    let t_roll = t.roll(-3, 1)?;
+    assert_eq!(t_roll.dims3()?, (4, 0, 1));
     Ok(())
 }
 
