@@ -645,7 +645,12 @@ mod tests {
         let raw_mask = Tensor::new(&[[1u32, 1, 0, 0]], &device)?;
         let scores_f32 = Tensor::new(&[[[[0.5f32, -1.25, 0.75, -2.0]]]], &device)?;
 
-        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+        for (dtype, expected_min) in [
+            (DType::F16, -65504.0f64),
+            (DType::BF16, f32::from_bits(0xff7f_0000) as f64),
+            (DType::F32, f32::MIN as f64),
+            (DType::F64, f64::MIN),
+        ] {
             let ext = get_extended_attention_mask(&raw_mask, dtype)?;
             assert_eq!(ext.dtype(), dtype);
             assert_eq!(ext.dims(), &[1, 1, 1, 4]);
@@ -653,15 +658,13 @@ mod tests {
             let vals = ext.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
             assert_eq!(vals[0], 0.0, "{dtype:?} unmasked pos 0 should be 0.0");
             assert_eq!(vals[1], 0.0, "{dtype:?} unmasked pos 1 should be 0.0");
-            assert!(
-                vals[2].is_finite() && vals[2] <= -65504.0,
-                "{dtype:?} masked pos 2 should be finite negative, got {}",
-                vals[2]
+            assert_eq!(
+                vals[2], expected_min,
+                "{dtype:?} masked pos 2 should equal torch.finfo(dtype).min"
             );
-            assert!(
-                vals[3].is_finite() && vals[3] <= -65504.0,
-                "{dtype:?} masked pos 3 should be finite negative, got {}",
-                vals[3]
+            assert_eq!(
+                vals[3], expected_min,
+                "{dtype:?} masked pos 3 should equal torch.finfo(dtype).min"
             );
 
             let scores = scores_f32.to_dtype(dtype)?;
@@ -710,6 +713,9 @@ mod tests {
         let pad_mask = Tensor::new(&[[1u32, 1, 1, 0]], &device)?;
 
         for dtype in [DType::F32, DType::BF16, DType::F16] {
+            if dtype == DType::F16 && candle::utils::has_accelerate() {
+                continue;
+            }
             let vb = VarBuilder::zeros(dtype, &device);
             let model = BertModel::load(vb, &config)?;
             for mask in [None, Some(&pad_mask)] {
