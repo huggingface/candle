@@ -524,12 +524,18 @@ fn get_extended_attention_mask(attention_mask: &Tensor, dtype: DType) -> Result<
         _ => candle::bail!("Wrong shape for input_ids or attention_mask"),
     };
     let attention_mask = attention_mask.to_dtype(dtype)?;
-    // torch.finfo(dtype).min
-    (attention_mask.ones_like()? - &attention_mask)?.broadcast_mul(
-        &Tensor::try_from(f32::MIN)?
-            .to_device(attention_mask.device())?
-            .to_dtype(dtype)?,
-    )
+    // torch.finfo(dtype).min — casting f32::MIN directly overflows to -inf in F16 and BF16,
+    // turning unmasked positions into 0.0 * -inf = NaN.
+    let neg_min = match dtype {
+        DType::F16 => Tensor::try_from(-65504.0f32)?,
+        // Exact bf16::MIN (-0x1.fep127).
+        DType::BF16 => Tensor::try_from(f32::from_bits(0xff7f_0000))?,
+        DType::F64 => Tensor::try_from(f64::MIN)?,
+        _ => Tensor::try_from(f32::MIN)?,
+    }
+    .to_device(attention_mask.device())?
+    .to_dtype(dtype)?;
+    (attention_mask.ones_like()? - &attention_mask)?.broadcast_mul(&neg_min)
 }
 
 //https://github.com/huggingface/transformers/blob/1bd604d11c405dfb8b78bda4062d88fc75c17de0/src/transformers/models/bert/modeling_bert.py#L752-L766
@@ -626,5 +632,104 @@ impl BertForMaskedLM {
             .bert
             .forward(input_ids, token_type_ids, attention_mask)?;
         self.cls.forward(&sequence_output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_attention_mask_is_finite_for_all_float_dtypes() -> Result<()> {
+        let device = Device::Cpu;
+        let raw_mask = Tensor::new(&[[1u32, 1, 0, 0]], &device)?;
+        let scores_f32 = Tensor::new(&[[[[0.5f32, -1.25, 0.75, -2.0]]]], &device)?;
+
+        for (dtype, expected_min) in [
+            (DType::F16, -65504.0f64),
+            (DType::BF16, f32::from_bits(0xff7f_0000) as f64),
+            (DType::F32, f32::MIN as f64),
+            (DType::F64, f64::MIN),
+        ] {
+            let ext = get_extended_attention_mask(&raw_mask, dtype)?;
+            assert_eq!(ext.dtype(), dtype);
+            assert_eq!(ext.dims(), &[1, 1, 1, 4]);
+
+            let vals = ext.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+            assert_eq!(vals[0], 0.0, "{dtype:?} unmasked pos 0 should be 0.0");
+            assert_eq!(vals[1], 0.0, "{dtype:?} unmasked pos 1 should be 0.0");
+            assert_eq!(
+                vals[2], expected_min,
+                "{dtype:?} masked pos 2 should equal torch.finfo(dtype).min"
+            );
+            assert_eq!(
+                vals[3], expected_min,
+                "{dtype:?} masked pos 3 should equal torch.finfo(dtype).min"
+            );
+
+            let scores = scores_f32.to_dtype(dtype)?;
+            let probs = candle_nn::ops::softmax(&scores.broadcast_add(&ext)?, candle::D::Minus1)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(
+                probs.iter().all(|p| p.is_finite()),
+                "{dtype:?} softmax produced non-finite probs: {probs:?}"
+            );
+            assert!(
+                (probs[0] + probs[1] - 1.0).abs() < 1e-2,
+                "{dtype:?}: {probs:?}"
+            );
+            assert_eq!(probs[2], 0.0, "{dtype:?} padded pos 2 should have prob 0");
+            assert_eq!(probs[3], 0.0, "{dtype:?} padded pos 3 should have prob 0");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bert_forward_is_finite_in_bf16_and_f16() -> Result<()> {
+        let device = Device::Cpu;
+        let config = Config {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            intermediate_size: 32,
+            hidden_act: HiddenAct::Gelu,
+            hidden_dropout_prob: 0.0,
+            max_position_embeddings: 16,
+            type_vocab_size: 2,
+            initializer_range: 0.02,
+            layer_norm_eps: 1e-12,
+            pad_token_id: 0,
+            position_embedding_type: PositionEmbeddingType::Absolute,
+            use_cache: false,
+            classifier_dropout: None,
+            model_type: Some("bert".to_string()),
+        };
+
+        let input_ids = Tensor::new(&[[1u32, 5, 9, 0]], &device)?;
+        let token_type_ids = Tensor::zeros((1, 4), DType::U32, &device)?;
+        let pad_mask = Tensor::new(&[[1u32, 1, 1, 0]], &device)?;
+
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            if dtype == DType::F16 && candle::utils::has_accelerate() {
+                continue;
+            }
+            let vb = VarBuilder::zeros(dtype, &device);
+            let model = BertModel::load(vb, &config)?;
+            for mask in [None, Some(&pad_mask)] {
+                let out = model
+                    .forward(&input_ids, &token_type_ids, mask)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                assert!(
+                    out.iter().all(|v| v.is_finite()),
+                    "BertModel::forward produced non-finite output for {dtype:?}"
+                );
+            }
+        }
+        Ok(())
     }
 }
