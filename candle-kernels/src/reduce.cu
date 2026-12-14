@@ -227,7 +227,9 @@ __device__ void layernorm(const T * x, T * dst, const T * alpha, const T * beta,
     }
 
     const float mean = mean_var.x / ncols;
-    const float var = mean_var.y / ncols - mean * mean;
+    const float raw_var = mean_var.y / ncols - mean * mean;
+    // Clamp negative rounding error from single-pass cancellation while preserving NaN (fmaxf swallows NaN).
+    const float var = raw_var < 0.0f ? 0.0f : raw_var;
     const float inv_std = rsqrtf(var + eps);
 
     if (alpha == nullptr && beta == nullptr) {

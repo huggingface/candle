@@ -740,14 +740,16 @@ impl candle::CustomOp3 for LayerNorm {
                 .zip(dst.par_chunks_mut(dim_m1))
                 .for_each(|(src, dst)| {
                     let mut sum = 0f32;
-                    let mut sum2 = 0f32;
                     for v in src {
-                        let v = v.as_();
-                        sum += v;
-                        sum2 += v * v;
+                        sum += v.as_();
                     }
                     let mean = sum / dim_m1 as f32;
-                    let var = sum2 / dim_m1 as f32 - mean * mean;
+                    let mut var_sum = 0f32;
+                    for v in src {
+                        let diff = v.as_() - mean;
+                        var_sum += diff * diff;
+                    }
+                    let var = var_sum / dim_m1 as f32;
                     let inv_std = (var + eps).sqrt().recip();
                     for ((d, s), (alpha, beta)) in
                         dst.iter_mut().zip(src.iter()).zip(alpha.iter().zip(beta))
