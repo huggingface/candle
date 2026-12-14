@@ -110,3 +110,47 @@ fn layer_norm_gamma_beta_aliases() -> Result<()> {
     assert_eq!(ln.bias().unwrap().dims(), &[4]);
     Ok(())
 }
+
+#[test]
+fn layer_norm_constant_and_large_mean_no_nan() -> Result<()> {
+    let device = &Device::Cpu;
+    let ncols = 64;
+    let w = Tensor::ones(ncols, DType::F32, device)?;
+    let b = Tensor::zeros(ncols, DType::F32, device)?;
+    let ln = LayerNorm::new(w, b, 1e-5);
+
+    // Constant finite vector where single-pass `E[x^2] - E[x]^2` evaluates to `-0.0087890625f`,
+    // making `var + 1e-5f < 0` and producing NaN via `(var + eps).sqrt().recip()`.
+    let c = f32::from_bits(0x42c8_3f36); // 100.123459f32
+    let inp = Tensor::full(c, (1, ncols), device)?;
+    let out = ln.forward(&inp)?.flatten_all()?.to_vec1::<f32>()?;
+    assert_eq!(out.len(), ncols);
+    for &v in &out {
+        assert!(v.is_finite(), "expected finite output, got {v}");
+        assert!(
+            v.abs() < 0.05,
+            "expected near-zero for constant input, got {v}"
+        );
+    }
+
+    // Large mean + small variance: two-pass variance stays accurate without cancellation.
+    let mut vals = vec![10_000.0f32; ncols];
+    for v in vals.iter_mut().step_by(2) {
+        *v = 10_001.0f32;
+    }
+    let inp2 = Tensor::from_vec(vals, (1, ncols), device)?;
+    let out2 = ln.forward(&inp2)?.flatten_all()?.to_vec1::<f32>()?;
+    for (i, &v) in out2.iter().enumerate() {
+        let expected = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        assert!(
+            (v - expected).abs() < 1e-3,
+            "idx {i}: expected {expected}, got {v}"
+        );
+    }
+
+    // NaN inputs must still propagate as NaN.
+    let nan_inp = Tensor::full(f32::NAN, (1, ncols), device)?;
+    let nan_out = ln.forward(&nan_inp)?.flatten_all()?.to_vec1::<f32>()?;
+    assert!(nan_out.iter().all(|v| v.is_nan()));
+    Ok(())
+}
