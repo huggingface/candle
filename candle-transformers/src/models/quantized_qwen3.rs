@@ -12,7 +12,7 @@ use candle::quantized::{gguf_file, QTensor};
 use candle::{DType, Device, Result, Storage, Tensor};
 use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
 use candle_nn::attention::{flash_attn, AttnMask};
-use candle_nn::kv_cache::{ConcatKvCache, InterleavedKvCache, RawInterleavedKvCache};
+use candle_nn::kv_cache::{ConcatKvCache, InterleavedKvCache, KvCache, RawInterleavedKvCache};
 use candle_nn::{Activation, Embedding, Module};
 use std::io::{Read, Seek};
 use std::sync::Arc;
@@ -166,6 +166,7 @@ struct AttentionWeights {
     hidden_size: usize,
     rotary_emb: Arc<RotaryEmbedding>,
     kv_cache: Option<ConcatKvCache>,
+    metal_cache: Option<KvCache>,
     interleaved_cache: Option<InterleavedKvCache>,
     raw_cache: Option<RawInterleavedKvCache>,
     span_attn: tracing::Span,
@@ -195,12 +196,19 @@ impl AttentionWeights {
         let k_norm = gg.rms_norm(&format!("{prefix}.attn_k_norm.weight"), rms_norm_eps)?;
 
         // CPU: use interleaved + raw caches for flash attention
-        // GPU: use standard concat KV cache (fallback path)
+        // Metal: a growable KV cache filled in place, read by the fused SDPA kernel
+        // GPU otherwise: use standard concat KV cache (fallback path)
         let on_cpu = device.is_cpu();
-        let kv_cache = if on_cpu {
+        let on_metal = device.is_metal();
+        let kv_cache = if on_cpu || on_metal {
             None
         } else {
             Some(ConcatKvCache::new(2))
+        };
+        let metal_cache = if on_metal {
+            Some(KvCache::new(2, METAL_KV_CACHE_STEP))
+        } else {
+            None
         };
         let interleaved_cache = if on_cpu {
             Some(InterleavedKvCache::new(head_dim))
@@ -229,6 +237,7 @@ impl AttentionWeights {
             hidden_size,
             rotary_emb,
             kv_cache,
+            metal_cache,
             interleaved_cache,
             raw_cache,
             span_attn,
@@ -352,6 +361,33 @@ impl AttentionWeights {
                 let ctx = ctx.transpose(1, 2)?;
                 ctx.reshape((b, l, self.hidden_size))?.apply(&self.o_proj)
             }
+        } else if let Some(cache) = self.metal_cache.as_mut() {
+            // Metal: append to the in-place cache and run the fused SDPA kernel. It
+            // handles grouped-query attention natively, so K and V are never widened
+            // to every query head, and no (heads x q x kv) score matrix is built.
+            // The cache is kept in f16: half the memory and bandwidth of f32, which
+            // matters most at long context, with no loss the model can notice.
+            let out_dtype = q.dtype();
+            let (k, v) = cache.append(
+                &k.to_dtype(METAL_KV_DTYPE)?.contiguous()?,
+                &v.to_dtype(METAL_KV_DTYPE)?.contiguous()?,
+            )?;
+            let q = q.to_dtype(METAL_KV_DTYPE)?.contiguous()?;
+            let scale = 1.0 / (self.head_dim as f32).sqrt();
+            let mask = match attn_mask {
+                Some(m) if l > 1 => {
+                    let kv_len = k.dim(2)?;
+                    Some(
+                        m.to_dtype(METAL_KV_DTYPE)?
+                            .broadcast_as((b, self.num_heads, l, kv_len))?,
+                    )
+                }
+                _ => None,
+            };
+            let ctx = candle_nn::ops::sdpa(&q, &k, &v, mask.as_ref(), false, scale, 1.0)?
+                .to_dtype(out_dtype)?;
+            let ctx = ctx.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
+            self.o_proj.forward(&ctx)
         } else {
             // Standard matmul attention (no flash)
             let (k, v) = self.kv_cache.as_mut().unwrap().append(&k, &v)?;
@@ -381,6 +417,9 @@ impl AttentionWeights {
         if let Some(c) = &mut self.kv_cache {
             c.reset();
         }
+        if let Some(c) = &mut self.metal_cache {
+            c.reset();
+        }
         if let Some(c) = &mut self.interleaved_cache {
             c.reset();
         }
@@ -389,6 +428,13 @@ impl AttentionWeights {
         }
     }
 }
+
+/// How many positions the Metal KV cache allocates at a time; it grows by this much
+/// when full, so a long context costs one copy per step rather than one per token.
+const METAL_KV_CACHE_STEP: usize = 512;
+
+/// The dtype of the Metal KV cache and the SDPA inputs.
+const METAL_KV_DTYPE: DType = DType::F16;
 
 #[derive(Debug, Clone)]
 struct LayerWeights {
