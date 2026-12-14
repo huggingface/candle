@@ -15,6 +15,20 @@ use pliron::irbuild::listener::DummyListener;
 
 type Ins<'a> = &'a mut dyn pliron::irbuild::inserter::Inserter;
 
+/// Call `f` with each block's op list, depth first.
+pub fn for_each_block(ctx: &Context, op: OpId, f: &mut impl FnMut(&[OpId])) {
+    use pliron::linked_list::ContainsLinkedList;
+    for r in op.deref(ctx).regions() {
+        for b in r.deref(ctx).iter(ctx) {
+            let ops: Vec<OpId> = b.deref(ctx).iter(ctx).collect();
+            f(&ops);
+            for &inner in &ops {
+                for_each_block(ctx, inner, f);
+            }
+        }
+    }
+}
+
 /// A function's entry block.
 pub(crate) fn entry_block(ctx: &pliron::context::Context, func: OpId) -> Option<BlockId> {
     use pliron::linked_list::ContainsLinkedList;

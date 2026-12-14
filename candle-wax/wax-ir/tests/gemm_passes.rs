@@ -162,7 +162,7 @@ fn gemv_recognized_correctly() {
         .expect("gemv recognized as gemm pattern");
 
     assert_eq!((p.bm, p.bn, p.bk), (1, 32, 1));
-    assert_eq!(p.k(), 64);
+    assert_eq!(p.k(), Some(64));
 }
 
 #[test]
@@ -180,6 +180,13 @@ fn split_k_stamp_survives_gemv_rewrite() {
         n: 4096,
         sg: 8,
         lanes: 32,
+        ldb: 4096,
+        ldc: 4096,
+        splits: 1,
+        batch: 1,
+        a_batch: 0,
+        b_batch: 0,
+        c_batch: 0,
     });
     let res = pass
         .run(func, &mut m.ctx, &mut analyses)

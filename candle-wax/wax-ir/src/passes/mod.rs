@@ -4,6 +4,7 @@
 //! taking a direct dependency on pliron.
 
 pub mod cross_loop_reuse;
+pub mod dead_code;
 pub mod fixpoint;
 pub mod fragment_set;
 pub mod gemm_analysis;
@@ -12,6 +13,7 @@ pub mod launch;
 pub mod split_k;
 pub mod uniformity;
 pub mod utils;
+pub mod view_extent;
 pub use fixpoint::{Fixpoint, FixpointErr};
 pub use launch::Launch;
 pub use pliron::pass::{Analysis, AnalysisManager, Pass, PassManager, PassResult, Passes};
