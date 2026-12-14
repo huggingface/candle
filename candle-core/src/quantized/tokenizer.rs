@@ -71,6 +71,7 @@ struct Pipeline {
     pretokenizer: Option<PreTokenizerWrapper>,
     decoder: Option<DecoderWrapper>,
     post_processor: Option<PostProcessorWrapper>,
+    ignore_merges: bool,
 }
 
 impl Pipeline {
@@ -115,9 +116,10 @@ fn pipeline_from_pre(pre: &str) -> Result<Pipeline> {
             )?),
             decoder: Some(ByteLevelDecoder::new(false, false, false).into()),
             post_processor: Some(ByteLevelProcessor::new(false, false, false).into()),
+            ignore_merges: false,
         },
         // Matches Smaug/Llama3 style byte-level BPE
-        "smaug-bpe" | "lfm2" | "llama3" => Pipeline {
+        "smaug-bpe" | "lfm2" | "llama3" | "llama-v3" | "llama-bpe" => Pipeline {
             normalizer: None,
             pretokenizer: Some(pre_tokenizer_sequence(
                 REGEX_LLAMA3,
@@ -125,6 +127,7 @@ fn pipeline_from_pre(pre: &str) -> Result<Pipeline> {
             )?),
             decoder: Some(ByteLevelDecoder::new(true, true, true).into()),
             post_processor: Some(ByteLevelProcessor::new(true, false, true).into()),
+            ignore_merges: pre != "smaug-bpe",
         },
         // Default GPT-2 style BPE
         _ => Pipeline {
@@ -132,6 +135,7 @@ fn pipeline_from_pre(pre: &str) -> Result<Pipeline> {
             pretokenizer: Some(ByteLevelPre::default().into()),
             decoder: Some(ByteLevelDecoder::default().into()),
             post_processor: Some(ByteLevelProcessor::default().into()),
+            ignore_merges: false,
         },
     })
 }
@@ -232,18 +236,20 @@ impl TokenizerFromGguf for Tokenizer {
             builder = builder.byte_fallback(val.to_bool()?);
         }
 
-        if let Ok(val) = metadata_value(ct, "tokenizer.ggml.ignore_merges") {
-            builder = builder.ignore_merges(val.to_bool()?);
-        }
-
-        let bpe = builder.build().map_err(Error::wrap)?;
-        let mut tokenizer = Tokenizer::new(bpe);
-
         let pre = metadata_value(ct, "tokenizer.ggml.pre")
             .and_then(|v| v.to_string())
             .map(|s| s.to_string())
             .unwrap_or_else(|_| "gpt2".to_string());
         let pipeline = pipeline_from_pre(pre.as_str())?;
+
+        let ignore_merges = match metadata_value(ct, "tokenizer.ggml.ignore_merges") {
+            Ok(val) => val.to_bool()?,
+            Err(_) => pipeline.ignore_merges,
+        };
+        builder = builder.ignore_merges(ignore_merges);
+
+        let bpe = builder.build().map_err(Error::wrap)?;
+        let mut tokenizer = Tokenizer::new(bpe);
         let post_processor_base = pipeline.post_processor.clone();
 
         let add_bos = metadata_value(ct, "tokenizer.ggml.add_bos_token")
@@ -369,6 +375,75 @@ mod tests {
                 "\u{120}foo"
             ]
         );
+    }
+
+    fn byte_level_bpe_content(pre: &str) -> gguf_file::Content {
+        let tokens = ["a", "b", "c", "ab", "abc"];
+        let metadata = [
+            (
+                "tokenizer.ggml.model",
+                gguf_file::Value::String("gpt2".to_string()),
+            ),
+            (
+                "tokenizer.ggml.pre",
+                gguf_file::Value::String(pre.to_string()),
+            ),
+            (
+                "tokenizer.ggml.tokens",
+                gguf_file::Value::Array(
+                    tokens
+                        .iter()
+                        .map(|t| gguf_file::Value::String(t.to_string()))
+                        .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.merges",
+                gguf_file::Value::Array(vec![gguf_file::Value::String("a b".to_string())]),
+            ),
+        ];
+        gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata: metadata
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            tensor_infos: Default::default(),
+            tensor_data_offset: 0,
+        }
+    }
+
+    fn encode_ids(pre: &str, text: &str) -> Vec<u32> {
+        let tokenizer = Tokenizer::from_gguf(&byte_level_bpe_content(pre)).unwrap();
+        tokenizer.encode(text, false).unwrap().get_ids().to_vec()
+    }
+
+    #[test]
+    fn llama3_family_pre_tokenizer_names_share_the_llama3_pipeline() {
+        for pre in ["llama-bpe", "llama-v3"] {
+            assert_eq!(splits(pre, SAMPLE), splits("llama3", SAMPLE));
+        }
+    }
+
+    #[test]
+    fn llama3_family_looks_up_whole_words_before_merging() {
+        for pre in ["llama3", "llama-v3", "llama-bpe", "lfm2"] {
+            assert_eq!(encode_ids(pre, "abc"), [4]);
+        }
+        for pre in ["smaug-bpe", "qwen2", "gpt2"] {
+            assert_eq!(encode_ids(pre, "abc"), [3, 2]);
+        }
+    }
+
+    #[test]
+    fn ignore_merges_metadata_overrides_the_pre_tokenizer_default() {
+        let mut content = byte_level_bpe_content("llama-bpe");
+        content.metadata.insert(
+            "tokenizer.ggml.ignore_merges".to_string(),
+            gguf_file::Value::Bool(false),
+        );
+        let tokenizer = Tokenizer::from_gguf(&content).unwrap();
+        assert_eq!(tokenizer.encode("abc", false).unwrap().get_ids(), [3, 2]);
     }
 
     #[test]
