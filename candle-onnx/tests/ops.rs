@@ -5841,6 +5841,24 @@ fn make_reduce_sum_graph_helper(
 }
 
 #[test]
+fn test_legacy_reduction_axes_attribute() -> Result<()> {
+    let x = Tensor::from_vec(vec![3f32, 4., 6., 8.], (2, 2), &Device::Cpu)?;
+    for (op, expected) in [("ReduceSum", [7., 14.]), ("ReduceL2", [5., 10.])] {
+        let axes = AttributeProto {
+            name: "axes".to_string(),
+            r#type: AttributeType::Ints.into(),
+            ints: vec![-1],
+            ..Default::default()
+        };
+        let model = make_graph_helper(op, &["x"], &["y"], vec![axes]);
+        let out = simple_eval(&model, HashMap::from([("x".to_string(), x.clone())]))?;
+        assert_eq!(out["y"].dims(), &[2, 1]);
+        assert_eq!(out["y"].flatten_all()?.to_vec1::<f32>()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_reduce_sum_default_axes_keepdims() -> Result<()> {
     let manual_graph = make_reduce_sum_graph_helper(&["data", "axes"], &["reduced"], Some(1), None);
 
