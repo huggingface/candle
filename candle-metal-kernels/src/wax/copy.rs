@@ -20,6 +20,12 @@ fn memo() -> &'static wax_cache::Memo<Key, Arc<WaxPipeline>> {
     P.get_or_init(Default::default)
 }
 
+/// Elements processed per threadgroup.
+/// Snap to a fixed grid of [32, 64, 128, 256] to cap module cache growth.
+fn block(length: usize) -> usize {
+    length.clamp(32, 256).next_power_of_two()
+}
+
 fn pipeline(device: &Device, key: &Key) -> Result<Arc<WaxPipeline>, MetalKernelError> {
     memo().get_or_build(key, || {
         let disk = format!(
@@ -66,7 +72,7 @@ pub fn call_wax_copy2d(
     let elem = wax_kernels::copy2d::dtype_for_width(elem_bytes).ok_or_else(|| {
         MetalKernelError::LoadLibraryError(format!("wax copy2d: no dtype of {elem_bytes} bytes"))
     })?;
-    let block = wax_kernels::copy2d::block(d2);
+    let block = block(d2);
     let entry = wax_kernels::copy2d::entry_for(d2, block);
     let pipeline = pipeline(device, &Key { elem, block, entry })?;
 

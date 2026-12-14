@@ -5,10 +5,7 @@ pub mod metal;
 pub mod source;
 pub mod utils;
 #[cfg(feature = "wax")]
-pub mod wax_gemm;
-#[cfg(feature = "wax")]
-mod wax_metal_cache;
-
+pub mod wax;
 pub use err::MetalKernelError;
 pub use kernel::Kernels;
 pub use kernels::{
@@ -16,9 +13,10 @@ pub use kernels::{
     fill::*, indexing::*, quantized::*, quantized_moe::*, random::*, reduce::*, sdpa::*, sort::*,
     ternary::*, unary, unary::*, GemmDType, GgmlDType,
 };
+pub use metal::Value;
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoder, ComputePipeline, ConstantValues, Device, Function,
-    Library, MTLResourceOptions, Value,
+    Library, MTLResourceOptions,
 };
 use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode, MTLSize};
 use source::Source;
