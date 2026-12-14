@@ -3,7 +3,6 @@ use crate::onnx::tensor_proto::DataType;
 use crate::onnx::{self, GraphProto};
 use candle::Module;
 use candle::{bail, DType, Device, IndexOp, Result, Tensor};
-use candle_nn::activation::PReLU;
 use std::collections::{HashMap, HashSet};
 
 pub type Value = Tensor;
@@ -1077,7 +1076,8 @@ fn simple_eval_(
                 let input = get(&node.input[0])?;
                 let slope = get(&node.input[1])?;
 
-                let output = PReLU::new(slope.clone(), false).forward(input)?;
+                let zeros = input.zeros_like()?;
+                let output = (input.maximum(&zeros)? + input.minimum(&zeros)?.broadcast_mul(slope)?)?;
                 values.insert(node.output[0].clone(), output);
             }
             "Ceil" => {
