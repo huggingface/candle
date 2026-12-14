@@ -1332,6 +1332,16 @@ fn quantized_matmul_q4k_repack_fallback_cpu() -> Result<()> {
     test_matmul(&Device::Cpu, (1, 3, 8, 256), GgmlDType::Q4K)
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn quantized_matmul_q6k_vector_metal() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 13] {
+        test_matmul(&device, (1, 1, n, 512), GgmlDType::Q6K)?;
+    }
+    Ok(())
+}
+
 quantized_matmul!(
     quantized_matmul_q8_1_bis,
     quantized_matmul_q8_1_cpu,

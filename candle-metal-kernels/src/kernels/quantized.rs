@@ -96,7 +96,7 @@ pub fn call_quantized_matmul_mv_t(
         GgmlDType::Q6K => {
             let nth0 = 2;
             let nth1 = 32;
-            let align = 2;
+            let align = 4;
             (nth0, nth1, align)
         }
         GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::Q8K => {
