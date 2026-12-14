@@ -453,6 +453,31 @@ mod tests {
     }
 
     #[test]
+    fn pooled_buffers_are_reused_only_within_their_size_class() -> crate::Result<()> {
+        use crate::backend::BackendDevice;
+        let device = MetalDevice::new(0)?;
+        let large = device.new_buffer(16 << 20, DType::F32, "large")?;
+        let large_length = large.length();
+        drop(large);
+
+        let small = device.new_buffer(1 << 20, DType::F32, "small")?;
+        assert_eq!(small.length(), 4 << 20);
+        drop(small);
+
+        let reused = device.new_buffer((16 << 20) - 1, DType::F32, "reused")?;
+        assert_eq!(reused.length(), large_length);
+        let pooled: usize = device
+            .private_buffers
+            .read()
+            .map_err(MetalError::from)?
+            .values()
+            .map(|buffers| buffers.len())
+            .sum();
+        assert_eq!(pooled, 2);
+        Ok(())
+    }
+
+    #[test]
     fn test_buf_size_bf16_f16_scalar() {
         // BF16 and F16 are 2 bytes per element. A scalar tensor requests
         // a 2-byte buffer. This must not be rounded down to 1.
@@ -461,17 +486,9 @@ mod tests {
 }
 
 fn find_available_buffer(size: usize, buffers: &BufferMap) -> Option<Arc<Buffer>> {
-    let mut best_buffer: Option<&Arc<Buffer>> = None;
-    let mut best_buffer_size = usize::MAX;
-    for (buffer_size, subbuffers) in buffers.iter() {
-        if buffer_size >= &size && buffer_size < &best_buffer_size {
-            for sub in subbuffers {
-                if Arc::strong_count(sub) == 1 {
-                    best_buffer = Some(sub);
-                    best_buffer_size = *buffer_size;
-                }
-            }
-        }
-    }
-    best_buffer.cloned()
+    buffers
+        .get(&buf_size(size))?
+        .iter()
+        .find(|buffer| Arc::strong_count(buffer) == 1)
+        .cloned()
 }
