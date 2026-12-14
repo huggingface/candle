@@ -1,10 +1,16 @@
 use crate::quantized::gguf_file;
 use crate::{Context, Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tokenizers::{
-    decoders::{byte_level::ByteLevel as ByteLevelDecoder, DecoderWrapper},
+    decoders::{
+        byte_fallback::ByteFallback, byte_level::ByteLevel as ByteLevelDecoder, fuse::Fuse,
+        sequence::Sequence as DecoderSequence, strip::Strip, DecoderWrapper,
+    },
     models::bpe::{Vocab, BPE},
-    normalizers::{unicode::NFC, NormalizerWrapper},
+    normalizers::{
+        prepend::Prepend, replace::Replace, unicode::NFC, utils::Sequence as NormalizerSequence,
+        NormalizerWrapper,
+    },
     pre_tokenizers::{
         byte_level::ByteLevel as ByteLevelPre,
         sequence::Sequence,
@@ -53,6 +59,118 @@ fn value_to_string_array(v: &gguf_file::Value, name: &str) -> Result<Vec<String>
                 .with_context(|| format!("`{name}` element is not a string: {v:?}"))
         })
         .collect()
+}
+
+fn value_to_f32_array(v: &gguf_file::Value, name: &str) -> Result<Vec<f32>> {
+    let arr = v
+        .to_vec()
+        .with_context(|| format!("`{name}` is not an array"))?;
+    arr.iter()
+        .map(|v| {
+            v.to_f32()
+                .with_context(|| format!("`{name}` element is not an f32: {v:?}"))
+        })
+        .collect()
+}
+
+const SENTENCEPIECE_SPACE: &str = "\u{2581}";
+
+fn sentencepiece_merges(tokens: &[String], scores: &[f32]) -> Vec<(String, String)> {
+    let ids: HashMap<&str, usize> = tokens
+        .iter()
+        .enumerate()
+        .map(|(id, token)| (token.as_str(), id))
+        .collect();
+    let mut merges = Vec::new();
+    for (id, token) in tokens.iter().enumerate() {
+        for (split, _) in token.char_indices().skip(1) {
+            let (left, right) = token.split_at(split);
+            if let (Some(&left_id), Some(&right_id)) = (ids.get(left), ids.get(right)) {
+                merges.push((scores[id], id, left_id, right_id));
+            }
+        }
+    }
+    merges.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    merges
+        .into_iter()
+        .map(|(_, _, left, right)| (tokens[left].clone(), tokens[right].clone()))
+        .collect()
+}
+
+fn sentencepiece_tokenizer(ct: &gguf_file::Content, tokens: &[String]) -> Result<Tokenizer> {
+    let scores = value_to_f32_array(
+        metadata_value(ct, "tokenizer.ggml.scores")?,
+        "tokenizer.ggml.scores",
+    )?;
+    if scores.len() != tokens.len() {
+        crate::bail!(
+            "`tokenizer.ggml.scores` has {} entries for {} tokens",
+            scores.len(),
+            tokens.len()
+        )
+    }
+    let vocab: Vocab = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.clone(), i as u32))
+        .collect();
+    let merges = sentencepiece_merges(tokens, &scores);
+    let mut builder = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .byte_fallback(true)
+        .fuse_unk(true);
+    for key in [
+        "tokenizer.ggml.unknown_token_id",
+        "tokenizer.ggml.unk_token_id",
+    ] {
+        if let Ok(val) = metadata_value(ct, key) {
+            let token_id = gguf_value_to_u32(val)?;
+            if let Some(token) = tokens.get(token_id as usize) {
+                builder = builder.unk_token(token.clone());
+            }
+            break;
+        }
+    }
+    let bpe = builder.build().map_err(Error::wrap)?;
+    let mut tokenizer = Tokenizer::new(bpe);
+
+    let add_space_prefix = match metadata_value(ct, "tokenizer.ggml.add_space_prefix") {
+        Ok(val) => val.to_bool()?,
+        Err(_) => true,
+    };
+    let escape_spaces: NormalizerWrapper = Replace::new(" ", SENTENCEPIECE_SPACE)
+        .map_err(Error::wrap)?
+        .into();
+    let normalizer = if add_space_prefix {
+        NormalizerSequence::new(vec![
+            Prepend::new(SENTENCEPIECE_SPACE.to_string()).into(),
+            escape_spaces,
+        ])
+        .into()
+    } else {
+        escape_spaces
+    };
+    tokenizer
+        .with_normalizer(Some(normalizer))
+        .map_err(Error::wrap)?;
+
+    let mut decoders: Vec<DecoderWrapper> = vec![
+        Replace::new(SENTENCEPIECE_SPACE, " ")
+            .map_err(Error::wrap)?
+            .into(),
+        ByteFallback::new().into(),
+        Fuse::new().into(),
+    ];
+    if add_space_prefix {
+        decoders.push(Strip::new(' ', 1, 0).into());
+    }
+    tokenizer.with_decoder(Some(DecoderSequence::new(decoders)));
+    Ok(tokenizer)
 }
 
 fn merges_from_value(v: &gguf_file::Value) -> Result<Vec<(String, String)>> {
@@ -199,52 +317,62 @@ fn template_processor(
     Some(PostProcessorWrapper::Template(proc))
 }
 
+fn byte_level_tokenizer(
+    ct: &gguf_file::Content,
+    tokens: &[String],
+) -> Result<(Tokenizer, Option<PostProcessorWrapper>)> {
+    let vocab: Vocab = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.clone(), i as u32))
+        .collect();
+    let merges = merges_from_value(metadata_value(ct, "tokenizer.ggml.merges")?)?;
+
+    let mut builder = BPE::builder().vocab_and_merges(vocab, merges);
+
+    if let Ok(val) = metadata_value(ct, "tokenizer.ggml.unk_token_id") {
+        let token_id = gguf_value_to_u32(val)?;
+        if let Some(token) = tokens.get(token_id as usize) {
+            builder = builder.unk_token(token.clone());
+        }
+    }
+
+    if let Ok(val) = metadata_value(ct, "tokenizer.ggml.byte_fallback") {
+        builder = builder.byte_fallback(val.to_bool()?);
+    }
+
+    let pre = metadata_value(ct, "tokenizer.ggml.pre")
+        .and_then(|v| v.to_string())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "gpt2".to_string());
+    let pipeline = pipeline_from_pre(pre.as_str())?;
+
+    if let Ok(val) = metadata_value(ct, "tokenizer.ggml.ignore_merges") {
+        builder = builder.ignore_merges(val.to_bool()?);
+    }
+
+    let bpe = builder.build().map_err(Error::wrap)?;
+    let mut tokenizer = Tokenizer::new(bpe);
+    let post_processor_base = pipeline.post_processor.clone();
+
+    pipeline.apply(&mut tokenizer)?;
+    Ok((tokenizer, post_processor_base))
+}
+
 impl TokenizerFromGguf for Tokenizer {
     fn from_gguf(ct: &gguf_file::Content) -> Result<Self> {
         let model_kind = metadata_value(ct, "tokenizer.ggml.model")?
             .to_string()?
             .to_lowercase();
-        if model_kind != "gpt2" {
-            crate::bail!("unsupported tokenizer model `{model_kind}`");
-        }
-
         let tokens = value_to_string_array(
             metadata_value(ct, "tokenizer.ggml.tokens")?,
             "tokenizer.ggml.tokens",
         )?;
-        let vocab: Vocab = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.clone(), i as u32))
-            .collect();
-        let merges = merges_from_value(metadata_value(ct, "tokenizer.ggml.merges")?)?;
-
-        let mut builder = BPE::builder().vocab_and_merges(vocab, merges);
-
-        if let Ok(val) = metadata_value(ct, "tokenizer.ggml.unk_token_id") {
-            let token_id = gguf_value_to_u32(val)?;
-            if let Some(token) = tokens.get(token_id as usize) {
-                builder = builder.unk_token(token.clone());
-            }
-        }
-
-        if let Ok(val) = metadata_value(ct, "tokenizer.ggml.byte_fallback") {
-            builder = builder.byte_fallback(val.to_bool()?);
-        }
-
-        if let Ok(val) = metadata_value(ct, "tokenizer.ggml.ignore_merges") {
-            builder = builder.ignore_merges(val.to_bool()?);
-        }
-
-        let bpe = builder.build().map_err(Error::wrap)?;
-        let mut tokenizer = Tokenizer::new(bpe);
-
-        let pre = metadata_value(ct, "tokenizer.ggml.pre")
-            .and_then(|v| v.to_string())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| "gpt2".to_string());
-        let pipeline = pipeline_from_pre(pre.as_str())?;
-        let post_processor_base = pipeline.post_processor.clone();
+        let (mut tokenizer, post_processor_base) = match model_kind.as_str() {
+            "gpt2" => byte_level_tokenizer(ct, &tokens)?,
+            "llama" => (sentencepiece_tokenizer(ct, &tokens)?, None),
+            _ => crate::bail!("unsupported tokenizer model `{model_kind}`"),
+        };
 
         let add_bos = metadata_value(ct, "tokenizer.ggml.add_bos_token")
             .and_then(|v| v.to_bool())
@@ -258,8 +386,6 @@ impl TokenizerFromGguf for Tokenizer {
         let eos_id = metadata_value(ct, "tokenizer.ggml.eos_token_id")
             .and_then(gguf_value_to_u32)
             .ok();
-
-        pipeline.apply(&mut tokenizer)?;
 
         // Compose existing post-processor with a template-based one if needed
         let template_pp = template_processor(&tokens, bos_id, eos_id, add_bos, add_eos);
@@ -369,6 +495,114 @@ mod tests {
                 "\u{120}foo"
             ]
         );
+    }
+
+    fn sentencepiece_content(add_space_prefix: Option<bool>) -> gguf_file::Content {
+        let tokens = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "\u{2581}",
+            "a",
+            "b",
+            "\u{2581}a",
+            "ab",
+            "\u{2581}ab",
+            "<0x0A>",
+        ];
+        let scores = [0f32, 0.0, 0.0, -10.0, -10.0, -10.0, -3.0, -2.0, -1.0, 0.0];
+        let types = [2i32, 3, 3, 1, 1, 1, 1, 1, 1, 6];
+        let mut metadata: HashMap<String, gguf_file::Value> = [
+            (
+                "tokenizer.ggml.model",
+                gguf_file::Value::String("llama".to_string()),
+            ),
+            (
+                "tokenizer.ggml.tokens",
+                gguf_file::Value::Array(
+                    tokens
+                        .iter()
+                        .map(|t| gguf_file::Value::String(t.to_string()))
+                        .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.scores",
+                gguf_file::Value::Array(scores.iter().map(|v| gguf_file::Value::F32(*v)).collect()),
+            ),
+            (
+                "tokenizer.ggml.token_type",
+                gguf_file::Value::Array(types.iter().map(|v| gguf_file::Value::I32(*v)).collect()),
+            ),
+            ("tokenizer.ggml.unknown_token_id", gguf_file::Value::U32(0)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        if let Some(add) = add_space_prefix {
+            metadata.insert(
+                "tokenizer.ggml.add_space_prefix".to_string(),
+                gguf_file::Value::Bool(add),
+            );
+        }
+        gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata,
+            tensor_infos: Default::default(),
+            tensor_data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn sentencepiece_merges_follow_the_score_of_the_merged_piece() {
+        let tokens: Vec<String> = ["a", "b", "c", "ab", "bc", "abc"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let scores = [0f32, 0.0, 0.0, -2.0, -1.0, -3.0];
+        let merges = sentencepiece_merges(&tokens, &scores);
+        let expected: Vec<(String, String)> = [("b", "c"), ("a", "b"), ("a", "bc"), ("ab", "c")]
+            .iter()
+            .map(|(l, r)| (l.to_string(), r.to_string()))
+            .collect();
+        assert_eq!(merges, expected);
+    }
+
+    #[test]
+    fn sentencepiece_vocabularies_prefix_a_space_and_fall_back_to_bytes() {
+        let tokenizer = Tokenizer::from_gguf(&sentencepiece_content(None)).unwrap();
+        assert_eq!(tokenizer.encode("ab", false).unwrap().get_ids(), [8]);
+        assert_eq!(tokenizer.encode("a\n", false).unwrap().get_ids(), [6, 9]);
+        assert_eq!(tokenizer.encode("ab ab", false).unwrap().get_ids(), [8, 8]);
+        assert_eq!(tokenizer.decode(&[8, 8], false).unwrap(), "ab ab");
+        assert_eq!(tokenizer.decode(&[6, 9], false).unwrap(), "a\n");
+    }
+
+    #[test]
+    fn sentencepiece_space_prefix_follows_the_metadata() {
+        let tokenizer = Tokenizer::from_gguf(&sentencepiece_content(Some(false))).unwrap();
+        assert_eq!(tokenizer.encode("ab", false).unwrap().get_ids(), [7]);
+        assert_eq!(tokenizer.decode(&[8], false).unwrap(), " ab");
+    }
+
+    #[test]
+    fn sentencepiece_scores_must_cover_the_vocabulary() {
+        let mut content = sentencepiece_content(None);
+        content.metadata.insert(
+            "tokenizer.ggml.scores".to_string(),
+            gguf_file::Value::Array(vec![gguf_file::Value::F32(0.0)]),
+        );
+        assert!(Tokenizer::from_gguf(&content).is_err());
+    }
+
+    #[test]
+    fn unknown_tokenizer_models_are_refused() {
+        let mut content = sentencepiece_content(None);
+        content.metadata.insert(
+            "tokenizer.ggml.model".to_string(),
+            gguf_file::Value::String("bert".to_string()),
+        );
+        assert!(Tokenizer::from_gguf(&content).is_err());
     }
 
     #[test]
