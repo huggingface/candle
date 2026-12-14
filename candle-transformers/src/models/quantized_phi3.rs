@@ -199,23 +199,69 @@ pub struct ModelWeights {
     span_output: tracing::Span,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct RopeScaling {
+    short_factors: Vec<f32>,
+    long_factors: Vec<f32>,
+    original_context_length: usize,
+    attn_factor: f32,
+}
+
 fn precomput_freqs_cis(
     head_dim: usize,
     max_seq_len: usize,
     freq_base: f32,
+    scaling: Option<&RopeScaling>,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
-    let theta: Vec<_> = (0..head_dim)
+    let base_theta: Vec<_> = (0..head_dim)
         .step_by(2)
         .map(|i| 1f32 / freq_base.powf(i as f32 / head_dim as f32))
         .collect();
-    let theta = Tensor::new(theta.as_slice(), device)?;
-    let idx_theta = Tensor::arange(0, max_seq_len as u32, device)?
-        .to_dtype(DType::F32)?
-        .reshape((max_seq_len, 1))?
-        .matmul(&theta.reshape((1, theta.elem_count()))?)?;
-    let cos = idx_theta.cos()?;
-    let sin = idx_theta.sin()?;
+    let scaled_theta = |factors: &[f32]| -> Result<Tensor> {
+        if factors.len() != base_theta.len() {
+            candle::bail!(
+                "expected {} rope scaling factors, got {}",
+                base_theta.len(),
+                factors.len()
+            )
+        }
+        let theta: Vec<_> = base_theta
+            .iter()
+            .zip(factors)
+            .map(|(theta, factor)| theta / factor)
+            .collect();
+        Tensor::new(theta.as_slice(), device)
+    };
+    let angles = |theta: &Tensor, start: usize, len: usize| -> Result<Tensor> {
+        Tensor::arange(start as u32, (start + len) as u32, device)?
+            .to_dtype(DType::F32)?
+            .reshape((len, 1))?
+            .matmul(&theta.reshape((1, theta.elem_count()))?)
+    };
+    let (idx_theta, attn_factor) = match scaling {
+        None => (
+            angles(&Tensor::new(base_theta.as_slice(), device)?, 0, max_seq_len)?,
+            1f64,
+        ),
+        Some(scaling) => {
+            let short_len = scaling.original_context_length.min(max_seq_len);
+            let short = angles(&scaled_theta(&scaling.short_factors)?, 0, short_len)?;
+            let idx_theta = if short_len < max_seq_len {
+                let long = angles(
+                    &scaled_theta(&scaling.long_factors)?,
+                    short_len,
+                    max_seq_len - short_len,
+                )?;
+                Tensor::cat(&[&short, &long], 0)?
+            } else {
+                short
+            };
+            (idx_theta, scaling.attn_factor as f64)
+        }
+    };
+    let cos = (idx_theta.cos()? * attn_factor)?;
+    let sin = (idx_theta.sin()? * attn_factor)?;
     Ok((cos, sin))
 }
 
@@ -241,7 +287,42 @@ impl ModelWeights {
         let i_size = md_get("phi3.feed_forward_length")?.to_u32()? as usize;
         let rope_dim = md_get("phi3.rope.dimension_count")?.to_u32()? as usize;
         let rms_eps = md_get("phi3.attention.layer_norm_rms_epsilon")?.to_f32()? as f64;
-        let (cos, sin) = precomput_freqs_cis(rope_dim, max_seq_len, 10_000., device)?;
+        let rope_freq_base = match ct.metadata.get("phi3.rope.freq_base") {
+            Some(v) => v.to_f32()?,
+            None => 10_000.,
+        };
+        let has_scaling = ct.tensor_infos.contains_key("rope_factors_short.weight");
+        let scaling = if has_scaling {
+            let factors = |name: &str, reader: &mut R| -> Result<Vec<f32>> {
+                ct.tensor(reader, name, &Device::Cpu)?
+                    .dequantize(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()
+            };
+            let short_factors = factors("rope_factors_short.weight", reader)?;
+            let long_factors = factors("rope_factors_long.weight", reader)?;
+            let original_context_length =
+                md_get("phi3.rope.scaling.original_context_length")?.to_u32()? as usize;
+            let attn_factor = match ct.metadata.get("phi3.rope.scaling.attn_factor") {
+                Some(v) => v.to_f32()?,
+                None => 1.,
+            };
+            Some(RopeScaling {
+                short_factors,
+                long_factors,
+                original_context_length,
+                attn_factor,
+            })
+        } else {
+            None
+        };
+        let (cos, sin) = precomput_freqs_cis(
+            rope_dim,
+            max_seq_len,
+            rope_freq_base,
+            scaling.as_ref(),
+            device,
+        )?;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
         let tok_embeddings = ct.tensor(reader, "token_embd.weight", device)?;
@@ -334,5 +415,59 @@ impl ModelWeights {
         let xs = xs.apply(&self.output_norm)?.i((.., seq_len - 1, ..))?;
         let _enter = self.span_output.enter();
         self.output.forward(&xs)
+    }
+}
+
+#[cfg(test)]
+mod rope_tests {
+    use super::{precomput_freqs_cis, RopeScaling};
+    use candle::{Device, Result};
+
+    #[test]
+    fn long_rope_uses_short_factors_inside_the_original_context() -> Result<()> {
+        let (head_dim, freq_base) = (4, 10_000f32);
+        let scaling = RopeScaling {
+            short_factors: vec![1.0, 2.0],
+            long_factors: vec![4.0, 8.0],
+            original_context_length: 8,
+            attn_factor: 1.5,
+        };
+        let (cos, sin) =
+            precomput_freqs_cis(head_dim, 16, freq_base, Some(&scaling), &Device::Cpu)?;
+        let cos = cos.to_vec2::<f32>()?;
+        let sin = sin.to_vec2::<f32>()?;
+        for position in 0..16usize {
+            let factors = if position < 8 {
+                &scaling.short_factors
+            } else {
+                &scaling.long_factors
+            };
+            for (k, factor) in factors.iter().enumerate() {
+                let theta = 1f32 / freq_base.powf((2 * k) as f32 / head_dim as f32) / factor;
+                let angle = position as f32 * theta;
+                assert!((cos[position][k] - 1.5 * angle.cos()).abs() < 1e-5);
+                assert!((sin[position][k] - 1.5 * angle.sin()).abs() < 1e-5);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn without_scaling_the_tables_are_plain() -> Result<()> {
+        let (cos, _) = precomput_freqs_cis(4, 4, 10_000f32, None, &Device::Cpu)?;
+        let cos = cos.to_vec2::<f32>()?;
+        assert!((cos[3][0] - 3f32.cos()).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn rope_scaling_factors_must_cover_every_frequency() {
+        let scaling = RopeScaling {
+            short_factors: vec![1.0],
+            long_factors: vec![1.0, 1.0],
+            original_context_length: 2,
+            attn_factor: 1.0,
+        };
+        assert!(precomput_freqs_cis(4, 4, 10_000f32, Some(&scaling), &Device::Cpu).is_err());
     }
 }
