@@ -4,7 +4,7 @@ use std::cell::UnsafeCell;
 use std::hint::spin_loop;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::Thread;
 
 const DEFAULT_BARRIER_POOL_SPIN_LIMIT: u32 = 25_000;
@@ -263,7 +263,12 @@ impl BarrierPool {
             return;
         }
 
-        let mut guard = self.call_lock.lock().unwrap();
+        // The lock only guards a generation counter, which stays valid if a previous
+        // call panicked, so recover from poisoning instead of failing every later call.
+        let mut guard = self
+            .call_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let new_gen = guard.wrapping_add(1);
         *guard = new_gen;
 
@@ -345,7 +350,11 @@ impl Drop for BarrierPool {
             return;
         }
         self.inner.stop.store(true, Ordering::Relaxed);
-        let new_gen = self.call_lock.lock().unwrap().wrapping_add(1);
+        let new_gen = self
+            .call_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wrapping_add(1);
         let handles = self.inner.handles.get();
         // Signal ALL slots and unpark them so parked workers wake immediately.
         for (i, slot) in self.inner.slots.iter().enumerate() {
@@ -638,5 +647,35 @@ mod tests {
         assert_eq!(linux_parse_cpu_list(""), None);
         assert_eq!(linux_parse_cpu_list("9-5"), None);
         assert_eq!(linux_parse_cpu_list("5,a"), None);
+    }
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::BarrierPool;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn execute_works_after_a_panic() {
+        let pool = BarrierPool::new(2);
+        let n = pool.n_workers();
+        // Panic once on a worker thread and once on the calling thread.
+        for panic_tid in [0, n] {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                pool.execute(|tid| {
+                    if tid == panic_tid {
+                        panic!("boom");
+                    }
+                })
+            }));
+            assert!(res.is_err());
+
+            let calls = AtomicUsize::new(0);
+            pool.execute(|_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), n + 1);
+        }
     }
 }
