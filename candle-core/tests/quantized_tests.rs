@@ -1332,6 +1332,27 @@ fn quantized_matmul_q4k_repack_fallback_cpu() -> Result<()> {
     test_matmul(&Device::Cpu, (1, 3, 8, 256), GgmlDType::Q4K)
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn quantized_matmul_reads_from_the_input_offset_metal() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    let (m, n, k) = (5, 8, 256);
+    let rhs: Vec<f32> = (0..k * n).map(|v| (v % 13) as f32 / 13.0).collect();
+    let rhs = Tensor::from_slice(&rhs, (n, k), &device)?;
+    let qmatmul =
+        quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&rhs, GgmlDType::Q8_0)?)?;
+    let lhs: Vec<f32> = (0..2 * m * k).map(|v| (v % 7) as f32 / 7.0).collect();
+    let both = Tensor::from_slice(&lhs, (2, m, k), &device)?;
+    let second = both.get(1)?;
+    assert!(second.is_contiguous());
+    let from_view = qmatmul.forward(&second)?.to_vec2::<f32>()?;
+    let fresh = Tensor::new(second.to_vec2::<f32>()?, &device)?;
+    assert_eq!(fresh.layout().start_offset(), 0);
+    let from_copy = qmatmul.forward(&fresh)?.to_vec2::<f32>()?;
+    assert_eq!(from_view, from_copy);
+    Ok(())
+}
+
 quantized_matmul!(
     quantized_matmul_q8_1_bis,
     quantized_matmul_q8_1_cpu,
