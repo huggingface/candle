@@ -108,13 +108,13 @@ impl RotaryEmbedding {
             .map(|i| 1f32 / rope_theta.powf(i as f64 / dim as f64) as f32)
             .collect();
         let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(dtype)?;
+        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?;
         let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-            .to_dtype(dtype)?
+            .to_dtype(DType::F32)?
             .reshape((max_seq_len, 1))?;
         let freqs = t.matmul(&inv_freq)?;
-        let sin_t = freqs.sin()?;
-        let cos_t = freqs.cos()?;
+        let sin_t = freqs.sin()?.to_dtype(dtype)?;
+        let cos_t = freqs.cos()?.to_dtype(dtype)?;
         let cos_f32 = cos_t
             .to_dtype(DType::F32)?
             .flatten_all()?
@@ -148,6 +148,33 @@ impl RotaryEmbedding {
         let start = pos * self.half_d;
         let end = start + self.half_d;
         (&self.cos_f32[start..end], &self.sin_f32[start..end])
+    }
+}
+
+#[cfg(test)]
+mod rotary_tests {
+    use super::RotaryEmbedding;
+    use candle::{DType, Device, Result};
+
+    #[test]
+    fn rotary_tables_are_accurate_at_long_positions() -> Result<()> {
+        let (head_dim, max_seq_len, rope_theta) = (128, 4096, 1_000_000.0);
+        for dtype in [DType::F32, DType::F16] {
+            let rotary =
+                RotaryEmbedding::new(dtype, head_dim, max_seq_len, rope_theta, &Device::Cpu)?;
+            let cos = rotary.cos.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            let sin = rotary.sin.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            let tolerance = if dtype == DType::F16 { 2e-3 } else { 5e-4 };
+            for position in [1usize, 1_563, 2_047, 2_049, 3_001, max_seq_len - 1] {
+                for i in 0..head_dim / 2 {
+                    let inv_freq = 1.0 / rope_theta.powf(2.0 * i as f64 / head_dim as f64);
+                    let angle = position as f64 * (inv_freq as f32) as f64;
+                    assert!((cos[position][i] as f64 - angle.cos()).abs() < tolerance);
+                    assert!((sin[position][i] as f64 - angle.sin()).abs() < tolerance);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -493,7 +520,7 @@ impl ModelWeights {
         let embed_tokens = Embedding::new(embed_tensor.dequantize(device)?, hidden_size);
 
         let rotary = Arc::new(RotaryEmbedding::new(
-            dtype,
+            DType::F32,
             head_dim,
             max_position_embeddings,
             rope_freq_base,
