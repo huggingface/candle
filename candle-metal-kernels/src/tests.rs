@@ -222,6 +222,29 @@ fn cos_f32_strided() {
 }
 
 #[test]
+fn copy_f32_strided_permuted_4d() {
+    let dims = [2usize, 3, 5, 7];
+    let v: Vec<f32> = (0..dims.iter().product::<usize>())
+        .map(|i| i as f32)
+        .collect();
+    let shape = vec![dims[0], dims[2], dims[1], dims[3]];
+    let strides = vec![dims[1] * dims[2] * dims[3], dims[3], dims[2] * dims[3], 1];
+    let results = run_strided(&v, unary::strided::copy::FLOAT, &shape, &strides, 0);
+    let mut expected = Vec::with_capacity(v.len());
+    for a in 0..shape[0] {
+        for b in 0..shape[1] {
+            for c in 0..shape[2] {
+                for d in 0..shape[3] {
+                    expected
+                        .push(v[a * strides[0] + b * strides[1] + c * strides[2] + d * strides[3]]);
+                }
+            }
+        }
+    }
+    assert_eq!(results, expected);
+}
+
+#[test]
 fn cos_strided_random() {
     let v: Vec<_> = (0..10_000).map(|_| rand::random::<f32>()).collect();
     let shape = vec![5_000, 2];
