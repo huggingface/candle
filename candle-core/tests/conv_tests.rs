@@ -975,6 +975,24 @@ fn conv2d_grad_noncontiguous_kernel(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn conv_zero_groups_is_error() -> Result<()> {
+    let dev = &Device::Cpu;
+    let x = Tensor::zeros((1, 1, 4), candle_core::DType::F32, dev)?;
+    let w = Tensor::zeros((1, 1, 1), candle_core::DType::F32, dev)?;
+    assert!(x.conv_transpose1d(&w, 0, 0, 1, 1, 0).is_err());
+
+    // With zero input channels the channel check alone does not catch groups == 0.
+    let x = Tensor::zeros((1, 0, 4), candle_core::DType::F32, dev)?;
+    let w = Tensor::zeros((1, 0, 1), candle_core::DType::F32, dev)?;
+    assert!(x.conv1d(&w, 0, 1, 1, 0).is_err());
+
+    let x = Tensor::zeros((1, 0, 4, 4), candle_core::DType::F32, dev)?;
+    let w = Tensor::zeros((1, 0, 1, 1), candle_core::DType::F32, dev)?;
+    assert!(x.conv2d(&w, 0, 1, 1, 0).is_err());
+    Ok(())
+}
+
 test_device!(conv1d, conv1d_cpu, conv1d_gpu, conv1d_metal);
 test_device!(
     conv1d_small,

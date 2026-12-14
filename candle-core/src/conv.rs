@@ -166,6 +166,9 @@ impl Tensor {
         groups: usize,
         cudnn_fwd_algo: Option<CudnnFwdAlgo>,
     ) -> Result<Self> {
+        if groups == 0 {
+            crate::bail!("the number of groups must be greater than zero")
+        }
         let (c_out, c_in_k, k_size) = kernel.dims3()?;
         let (b_size, c_in, l_in) = self.dims3()?;
         if c_in != c_in_k * groups {
@@ -239,6 +242,9 @@ impl Tensor {
     ) -> Result<Self> {
         let (c_in_k, c_out, k_size) = kernel.dims3()?;
         let (b_size, c_in, l_in) = self.dims3()?;
+        if groups == 0 {
+            crate::bail!("the number of groups must be greater than zero")
+        }
         if c_in != c_in_k {
             crate::bail!("in_channel mismatch between input ({c_in}) and kernel ({c_in_k})")
         }
@@ -306,6 +312,9 @@ impl Tensor {
         groups: usize,
         cudnn_fwd_algo: Option<CudnnFwdAlgo>,
     ) -> Result<Self> {
+        if groups == 0 {
+            crate::bail!("the number of groups must be greater than zero")
+        }
         let (b_size, c_in, i_h, i_w) = self.dims4()?;
         let (c_out, c_in_k, k_h, k_w) = kernel.dims4()?;
         if c_in != c_in_k * groups {
