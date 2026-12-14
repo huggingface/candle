@@ -40,6 +40,46 @@ fn test_evaluation_fails_without_defined_graph() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_cumsum_negative_axis() -> Result<()> {
+    let model = create_model_proto_with_graph(Some(GraphProto {
+        node: vec![NodeProto {
+            op_type: "CumSum".to_string(),
+            input: vec![INPUT_X.to_string(), INPUT_Y.to_string()],
+            output: vec![OUTPUT_Z.to_string()],
+            ..Default::default()
+        }],
+        output: vec![ValueInfoProto {
+            name: OUTPUT_Z.to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    let device = &Device::Cpu;
+    let values = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], device)?;
+    let cases = [
+        (
+            Tensor::new(-1i64, device)?,
+            vec![vec![1., 3., 6.], vec![4., 9., 15.]],
+        ),
+        (
+            Tensor::new(-2i32, device)?,
+            vec![vec![1., 2., 3.], vec![5., 7., 9.]],
+        ),
+    ];
+    for (axis, expected) in cases {
+        let outputs = simple_eval(
+            &model,
+            HashMap::from([
+                (INPUT_X.to_string(), values.clone()),
+                (INPUT_Y.to_string(), axis),
+            ]),
+        )?;
+        assert_eq!(outputs[OUTPUT_Z].to_vec2::<f32>()?, expected);
+    }
+    Ok(())
+}
+
 // "Add"
 #[test]
 fn test_add_operation() -> Result<()> {

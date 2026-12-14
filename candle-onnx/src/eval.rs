@@ -1141,8 +1141,9 @@ fn simple_eval_(
                     bail!("only reverse == 0 is supported in CumSum")
                 }
                 let input = get(&node.input[0])?;
-                let axis = to_vec0_flexible::<u32>(&get(&node.input[1])?.to_dtype(DType::U32)?)?;
-                let output = input.cumsum(axis as usize)?;
+                let axis = to_vec0_flexible::<i64>(&get(&node.input[1])?.to_dtype(DType::I64)?)?;
+                let axis = input.normalize_axis(axis)?;
+                let output = input.cumsum(axis)?;
                 values.insert(node.output[0].clone(), output);
             }
             //  https://github.com/onnx/onnx/blob/main/docs/Operators.md#flatten
