@@ -283,11 +283,25 @@ pub struct ModelWeights {
 fn precomput_freqs_cis(
     head_dim: usize,
     freq_base: f32,
+    freq_factors: Option<&[f32]>,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
+    if let Some(factors) = freq_factors {
+        if factors.len() != head_dim / 2 {
+            candle::bail!(
+                "expected {} rope frequency factors, got {}",
+                head_dim / 2,
+                factors.len()
+            )
+        }
+    }
     let theta: Vec<_> = (0..head_dim)
         .step_by(2)
-        .map(|i| 1f32 / freq_base.powf(i as f32 / head_dim as f32))
+        .enumerate()
+        .map(|(k, i)| {
+            let factor = freq_factors.map_or(1f32, |factors| factors[k]);
+            1f32 / freq_base.powf(i as f32 / head_dim as f32) / factor
+        })
         .collect();
     let theta = Tensor::new(theta.as_slice(), device)?;
     let idx_theta = Tensor::arange(0, MAX_SEQ_LEN as u32, device)?
@@ -302,7 +316,7 @@ fn precomput_freqs_cis(
 impl ModelWeights {
     pub fn from_ggml(mut ct: ggml_file::Content, gqa: usize) -> Result<Self> {
         let head_dim = (ct.hparams.n_embd / ct.hparams.n_head) as usize;
-        let (cos, sin) = precomput_freqs_cis(head_dim, 10000., &ct.device)?;
+        let (cos, sin) = precomput_freqs_cis(head_dim, 10000., None, &ct.device)?;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, &ct.device)?;
         let tok_embeddings = ct.remove("tok_embeddings.weight")?;
         let tok_embeddings = tok_embeddings.dequantize(&ct.device)?;
@@ -427,7 +441,19 @@ impl ModelWeights {
                 | "plamo"
         );
 
-        let (cos, sin) = precomput_freqs_cis(rope_dim, rope_freq_base, device)?;
+        let rope_freqs = if ct.tensor_infos.contains_key("rope_freqs.weight") {
+            let factors = ct.tensor(reader, "rope_freqs.weight", &Device::Cpu)?;
+            Some(
+                factors
+                    .dequantize(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            )
+        } else {
+            None
+        };
+        let (cos, sin) =
+            precomput_freqs_cis(rope_dim, rope_freq_base, rope_freqs.as_deref(), device)?;
         let neg_inf = Tensor::new(f32::NEG_INFINITY, device)?;
 
         let tok_embeddings_q = ct.tensor(reader, "token_embd.weight", device)?;
@@ -688,5 +714,37 @@ mod tests {
         let broadcasted = mask.broadcast_as(att_shape.as_slice())?;
         assert_eq!(broadcasted.dims(), att_shape);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rope_tests {
+    use super::precomput_freqs_cis;
+    use candle::{Device, Result};
+
+    #[test]
+    fn rope_frequency_factors_divide_each_frequency() -> Result<()> {
+        let (head_dim, freq_base) = (8, 10_000f32);
+        let factors = [1f32, 2.0, 4.0, 8.0];
+        let (cos, sin) = precomput_freqs_cis(head_dim, freq_base, Some(&factors), &Device::Cpu)?;
+        let (plain_cos, _) = precomput_freqs_cis(head_dim, freq_base, None, &Device::Cpu)?;
+        let cos = cos.to_vec2::<f32>()?;
+        let sin = sin.to_vec2::<f32>()?;
+        let plain_cos = plain_cos.to_vec2::<f32>()?;
+        for position in [1usize, 100, 3_000] {
+            for (k, factor) in factors.iter().enumerate() {
+                let theta = 1f32 / freq_base.powf((2 * k) as f32 / head_dim as f32) / factor;
+                let angle = position as f32 * theta;
+                assert!((cos[position][k] - angle.cos()).abs() < 1e-3);
+                assert!((sin[position][k] - angle.sin()).abs() < 1e-3);
+            }
+            assert_eq!(cos[position][0], plain_cos[position][0]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rope_frequency_factors_must_cover_every_frequency() {
+        assert!(precomput_freqs_cis(8, 10_000f32, Some(&[1f32, 2.0]), &Device::Cpu).is_err());
     }
 }
