@@ -12,7 +12,7 @@ pub struct Step {
 
 #[allow(unused)]
 pub struct VecGymEnv {
-    env: PyObject,
+    env: Py<PyAny>,
     action_space: usize,
     observation_space: Vec<usize>,
 }
@@ -24,14 +24,14 @@ fn w(res: PyErr) -> candle::Error {
 #[allow(unused)]
 impl VecGymEnv {
     pub fn new(name: &str, img_dir: Option<&str>, nprocesses: usize) -> Result<VecGymEnv> {
-        Python::with_gil(|py| {
-            let sys = py.import_bound("sys")?;
+        Python::attach(|py| {
+            let sys = py.import("sys")?;
             let path = sys.getattr("path")?;
             let _ = path.call_method1(
                 "append",
                 ("candle-examples/examples/reinforcement-learning",),
             )?;
-            let gym = py.import_bound("atari_wrappers")?;
+            let gym = py.import("atari_wrappers")?;
             let make = gym.getattr("make")?;
             let env = make.call1((name, img_dir, nprocesses))?;
             let action_space = env.getattr("action_space")?;
@@ -50,7 +50,7 @@ impl VecGymEnv {
     }
 
     pub fn reset(&self) -> Result<Tensor> {
-        let obs = Python::with_gil(|py| {
+        let obs = Python::attach(|py| {
             let obs = self.env.call_method0(py, "reset")?;
             let obs = obs.call_method0(py, "flatten")?;
             obs.extract::<Vec<f32>>(py)
@@ -60,11 +60,11 @@ impl VecGymEnv {
     }
 
     pub fn step(&self, action: Vec<usize>) -> Result<Step> {
-        let (obs, reward, is_done) = Python::with_gil(|py| {
-            let step = self.env.call_method_bound(py, "step", (action,), None)?;
+        let (obs, reward, is_done) = Python::attach(|py| {
+            let step = self.env.call_method(py, "step", (action,), None)?;
             let step = step.bind(py);
             let obs = step.get_item(0)?.call_method("flatten", (), None)?;
-            let obs_buffer = pyo3::buffer::PyBuffer::get_bound(&obs)?;
+            let obs_buffer = pyo3::buffer::PyBuffer::get(&obs)?;
             let obs: Vec<u8> = obs_buffer.to_vec(py)?;
             let reward: Vec<f32> = step.get_item(1)?.extract()?;
             let is_done: Vec<f32> = step.get_item(2)?.extract()?;

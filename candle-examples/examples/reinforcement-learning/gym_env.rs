@@ -28,7 +28,7 @@ impl<A: Copy> Step<A> {
 
 /// An OpenAI Gym session.
 pub struct GymEnv {
-    env: PyObject,
+    env: Py<PyAny>,
     action_space: usize,
     observation_space: Vec<usize>,
 }
@@ -40,8 +40,8 @@ fn w(res: PyErr) -> candle::Error {
 impl GymEnv {
     /// Creates a new session of the specified OpenAI Gym environment.
     pub fn new(name: &str) -> Result<GymEnv> {
-        Python::with_gil(|py| {
-            let gym = py.import_bound("gymnasium")?;
+        Python::attach(|py| {
+            let gym = py.import("gymnasium")?;
             let make = gym.getattr("make")?;
             let env = make.call1((name,))?;
             let action_space = env.getattr("action_space")?;
@@ -64,10 +64,10 @@ impl GymEnv {
 
     /// Resets the environment, returning the observation tensor.
     pub fn reset(&self, seed: u64) -> Result<Tensor> {
-        let state: Vec<f32> = Python::with_gil(|py| {
-            let kwargs = PyDict::new_bound(py);
+        let state: Vec<f32> = Python::attach(|py| {
+            let kwargs = PyDict::new(py);
             kwargs.set_item("seed", seed)?;
-            let state = self.env.call_method_bound(py, "reset", (), Some(&kwargs))?;
+            let state = self.env.call_method(py, "reset", (), Some(&kwargs))?;
             state.bind(py).get_item(0)?.extract()
         })
         .map_err(w)?;
@@ -75,14 +75,9 @@ impl GymEnv {
     }
 
     /// Applies an environment step using the specified action.
-    pub fn step<A: pyo3::IntoPy<pyo3::Py<pyo3::PyAny>> + Clone>(
-        &self,
-        action: A,
-    ) -> Result<Step<A>> {
-        let (state, reward, terminated, truncated) = Python::with_gil(|py| {
-            let step = self
-                .env
-                .call_method_bound(py, "step", (action.clone(),), None)?;
+    pub fn step<A: for<'py> pyo3::IntoPyObject<'py> + Clone>(&self, action: A) -> Result<Step<A>> {
+        let (state, reward, terminated, truncated) = Python::attach(|py| {
+            let step = self.env.call_method(py, "step", (action.clone(),), None)?;
             let step = step.bind(py);
             let state: Vec<f32> = step.get_item(0)?.extract()?;
             let reward: f64 = step.get_item(1)?.extract()?;
