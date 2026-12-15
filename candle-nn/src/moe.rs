@@ -2,13 +2,13 @@
 #[cfg(feature = "cutile")]
 pub mod cutile;
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-static-kernels")]
 use candle::cuda_backend::kernels::ffi;
 #[allow(unused_imports)]
 use candle::quantized::{self, QTensor};
 use candle::{Result, Tensor};
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-static-kernels")]
 pub fn moe_gemm(
     input: &Tensor,
     weights: &Tensor,
@@ -154,7 +154,7 @@ pub fn moe_gemm(
     }
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(feature = "cuda-static-kernels"))]
 pub fn moe_gemm(
     _: &Tensor,
     _: &Tensor,
@@ -164,10 +164,10 @@ pub fn moe_gemm(
     _: usize,
     _: bool,
 ) -> Result<Tensor> {
-    candle::bail!("moe_gemm is only implemented for the cuda backend")
+    candle::bail!("moe_gemm needs the cuda backend with the cuda-static-kernels feature")
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-static-kernels")]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gemm_gguf(
     input: &Tensor,
@@ -339,7 +339,7 @@ pub fn moe_gemm_gguf(
     }
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(feature = "cuda-static-kernels"))]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gemm_gguf(
     _: &Tensor,
@@ -351,5 +351,5 @@ pub fn moe_gemm_gguf(
     _: bool,
     _: candle::DType,
 ) -> Result<Tensor> {
-    candle::bail!("moe_gemm_gguf is only implemented for the cuda backend")
+    candle::bail!("moe_gemm_gguf needs the cuda backend with the cuda-static-kernels feature")
 }
