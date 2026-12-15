@@ -9,6 +9,9 @@ const MAGIC: &[u8; 4] = b"WAXK";
 const FORMAT: u32 = 2;
 const EXT: &str = "waxk";
 
+/// Suffix of a temporary cache file.
+const TMP_SUFFIX: &str = ".waxk.tmp";
+
 /// Max bytes of the cache before sweeping evicts the oldest.
 pub const DEFAULT_MAX_BYTES: u64 = 64 << 20;
 
@@ -112,13 +115,16 @@ impl Cache {
             let p = e.path();
             let Ok(md) = e.metadata() else { continue };
             if p.extension().and_then(|s| s.to_str()) != Some(EXT) {
-                // Check if tmp file is old enough to remove.
+                let ours = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(TMP_SUFFIX));
                 let orphaned = md
                     .modified()
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age > TMP_GRACE);
-                if p.extension().and_then(|s| s.to_str()) == Some("tmp") && orphaned {
+                if ours && orphaned {
                     let _ = std::fs::remove_file(&p);
                 }
                 continue;
@@ -173,18 +179,24 @@ impl Cache {
     /// Once contents are on disk, rename to correct file name. This ensures concurrent readers
     /// either see the previous contents or the new ones, never something half finished.
     fn write_atomically(&self, path: &Path, bytes: &[u8]) {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let tmp = path.with_extension(format!(
-            "{}-{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let tmp = tmp_path(path);
         let wrote = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes));
         if wrote.is_ok() && std::fs::rename(&tmp, path).is_ok() {
             return;
         }
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// Where [`Cache::write_atomically`] stores the temporary entry.
+/// Path suffix is `<pid>-<seq count>.waxk.tmp`.
+fn tmp_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!(
+        "{}-{}{TMP_SUFFIX}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 /// FNV-1a hash. For filenames.
@@ -367,14 +379,33 @@ mod concurrency {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let c = Cache::at(dir.clone(), b"g1", DEFAULT_MAX_BYTES);
-        let fresh = dir.join("aaaa.1-0.tmp");
+        let fresh = dir.join(format!("aaaa.1-0{TMP_SUFFIX}"));
         std::fs::write(&fresh, b"in flight").unwrap();
-        let old = dir.join("bbbb.1-1.tmp");
+        let old = dir.join(format!("bbbb.1-1{TMP_SUFFIX}"));
         std::fs::write(&old, b"abandoned").unwrap();
         let long_ago = std::time::SystemTime::now() - TMP_GRACE * 2;
         filetime_set(&old, long_ago);
         c.sweep();
         assert!(fresh.exists());
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn sweep_leaves_non_waxk_files_alone() {
+        let dir = std::env::temp_dir().join(format!("wax-cache-{}-foreign", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Cache::at(dir.clone(), b"g1", DEFAULT_MAX_BYTES);
+        let long_ago = std::time::SystemTime::now() - TMP_GRACE * 2;
+        let strangers = ["vim-swap.tmp", "download.part.tmp", "notes", "other.dat"];
+        for n in strangers {
+            let p = dir.join(n);
+            std::fs::write(&p, b"not ours").unwrap();
+            filetime_set(&p, long_ago);
+        }
+        c.sweep();
+        for n in strangers {
+            assert!(dir.join(n).exists(), "{n} was removed");
+        }
     }
 }
