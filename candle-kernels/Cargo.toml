@@ -12,7 +12,10 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 
 [features]
-cutile = []
+# Precompiled MoE and quantized (GGUF) kernels. They are launched through the CUDA
+# runtime library, which is then linked into the program at build time.
+static-kernels = []
+cutile = ["static-kernels"]
 
 [build-dependencies]
 cudaforge = "0.1.2"

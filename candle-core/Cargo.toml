@@ -47,6 +47,8 @@ criterion = { workspace = true }
 [features]
 default = []
 cuda = ["cudarc", "dep:candle-kernels"]
+# The faster quantized matmul kernels, which link the CUDA runtime library.
+cuda-static-kernels = ["cuda", "candle-kernels/static-kernels"]
 cutile = ["cuda", "dep:cutile"]
 cudnn = ["cuda", "cudarc/cudnn"]
 nccl = ["cuda", "cudarc/nccl"]
