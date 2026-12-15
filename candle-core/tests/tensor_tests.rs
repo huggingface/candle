@@ -604,6 +604,18 @@ fn sum(device: &Device) -> Result<()> {
 
     let empty = Tensor::new(&[[1f32, 2.]; 4], device)?.narrow(1, 0, 0)?;
     assert_eq!(empty.sum(1)?.to_vec1::<f32>()?, &[0.; 4]);
+
+    // Empty kept dims (nothing to write) used to divide by zero in the Metal reduce kernels.
+    let empty = Tensor::zeros((0, 3), DType::F32, device)?;
+    assert_eq!(empty.sum(1)?.dims(), &[0]);
+    assert_eq!(empty.sum_keepdim(1)?.dims(), &[0, 1]);
+    assert_eq!(empty.t()?.sum(0)?.dims(), &[0]);
+    assert_eq!(
+        Tensor::zeros((2, 0, 3), DType::U32, device)?.sum(2)?.dims(),
+        &[2, 0]
+    );
+    let after = Tensor::new(&[[1f32, 2., 3.]; 2], device)?;
+    assert_eq!(after.sum(1)?.to_vec1::<f32>()?, &[6., 6.]);
     Ok(())
 }
 
