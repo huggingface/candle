@@ -266,9 +266,9 @@ impl Tensor {
             DType::F8E4M3 => {
                 let mut data_t = vec![0u8; elem_count];
                 reader.read_exact(&mut data_t)?;
-                let data_f8: Vec<microfloat::f8e4m3> = data_t
+                let data_f8: Vec<microfloat::f8e4m3fn> = data_t
                     .into_iter()
-                    .map(microfloat::f8e4m3::from_bits)
+                    .map(microfloat::f8e4m3fn::from_bits)
                     .collect();
                 Tensor::from_vec(data_f8, shape, &Device::Cpu)
             }

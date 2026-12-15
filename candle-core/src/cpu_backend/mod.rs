@@ -3,7 +3,7 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{DType, Error, IntDType, Layout, NdIter, Result, Shape, WithDType};
 use half::{bf16, f16, slice::HalfFloatSliceExt, vec::HalfFloatVecExt};
-use microfloat::f8e4m3;
+use microfloat::f8e4m3fn as f8e4m3;
 use rayon::prelude::*;
 
 mod utils;
@@ -2524,14 +2524,8 @@ impl BackendStorage for CpuStorage {
                 Ok(Self::F64(data))
             }
             Self::F8E4M3(storage) => {
-                let a = f8e4m3::from_f64(alpha);
-                let data = unary_map(storage, layout, |v| {
-                    if v >= f8e4m3::ZERO {
-                        v
-                    } else {
-                        (v.exp() - f8e4m3::ONE) * a
-                    }
-                });
+                let a = alpha as f32;
+                let data = unary_map(storage, layout, |v| f8e4m3::from_f32(elu(v.to_f32(), a)));
                 Ok(Self::F8E4M3(data))
             }
             Self::U8(_) => Err(Error::UnsupportedDTypeForOp(DType::U8, "elu").bt()),

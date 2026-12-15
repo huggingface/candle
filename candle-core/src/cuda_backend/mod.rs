@@ -44,6 +44,12 @@ impl<T: DeviceRepr> SlicePtrOrNull<T> {
     }
 }
 
+fn cuda_f8_ref(v: &microfloat::f8e4m3fn) -> &float8::F8E4M3 {
+    // SAFETY: both types are #[repr(transparent)] over u8 and interpret all
+    // 256 bit patterns identically.
+    unsafe { &*(v as *const microfloat::f8e4m3fn as *const float8::F8E4M3) }
+}
+
 impl crate::scalar::Scalar {
     pub fn builder_arg<'a, 'b: 'a>(&'b self, builder: &mut cudarc::driver::LaunchArgs<'a>) {
         use crate::scalar::Scalar;
@@ -57,7 +63,7 @@ impl crate::scalar::Scalar {
             Scalar::F64(v) => builder.arg(v),
             Scalar::F16(v) => builder.arg(v),
             Scalar::BF16(v) => builder.arg(v),
-            Scalar::F8E4M3(v) => builder.arg(v),
+            Scalar::F8E4M3(v) => builder.arg(cuda_f8_ref(v)),
         };
     }
 }
@@ -109,7 +115,7 @@ pub enum CudaStorageSlice {
     F16(CudaSlice<f16>),
     F32(CudaSlice<f32>),
     F64(CudaSlice<f64>),
-    F8E4M3(CudaSlice<microfloat::f8e4m3>),
+    F8E4M3(CudaSlice<float8::F8E4M3>),
     // Dummy types that store raw bytes
     F6E2M3(CudaSlice<u8>),
     F6E3M2(CudaSlice<u8>),
@@ -129,8 +135,15 @@ impl Map1 for Clone {
     }
 }
 
+fn dtype_kernel_name(dtype: DType) -> &'static str {
+    match dtype {
+        DType::F8E4M3 => "f8_e4m3",
+        dtype => dtype.as_str(),
+    }
+}
+
 pub fn kernel_name<T: WithDType>(root: &str) -> String {
-    let dtype = T::DTYPE.as_str();
+    let dtype = dtype_kernel_name(T::DTYPE);
     format!("{root}_{dtype}")
 }
 
@@ -1302,7 +1315,7 @@ cuda_dtype!(f16, F16);
 cuda_dtype!(bf16, BF16);
 cuda_dtype!(f32, F32);
 cuda_dtype!(f64, F64);
-cuda_dtype!(microfloat::f8e4m3, F8E4M3);
+cuda_dtype!(float8::F8E4M3, F8E4M3);
 
 impl CudaStorage {
     pub fn wrap_cuda_slice<T: CudaDType>(slice: CudaSlice<T>, device: CudaDevice) -> CudaStorage {
@@ -1366,7 +1379,7 @@ impl CudaStorage {
                 CudaStorageSlice::F64(result)
             }
             DType::F8E4M3 => {
-                let cuda_slice = self.as_cuda_slice::<microfloat::f8e4m3>()?;
+                let cuda_slice = self.as_cuda_slice::<float8::F8E4M3>()?;
                 let result = dst_stream.clone_dtod(cuda_slice).w()?;
                 CudaStorageSlice::F8E4M3(result)
             }
@@ -1598,7 +1611,11 @@ impl BackendStorage for CudaStorage {
         };
         let inp = &inp;
 
-        let kernel_name = format!("cast_{}_{}", self.dtype().as_str(), dtype.as_str());
+        let kernel_name = format!(
+            "cast_{}_{}",
+            dtype_kernel_name(self.dtype()),
+            dtype_kernel_name(dtype)
+        );
         let func = dev.get_or_load_func(&kernel_name, &kernels::CAST)?;
         let slice = match dtype {
             DType::U8 => {
@@ -1679,7 +1696,7 @@ impl BackendStorage for CudaStorage {
                 CudaStorageSlice::F64(out)
             }
             DType::F8E4M3 => {
-                let out = unsafe { dev.alloc::<microfloat::f8e4m3>(el)? };
+                let out = unsafe { dev.alloc::<float8::F8E4M3>(el)? };
                 let mut builder = func.builder();
                 barg!(builder, el);
                 barg!(builder, dims.len());
@@ -1801,6 +1818,10 @@ impl BackendStorage for CudaStorage {
             }
             CudaStorageSlice::F8E4M3(slice) => {
                 let cpu_storage = slice.stream().clone_dtoh(slice).w()?;
+                let cpu_storage = cpu_storage
+                    .into_iter()
+                    .map(|v| microfloat::f8e4m3fn::from_bits(v.to_bits()))
+                    .collect();
                 Ok(CpuStorage::F8E4M3(cpu_storage))
             }
             CudaStorageSlice::F4(_)
@@ -2519,7 +2540,7 @@ impl BackendStorage for CudaStorage {
                 if src_l.is_contiguous() {
                     dev.memcpy_dtod(&src, &mut dst)?
                 } else {
-                    let func = dev.get_or_load_func("ucopy_f8e4m3", &kernels::UNARY)?;
+                    let func = dev.get_or_load_func("ucopy_f8_e4m3", &kernels::UNARY)?;
                     let mut builder = func.builder();
                     barg!(builder, el_count);
                     barg!(builder, dims.len());

@@ -2,7 +2,7 @@
 //!
 use crate::{DType, Result, Tensor, WithDType};
 use half::{bf16, f16};
-use microfloat::f8e4m3;
+use microfloat::f8e4m3fn as f8e4m3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {

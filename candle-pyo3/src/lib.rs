@@ -1,7 +1,7 @@
 #![allow(clippy::redundant_closure_call)]
 #![allow(clippy::useless_conversion)]
 use half::{bf16, f16};
-use microfloat::f8e4m3;
+use microfloat::f8e4m3fn as f8e4m3;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;

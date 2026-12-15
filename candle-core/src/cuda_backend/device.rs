@@ -3,14 +3,20 @@ use crate::{CpuStorage, CpuStorageRef, DType, Layout, Result, Shape};
 pub use candle_kernels as kernels;
 pub use cudarc;
 use cudarc::driver::CudaFunction;
+use float8::F8E4M3;
 use half::{bf16, f16};
-use microfloat::f8e4m3;
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::{CudaError, CudaStorage, CudaStorageSlice, WrapErr};
+
+fn cuda_f8(data: impl IntoIterator<Item = microfloat::f8e4m3fn>) -> Vec<F8E4M3> {
+    data.into_iter()
+        .map(|v| F8E4M3::from_bits(v.to_bits()))
+        .collect()
+}
 
 /// Unique identifier for cuda devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -462,7 +468,7 @@ impl BackendDevice for CudaDevice {
                 CudaStorageSlice::F64(data)
             }
             DType::F8E4M3 => {
-                let data = self.alloc_zeros::<f8e4m3>(elem_count)?;
+                let data = self.alloc_zeros::<F8E4M3>(elem_count)?;
                 CudaStorageSlice::F8E4M3(data)
             }
             DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
@@ -616,7 +622,7 @@ impl BackendDevice for CudaDevice {
                 CudaStorageSlice::F64(data)
             }
             DType::F8E4M3 => {
-                let data = self.alloc::<f8e4m3>(elem_count)?;
+                let data = self.alloc::<F8E4M3>(elem_count)?;
                 CudaStorageSlice::F8E4M3(data)
             }
             DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
@@ -670,7 +676,8 @@ impl BackendDevice for CudaDevice {
                 CudaStorageSlice::F64(data)
             }
             CpuStorageRef::F8E4M3(storage) => {
-                let data = self.clone_htod(storage)?;
+                let data = cuda_f8(storage.iter().copied());
+                let data = self.clone_htod(&data)?;
                 CudaStorageSlice::F8E4M3(data)
             }
             CpuStorageRef::F4(_)
@@ -729,7 +736,8 @@ impl BackendDevice for CudaDevice {
                 CudaStorageSlice::F64(data)
             }
             CpuStorage::F8E4M3(storage) => {
-                let data = self.clone_htod(storage)?;
+                let data = cuda_f8(storage.iter().copied());
+                let data = self.clone_htod(&data)?;
                 CudaStorageSlice::F8E4M3(data)
             }
             CpuStorage::F4(_)
@@ -788,7 +796,8 @@ impl BackendDevice for CudaDevice {
                 CudaStorageSlice::F64(data)
             }
             CpuStorage::F8E4M3(storage) => {
-                let data = self.clone_htod(&storage)?;
+                let data = cuda_f8(storage);
+                let data = self.clone_htod(&data)?;
                 CudaStorageSlice::F8E4M3(data)
             }
             CpuStorage::F4(_)

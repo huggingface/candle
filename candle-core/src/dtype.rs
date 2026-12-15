@@ -223,7 +223,7 @@ macro_rules! with_dtype {
     };
 }
 use half::{bf16, f16};
-use microfloat::f8e4m3;
+use microfloat::f8e4m3fn;
 
 with_dtype!(u8, U8, |v: f64| v as u8, |v: u8| v as f64);
 with_dtype!(u32, U32, |v: f64| v as u32, |v: u32| v as f64);
@@ -234,7 +234,78 @@ with_dtype!(f16, F16, f16::from_f64, f16::to_f64);
 with_dtype!(bf16, BF16, bf16::from_f64, bf16::to_f64);
 with_dtype!(f32, F32, |v: f64| v as f32, |v: f32| v as f64);
 with_dtype!(f64, F64, |v: f64| v, |v: f64| v);
-with_dtype!(f8e4m3, F8E4M3, f8e4m3::from_f64, |v: f8e4m3| v.to_f64());
+with_dtype!(f8e4m3fn, F8E4M3, f8e4m3fn::from_f64, |v: f8e4m3fn| v
+    .to_f64());
+
+// The CUDA backend stores F8E4M3 tensors as `float8::F8E4M3` because cudarc
+// implements `DeviceRepr` for that type. Both types are `#[repr(transparent)]`
+// over `u8` and interpret all 256 bit patterns identically, so conversions
+// between them are bit-preserving.
+#[cfg(feature = "cuda")]
+impl WithDType for float8::F8E4M3 {
+    const DTYPE: DType = DType::F8E4M3;
+
+    fn from_f64(v: f64) -> Self {
+        float8::F8E4M3::from_f64(v)
+    }
+
+    fn to_f64(self) -> f64 {
+        float8::F8E4M3::to_f64(&self)
+    }
+
+    fn to_scalar(self) -> crate::scalar::Scalar {
+        crate::scalar::Scalar::F8E4M3(microfloat::f8e4m3fn::from_bits(self.to_bits()))
+    }
+
+    fn cpu_storage_ref(data: &[Self]) -> CpuStorageRef<'_> {
+        // SAFETY: both types are repr(transparent) over u8 and every bit
+        // pattern is valid for both.
+        CpuStorageRef::F8E4M3(unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const microfloat::f8e4m3fn, data.len())
+        })
+    }
+
+    fn to_cpu_storage_owned(data: Vec<Self>) -> CpuStorage {
+        CpuStorage::F8E4M3(
+            data.into_iter()
+                .map(|v| microfloat::f8e4m3fn::from_bits(v.to_bits()))
+                .collect(),
+        )
+    }
+
+    fn cpu_storage_as_slice(s: &CpuStorage) -> Result<&[Self]> {
+        match s {
+            CpuStorage::F8E4M3(data) => {
+                // SAFETY: both types are repr(transparent) over u8 and every
+                // bit pattern is valid for both.
+                Ok(unsafe {
+                    std::slice::from_raw_parts(data.as_ptr() as *const float8::F8E4M3, data.len())
+                })
+            }
+            _ => Err(Error::UnexpectedDType {
+                expected: DType::F8E4M3,
+                got: s.dtype(),
+                msg: "unexpected dtype",
+            }
+            .bt()),
+        }
+    }
+
+    fn cpu_storage_data(s: CpuStorage) -> Result<Vec<Self>> {
+        match s {
+            CpuStorage::F8E4M3(data) => Ok(data
+                .into_iter()
+                .map(|v| float8::F8E4M3::from_bits(v.to_bits()))
+                .collect()),
+            _ => Err(Error::UnexpectedDType {
+                expected: DType::F8E4M3,
+                got: s.dtype(),
+                msg: "unexpected dtype",
+            }
+            .bt()),
+        }
+    }
+}
 
 pub trait IntDType: WithDType + num_traits::Bounded {
     fn is_true(&self) -> bool;
@@ -292,4 +363,4 @@ impl FloatDType for f16 {}
 impl FloatDType for bf16 {}
 impl FloatDType for f32 {}
 impl FloatDType for f64 {}
-impl FloatDType for f8e4m3 {}
+impl FloatDType for f8e4m3fn {}
