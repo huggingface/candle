@@ -178,6 +178,9 @@ impl Tensor {
             }
             .bt())?
         }
+        if c_out % groups != 0 {
+            crate::bail!("out_channel {c_out} is not divisible by the number of groups {groups}")
+        }
 
         let params = ParamsConv1D {
             b_size,
@@ -312,6 +315,9 @@ impl Tensor {
             crate::bail!(
                 "in_channel mismatch between input ({c_in}, groups {groups}) and kernel ({c_in_k})"
             )
+        }
+        if c_out % groups != 0 {
+            crate::bail!("out_channel {c_out} is not divisible by the number of groups {groups}")
         }
         let params = ParamsConv2D {
             b_size,

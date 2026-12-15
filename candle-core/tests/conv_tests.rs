@@ -1019,3 +1019,16 @@ test_device!(
     conv2d_grad_noncontiguous_kernel_gpu,
     conv2d_grad_noncontiguous_kernel_metal
 );
+
+#[test]
+fn conv_out_channels_not_divisible_by_groups() -> Result<()> {
+    let dev = Device::Cpu;
+    let x = Tensor::ones((1, 4, 4, 4), candle_core::DType::F32, &dev)?;
+    let k = Tensor::ones((3, 2, 2, 2), candle_core::DType::F32, &dev)?;
+    // 3 output channels cannot be split into 2 groups: must be an error.
+    assert!(x.conv2d(&k, 0, 1, 1, 2).is_err());
+    let x = Tensor::ones((1, 4, 8), candle_core::DType::F32, &dev)?;
+    let k = Tensor::ones((3, 2, 2), candle_core::DType::F32, &dev)?;
+    assert!(x.conv1d(&k, 0, 1, 1, 2).is_err());
+    Ok(())
+}
