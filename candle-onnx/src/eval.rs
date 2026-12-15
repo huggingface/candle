@@ -2429,6 +2429,9 @@ fn simple_eval_(
                 let updates = get(&node.input[2])?;
 
                 let reduction = get_attr_opt::<str>(node, "reduction")?.unwrap_or("none");
+                if !matches!(reduction, "none" | "add" | "mul" | "max" | "min") {
+                    bail!("unsupported ScatterND reduction {reduction:?}");
+                }
 
                 let indices_shape = indices.dims();
                 let data_shape = data.dims();
@@ -2483,16 +2486,9 @@ fn simple_eval_(
                     updates.clone()
                 };
 
-                let mut output = data.clone();
-
-                // convert indices to flat indices
-                let mut flat_output = output.flatten_all()?;
-                let flat_updates = if update_element_shape.is_empty() {
-                    updates.reshape(num_updates)?
-                } else {
-                    let product = update_element_shape.iter().product::<usize>();
-                    updates.reshape((num_updates, product))?
-                };
+                let slice_size = update_element_shape.iter().product::<usize>();
+                let mut flat_output = data.flatten_all()?;
+                let flat_updates = updates.reshape((num_updates, slice_size))?;
 
                 // Calculate strides for the output tensor
                 let mut strides: Vec<usize> = vec![1];
@@ -2524,43 +2520,32 @@ fn simple_eval_(
                         flat_idx += (norm_idx as usize) * strides[dim];
                     }
 
-                    // Extract current update
-                    let update_slice = if update_element_shape.is_empty() {
-                        flat_updates.narrow(0, i, 1)?.squeeze(0)?
+                    let update = flat_updates.get(i)?;
+                    let reduced = if reduction == "none" {
+                        update
                     } else {
-                        flat_updates.narrow(0, i, 1)?
+                        let current = flat_output.narrow(0, flat_idx, slice_size)?;
+                        match reduction {
+                            "add" => current.add(&update)?,
+                            "mul" => current.mul(&update)?,
+                            "max" | "min" => {
+                                let keep_current = if reduction == "max" {
+                                    current.gt(&update)?
+                                } else {
+                                    current.lt(&update)?
+                                };
+                                // Preserve NaN if either operand is NaN.
+                                let keep_current = keep_current.maximum(&current.ne(&current)?)?;
+                                keep_current.where_cond(&current, &update)?
+                            }
+                            _ => unreachable!(),
+                        }
                     };
-
-                    match reduction {
-                        "add" => {
-                            if update_element_shape.is_empty() {
-                                let existing = flat_output.narrow(0, flat_idx, 1)?;
-                                let new_value = existing.add(&update_slice.unsqueeze(0)?)?;
-                                flat_output = flat_output.slice_scatter(&new_value, 0, flat_idx)?;
-                            } else {
-                                let slice_size = update_element_shape.iter().product::<usize>();
-                                let existing = flat_output.narrow(0, flat_idx, slice_size)?;
-                                let new_value = existing.add(&update_slice)?;
-                                flat_output = flat_output.slice_scatter(&new_value, 0, flat_idx)?;
-                            }
-                        }
-                        "none" | _ => {
-                            if update_element_shape.is_empty() {
-                                flat_output = flat_output.slice_scatter(
-                                    &update_slice.unsqueeze(0)?,
-                                    0,
-                                    flat_idx,
-                                )?;
-                            } else {
-                                flat_output =
-                                    flat_output.slice_scatter(&update_slice, 0, flat_idx)?;
-                            }
-                        }
-                    }
+                    flat_output = flat_output.slice_scatter(&reduced, 0, flat_idx)?;
                 }
 
                 // Reshape flat output back to original shape
-                output = flat_output.reshape(data_shape.to_vec())?;
+                let output = flat_output.reshape(data_shape)?;
 
                 values.insert(node.output[0].clone(), output);
             }

@@ -6649,6 +6649,7 @@ fn test_scatternd_operation() -> Result<()> {
         &[[4i64], [3], [1], [7]],
         &[9.0f32, 10.0, 11.0, 12.0],
         &[1.0f32, 11.0, 3.0, 10.0, 9.0, 6.0, 7.0, 12.0],
+        None,
     )?;
 
     // A more complex example with 2D data
@@ -6657,6 +6658,7 @@ fn test_scatternd_operation() -> Result<()> {
         &[[0i64, 1], [1, 0]],
         &[10.0f32, 20.0],
         &[[1.0f32, 10.0], [20.0, 4.0], [5.0, 6.0]],
+        None,
     )?;
 
     // 3D example with indices pointing to specific locations
@@ -6673,19 +6675,62 @@ fn test_scatternd_operation() -> Result<()> {
             [[5.0, 6.0], [200.0, 8.0]],
             [[9.0, 10.0], [11.0, 12.0]],
         ],
+        None,
     )?;
+
+    for (reduction, expected) in [
+        ("mul", [2.0f32, 42.0, 5.0]),
+        ("max", [2.0, 7.0, 5.0]),
+        ("min", [2.0, 1.0, 5.0]),
+        ("add", [2.0, 13.0, 5.0]),
+    ] {
+        test(
+            &[2.0f32, 3.0, 5.0],
+            &[[1i64], [-2], [1]],
+            &[7.0f32, 1.0, 2.0],
+            &expected,
+            Some(reduction),
+        )?;
+    }
+
+    test(
+        &[[2.0f32, 3.0], [4.0, 5.0]],
+        &[[0i64], [0]],
+        &[[5.0f32, 7.0], [2.0, 3.0]],
+        &[[20.0f32, 63.0], [4.0, 5.0]],
+        Some("mul"),
+    )?;
+
+    for reduction in ["max", "min"] {
+        test(
+            &[f32::NAN, 3.0],
+            &[[0i64], [1]],
+            &[7.0f32, f32::NAN],
+            &[f32::NAN, f32::NAN],
+            Some(reduction),
+        )?;
+    }
 
     fn test(
         data: impl NdArray,
         indices: impl NdArray,
         updates: impl NdArray,
         expected: impl NdArray,
+        reduction: Option<&str>,
     ) -> Result<()> {
         let manual_graph = create_model_proto_with_graph(Some(GraphProto {
             node: vec![NodeProto {
                 op_type: "ScatterND".to_string(),
                 domain: "".to_string(),
-                attribute: vec![],
+                attribute: reduction
+                    .map(|name| AttributeProto {
+                        name: "reduction".to_string(),
+                        r#type: AttributeType::String as i32,
+                        s: name.as_bytes().to_vec(),
+                        ..Default::default()
+                    })
+                    .into_iter()
+                    .collect(),
                 input: vec![
                     INPUT_X.to_string(),
                     INPUT_Y.to_string(),
@@ -6720,12 +6765,16 @@ fn test_scatternd_operation() -> Result<()> {
         let z = eval.get(OUTPUT_Z).expect("Output 'z' not found");
         let expected = Tensor::new(expected, &Device::Cpu)?;
 
-        match expected.dims().len() {
-            1 => assert_eq!(z.to_vec1::<f32>()?, expected.to_vec1::<f32>()?),
-            2 => assert_eq!(z.to_vec2::<f32>()?, expected.to_vec2::<f32>()?),
-            3 => assert_eq!(z.to_vec3::<f32>()?, expected.to_vec3::<f32>()?),
-            _ => unreachable!(),
-        };
+        assert_eq!(z.dims(), expected.dims());
+        let output = z.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        for (actual, expected) in output.into_iter().zip(expected) {
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
 
         Ok(())
     }
