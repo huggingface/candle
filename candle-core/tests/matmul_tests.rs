@@ -63,6 +63,53 @@ fn matmul_bf16(device: &Device) -> Result<()> {
     Ok(())
 }
 
+// A long f16 dot product must accumulate in f32: repeated f16 additions of ones stall at 2048.
+#[test]
+fn matmul_f16_long_reduction_cpu() -> Result<()> {
+    let a = Tensor::ones((1, 4096), DType::F16, &Device::Cpu)?;
+    let b = Tensor::ones((4096, 2), DType::F16, &Device::Cpu)?;
+    let c = a.matmul(&b)?.to_dtype(DType::F32)?;
+    assert_eq!(c.to_vec2::<f32>()?, &[[4096f32, 4096.]]);
+    let a = Tensor::ones((2, 4096), DType::F16, &Device::Cpu)?;
+    let b = Tensor::ones((4096, 2), DType::F16, &Device::Cpu)?;
+    let c = a.matmul(&b)?.to_dtype(DType::F32)?;
+    assert_eq!(c.to_vec2::<f32>()?, &[[4096f32, 4096.], [4096., 4096.]]);
+    Ok(())
+}
+
+// Narrowed and transposed views read only part of the storage and must give the same result as
+// their contiguous copies.
+#[test]
+fn matmul_f16_views_cpu() -> Result<()> {
+    let dev = Device::Cpu;
+    let a = Tensor::ones((3, 4096), DType::F16, &dev)?.narrow(0, 1, 1)?;
+    let b = Tensor::ones((4096, 4), DType::F16, &dev)?.narrow(1, 1, 2)?;
+    let c = a.matmul(&b)?.to_dtype(DType::F32)?;
+    assert_eq!(c.to_vec2::<f32>()?, &[[4096f32, 4096.]]);
+
+    let a = Tensor::randn(0f32, 1f32, (5, 64), &dev)?.to_dtype(DType::F16)?;
+    let b = Tensor::randn(0f32, 1f32, (64, 7), &dev)?.to_dtype(DType::F16)?;
+    let a_view = a.narrow(0, 2, 2)?;
+    let b_view = b.narrow(1, 1, 3)?;
+    let got = a_view.matmul(&b_view)?.to_dtype(DType::F32)?;
+    let want = a_view
+        .contiguous()?
+        .matmul(&b_view.contiguous()?)?
+        .to_dtype(DType::F32)?;
+    assert_eq!(got.to_vec2::<f32>()?, want.to_vec2::<f32>()?);
+
+    // A transposed view of a narrowed tensor has strides [1, k].
+    let bt = Tensor::randn(0f32, 1f32, (7, 64), &dev)?.to_dtype(DType::F16)?;
+    let bt_view = bt.narrow(0, 1, 3)?.t()?;
+    let got = a_view.matmul(&bt_view)?.to_dtype(DType::F32)?;
+    let want = a_view
+        .contiguous()?
+        .matmul(&bt_view.contiguous()?)?
+        .to_dtype(DType::F32)?;
+    assert_eq!(got.to_vec2::<f32>()?, want.to_vec2::<f32>()?);
+    Ok(())
+}
+
 fn broadcast_matmul(device: &Device) -> Result<()> {
     let lhs = Tensor::randn(0f32, 1f32, (3, 1, 4, 5), device)?;
     let rhs = Tensor::randn(0f32, 1f32, (6, 5, 2), device)?;
