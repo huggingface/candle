@@ -1104,11 +1104,19 @@ impl Tensor {
         self.reduce_impl(dim, false, ReduceOp::Min)
     }
 
+    /// Returns the indices of the maximum values along the selected dimension.
+    ///
+    /// The resulting shape has the same number of dimensions as the original tensor and the
+    /// selected dimension has a single element. If multiple elements are equal to the maximum,
+    /// the first index along that dimension is returned.
     pub fn argmax_keepdim<D: Dim>(&self, dim: D) -> Result<Self> {
         self.reduce_impl(dim, true, ReduceOp::ArgMax)
     }
 
     /// Similar to `argmax_keepdim` but the target dimension is squeezed.
+    ///
+    /// If multiple elements are equal to the maximum, the first index along the target dimension
+    /// is returned.
     pub fn argmax<D: Dim>(&self, dim: D) -> Result<Self> {
         self.reduce_impl(dim, false, ReduceOp::ArgMax)
     }
