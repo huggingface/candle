@@ -76,7 +76,7 @@ pub fn load_image_and_resize<P: AsRef<std::path::Path>>(
         );
     let img = img.to_rgb8();
     let data = img.into_raw();
-    Tensor::from_vec(data, (width, height, 3), &Device::Cpu)?.permute((2, 0, 1))
+    Tensor::from_vec(data, (height, width, 3), &Device::Cpu)?.permute((2, 0, 1))
 }
 
 /// Saves an image to disk using the image crate, this expects an input with shape
@@ -172,4 +172,26 @@ pub fn hub_load_local_safetensors<P: AsRef<std::path::Path>>(
         .map(|v| path.join(v))
         .collect();
     Ok(safetensors_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_image_and_resize_is_channels_height_width() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "candle_load_image_and_resize_{}.png",
+            std::process::id()
+        ));
+        image::RgbImage::from_fn(4, 2, |x, y| image::Rgb([x as u8, y as u8, 0]))
+            .save(&path)
+            .map_err(candle::Error::wrap)?;
+        let img = load_image_and_resize(&path, 4, 2)?;
+        std::fs::remove_file(&path)?;
+        assert_eq!(img.dims(), [3, 2, 4]);
+        assert_eq!(img.get(0)?.to_vec2::<u8>()?, [[0, 1, 2, 3], [0, 1, 2, 3]]);
+        assert_eq!(img.get(1)?.to_vec2::<u8>()?, [[0, 0, 0, 0], [1, 1, 1, 1]]);
+        Ok(())
+    }
 }
