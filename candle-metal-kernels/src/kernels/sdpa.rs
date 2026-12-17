@@ -1,4 +1,6 @@
 use crate::utils::EncoderProvider;
+#[cfg(feature = "wax")]
+use crate::wax::dispatch::wax_on;
 use crate::{
     debug_group, set_params, Buffer, ComputeCommandEncoder, ConstantValues, Device, EncoderParam,
     Kernels, MetalKernelError, Output, Source, Value,
@@ -319,6 +321,43 @@ pub fn call_sdpa_vector(
         alpha
     };
 
+    #[cfg(feature = "wax")]
+    if wax_on("sdpa") && crate::wax::sdpa::supported(*bk) {
+        let tag = match itype {
+            SdpaDType::F32 => Some("f32"),
+            SdpaDType::F16 => Some("f16"),
+            SdpaDType::BF16 => Some("bf16"),
+        };
+        if let Some(tag) = tag {
+            return crate::wax::sdpa::call_wax_sdpa_vector(
+                device,
+                ep,
+                tag,
+                *bk,
+                b as usize,
+                n as usize,
+                gqa_factor as usize,
+                kstride,
+                vstride,
+                crate::BufferOffset {
+                    buffer: q_buffer,
+                    offset_in_bytes: q_offset,
+                },
+                crate::BufferOffset {
+                    buffer: k_buffer,
+                    offset_in_bytes: k_offset,
+                },
+                crate::BufferOffset {
+                    buffer: v_buffer,
+                    offset_in_bytes: v_offset,
+                },
+                output,
+                alpha,
+                softcapping,
+            );
+        }
+    }
+
     let constants = Some(ConstantValues::new(vec![(
         20,
         Value::Bool(/* sdpa_vector_has_mask */ false),
@@ -393,6 +432,51 @@ pub fn call_sdpa_vector_2pass(
     itype: SdpaDType,
 ) -> Result<(), MetalKernelError> {
     let bk = q_shape.last().unwrap();
+
+    #[cfg(feature = "wax")]
+    if wax_on("sdpa") && crate::wax::sdpa::two_pass_supported(*bk) {
+        let tag = match itype {
+            SdpaDType::F32 => Some("f32"),
+            SdpaDType::F16 => Some("f16"),
+            SdpaDType::BF16 => Some("bf16"),
+        };
+        if let Some(tag) = tag {
+            let alpha = if softcapping != 1. {
+                alpha / softcapping
+            } else {
+                alpha
+            };
+            return crate::wax::sdpa::call_wax_sdpa_2pass(
+                device,
+                ep,
+                tag,
+                *bk,
+                q_shape[0] * q_shape[1],
+                k_shape[2],
+                q_shape[1] / k_shape[1],
+                k_stride[1],
+                v_stride[1],
+                crate::BufferOffset {
+                    buffer: q_buffer,
+                    offset_in_bytes: q_offset,
+                },
+                crate::BufferOffset {
+                    buffer: k_buffer,
+                    offset_in_bytes: k_offset,
+                },
+                crate::BufferOffset {
+                    buffer: v_buffer,
+                    offset_in_bytes: v_offset,
+                },
+                intermediate,
+                sums,
+                maxs,
+                output,
+                alpha,
+                softcapping,
+            );
+        }
+    }
 
     // First pass
     {

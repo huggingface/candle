@@ -4,6 +4,8 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
+#[cfg(feature = "wax")]
+use candle_metal_kernels::wax::dispatch::wax_on;
 use candle_metal_kernels::{
     metal::{Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
@@ -665,7 +667,7 @@ impl BackendStorage for MetalStorage {
         Ok(Self::new(buffer, device.clone(), el_count, dtype))
     }
 
-    fn unary_impl<B: UnaryOpT>(&self, layout: &Layout) -> Result<Self> {
+    fn unary_impl<U: UnaryOpT>(&self, layout: &Layout) -> Result<Self> {
         let device = self.device();
         let dtype = self.dtype;
         let shape = layout.shape();
@@ -673,14 +675,45 @@ impl BackendStorage for MetalStorage {
         let buffer = device
             .new_buffer_builder()
             .with_size_for(el_count, dtype)
-            .with_label(B::KERNEL)
+            .with_label(U::KERNEL)
             .build()?;
         let encoder = device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, self.dtype);
 
+        #[cfg(feature = "wax")]
+        if wax_on("unary") {
+            let (entry, tag) = wax_unary_entry(U::KERNEL, dtype)?;
+            use candle_metal_kernels::wax::elementwise::{
+                call_wax_elementwise_strided, call_wax_unary, strided_name, Operand,
+            };
+            if layout.is_contiguous() {
+                call_wax_unary(&device.device, &encoder, entry, tag, el_count, src, &buffer)
+                    .map_err(MetalError::from)?;
+                return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+            } else if let Some(entry) = strided_name(entry) {
+                let o = Operand {
+                    buffer: &self.buffer,
+                    offset_in_bytes: layout.start_offset() * dtype.size_in_bytes(),
+                    stride: layout.stride(),
+                };
+                call_wax_elementwise_strided(
+                    &device.device,
+                    &encoder,
+                    entry,
+                    tag,
+                    tag,
+                    layout.dims(),
+                    &[&o],
+                    &buffer,
+                    0,
+                )
+                .map_err(MetalError::from)?;
+                return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+            }
+        }
         if layout.is_contiguous() {
             use candle_metal_kernels::unary::contiguous;
-            let kernel_name = match (B::KERNEL, dtype) {
+            let kernel_name = match (U::KERNEL, dtype) {
                 ("uabs", DType::F16) => contiguous::abs::HALF,
                 ("uabs", DType::F32) => contiguous::abs::FLOAT,
                 ("uabs", DType::BF16) => contiguous::abs::BFLOAT,
@@ -743,7 +776,6 @@ impl BackendStorage for MetalStorage {
                     crate::bail!("Metal contiguous unary {name} {dtype:?} not implemented")
                 }
             };
-
             candle_metal_kernels::call_unary_contiguous(
                 &device.device,
                 &encoder,
@@ -757,7 +789,7 @@ impl BackendStorage for MetalStorage {
             .map_err(MetalError::from)?;
         } else {
             use candle_metal_kernels::unary::strided;
-            let kernel_name = match (B::KERNEL, dtype) {
+            let kernel_name = match (U::KERNEL, dtype) {
                 ("ucos", DType::F32) => strided::cos::FLOAT,
                 ("usin", DType::F32) => strided::sin::FLOAT,
                 ("usqr", DType::F32) => strided::sqr::FLOAT,
@@ -829,7 +861,6 @@ impl BackendStorage for MetalStorage {
             )
             .map_err(MetalError::from)?;
         }
-
         Ok(Self::new(buffer, device.clone(), el_count, dtype))
     }
 
@@ -1751,12 +1782,8 @@ impl BackendStorage for MetalStorage {
             }
         };
         #[cfg(feature = "wax")]
-        {
-            // Wax-first with an MLX fallback.
-            // CANDLE_WAX_GEMM=0 -> always MLX.
-            // CANDLE_WAX_GEMM=1 -> always wax, no fallback. Error on failure.
-            let force_wax_gemm = std::env::var("CANDLE_WAX_GEMM").ok().as_deref() == Some("1");
-            match candle_metal_kernels::wax_gemm::call_wax_gemm(
+        if wax_on("gemm") {
+            candle_metal_kernels::wax::gemm::call_wax_gemm(
                 &self.device.device,
                 &encoder,
                 dtype,
@@ -1768,28 +1795,16 @@ impl BackendStorage for MetalStorage {
                 rhs_l.start_offset() * rhs.dtype.size_in_bytes(),
                 &rhs.buffer,
                 &buffer,
-            ) {
-                // Wax took the dispatch. The output is written, return it.
-                Ok(()) => {
-                    return Ok(Self::new(
-                        buffer,
-                        self.device.clone(),
-                        b * m * n,
-                        self.dtype(),
-                    ))
-                }
-                // CANDLE_WAX_GEMM=1 and wax cannot run this shape: return error.
-                Err(e) if force_wax_gemm => {
-                    return Err(
-                        MetalError::Message(format!(
-                            "CANDLE_WAX_GEMM=1: wax gemm cannot run {b}x{m}x{n}x{k} (refusing MLX fallback): {e:?}"
-                        ))
-                        .into(),
-                    )
-                }
-                // Default: fall back to MLX below.
-                Err(_) => {}
-            }
+            )
+            .map_err(|e| {
+                MetalError::Message(format!("wax gemm cannot run {b}x{m}x{n}x{k}: {e:?}"))
+            })?;
+            return Ok(Self::new(
+                buffer,
+                self.device.clone(),
+                b * m * n,
+                self.dtype(),
+            ));
         }
 
         candle_metal_kernels::call_mlx_gemm(
@@ -1857,6 +1872,26 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal copy2d {dtype:?} not implemented"),
             };
             let encoder = self.device.command_encoder()?;
+            #[cfg(feature = "wax")]
+            if wax_on("copy2d") {
+                candle_metal_kernels::wax::copy::call_wax_copy2d(
+                    &self.device.device,
+                    &encoder,
+                    self.dtype.size_in_bytes(),
+                    d1,
+                    d2,
+                    src_s,
+                    dst_s,
+                    BufferOffset {
+                        buffer: &self.buffer,
+                        offset_in_bytes: src_o * self.dtype.size_in_bytes(),
+                    },
+                    &dst.buffer,
+                    dst_o * self.dtype.size_in_bytes(),
+                )
+                .map_err(MetalError::from)?;
+                return Ok(());
+            }
             candle_metal_kernels::call_copy2d(
                 &self.device.device,
                 &encoder,
@@ -1885,6 +1920,35 @@ impl BackendStorage for MetalStorage {
             let dst_offset = dst_offset * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
+            #[cfg(feature = "wax")]
+            if wax_on("unary") {
+                {
+                    let tag = wax_elem_tag(self.dtype)?;
+                    use candle_metal_kernels::wax::elementwise::{
+                        call_wax_elementwise_strided, Operand, COPY_STRIDED_ENTRY,
+                    };
+                    let es = self.dtype.size_in_bytes();
+                    let o = Operand {
+                        buffer: &self.buffer,
+                        offset_in_bytes: src_l.start_offset() * es,
+                        stride: src_l.stride(),
+                    };
+                    let encoder = self.device.command_encoder()?;
+                    call_wax_elementwise_strided(
+                        &self.device.device,
+                        &encoder,
+                        COPY_STRIDED_ENTRY,
+                        tag,
+                        tag,
+                        src_l.dims(),
+                        &[&o],
+                        &dst.buffer,
+                        dst_offset * es,
+                    )
+                    .map_err(MetalError::from)?;
+                    return Ok(());
+                }
+            }
             let src_shape = src_l.shape();
             let el_count = src_shape.elem_count();
             if el_count == 0 {
@@ -2004,6 +2068,26 @@ impl MetalStorage {
                 .with_size_for(el_count, dtype)
                 .with_label(op)
                 .build()?;
+            #[cfg(feature = "wax")]
+            if wax_on("binary") {
+                {
+                    let (entry, tag, out_tag) = wax_binary_entry(op, self.dtype)?;
+                    use candle_metal_kernels::wax::elementwise::call_wax_binary;
+                    call_wax_binary(
+                        &device.device,
+                        &encoder,
+                        entry,
+                        tag,
+                        out_tag,
+                        el_count,
+                        lhs,
+                        rhs,
+                        &buffer,
+                    )
+                    .map_err(MetalError::from)?;
+                    return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+                }
+            }
             candle_metal_kernels::call_binary_contiguous(
                 &device.device,
                 &encoder,
@@ -2023,6 +2107,42 @@ impl MetalStorage {
                 .with_size_for(el_count, dtype)
                 .with_label(op)
                 .build()?;
+
+            #[cfg(feature = "wax")]
+            if wax_on("binary") {
+                {
+                    let (entry, tag, out_tag) = wax_binary_entry(op, self.dtype)?;
+                    use candle_metal_kernels::wax::elementwise::{
+                        call_wax_elementwise_strided, strided_name, Operand,
+                    };
+                    if let Some(entry) = strided_name(entry) {
+                        let es = self.dtype.size_in_bytes();
+                        let lo = Operand {
+                            buffer: &self.buffer,
+                            offset_in_bytes: lhs_l.start_offset() * es,
+                            stride: lhs_l.stride(),
+                        };
+                        let ro = Operand {
+                            buffer: rhs.buffer,
+                            offset_in_bytes: rhs_l.start_offset() * es,
+                            stride: rhs_l.stride(),
+                        };
+                        call_wax_elementwise_strided(
+                            &device.device,
+                            &encoder,
+                            entry,
+                            tag,
+                            out_tag,
+                            lhs_l.dims(),
+                            &[&lo, &ro],
+                            &buffer,
+                            0,
+                        )
+                        .map_err(MetalError::from)?;
+                        return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+                    }
+                }
+            }
             candle_metal_kernels::call_binary_strided(
                 &device.device,
                 &encoder,
@@ -2416,4 +2536,52 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     assert!(!ptr.is_null());
     let slice = unsafe { std::slice::from_raw_parts(ptr, n) };
     slice.to_vec()
+}
+
+/// Get binary `(entry, lhs/rhs type, output type)`
+#[cfg(feature = "wax")]
+fn wax_binary_entry(
+    kernel: &'static str,
+    dtype: DType,
+) -> Result<(&'static str, &'static str, &'static str)> {
+    let tag = wax_elem_tag(dtype)?;
+    let out_tag: &'static str = match kernel {
+        "eq" | "ne" | "le" | "lt" | "ge" | "gt" => "u8",
+        _ => tag,
+    };
+    // TODO: bmaximum/bminimum should be renamed in candle-core.
+    let entry = match kernel {
+        "bmaximum" => "bmax",
+        "bminimum" => "bmin",
+        _ => kernel,
+    };
+    Ok((entry, tag, out_tag))
+}
+
+/// Get wax unary entry and type.
+#[cfg(feature = "wax")]
+fn wax_unary_entry(kernel: &'static str, dtype: DType) -> Result<(&'static str, &'static str)> {
+    let tag = wax_elem_tag(dtype)?;
+    if matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+        return Ok((kernel, tag));
+    }
+    Ok(match kernel {
+        "usign" | "urelu" => (kernel, tag),
+        "uceil" | "ufloor" | "uround" => ("ucopy", tag),
+        _ => crate::bail!("wax has no {kernel} kernel for {dtype:?}"),
+    })
+}
+
+/// The wax element name for a candle dtype.
+#[cfg(feature = "wax")]
+fn wax_elem_tag(dtype: DType) -> Result<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "f32",
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        DType::U8 => "u8",
+        DType::U32 => "u32",
+        DType::I64 => "i64",
+        _ => crate::bail!("wax elementwise has no kernel for {dtype:?}"),
+    })
 }

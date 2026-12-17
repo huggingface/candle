@@ -212,7 +212,7 @@ pub mod kernels {
         unsafe { op.store(o, [head, 0i32, 0i32]) };
     }
 
-    /// SDPA split-K, first pass.
+    /// SDPA split-KV, first pass.
     #[wax_macro::entry()]
     pub fn sdpa_2pass_1<E: ElementType, const C: i32, const R: i32, const CAP: i32>(
         q: &Tensor<E, { [-1, -1, C, 32] }>,
@@ -333,7 +333,7 @@ pub mod kernels {
         unsafe { xp.store(gm1, [head, split]) };
     }
 
-    /// SDPA split-K, reduce/merge pass.
+    /// SDPA split-KV, reduce/merge pass.
     #[wax_macro::entry()]
     pub fn sdpa_2pass_2<E: ElementType, const C: i32, const R: i32>(
         meta: &Tensor<i32, { [-1, 32] }>,
@@ -400,7 +400,7 @@ pub fn chunks_for(d: usize) -> Option<i32> {
     (d > 0 && d % 32 == 0 && d <= 512).then(|| (d / 32) as i32)
 }
 
-/// Whether split-K is supported for the provided head dim.
+/// Whether split-KV is supported for the provided head dim.
 pub fn two_pass_supported(d: usize) -> bool {
     chunks_for(d).is_some_and(|c| c >= 2)
 }

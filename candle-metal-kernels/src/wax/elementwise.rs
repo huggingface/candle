@@ -309,6 +309,8 @@ strided!(
     le, lt, ne,
 );
 
+pub const COPY_STRIDED_ENTRY: &str = strided_of!(ucopy);
+
 #[cfg(test)]
 mod tests {
     use super::*;

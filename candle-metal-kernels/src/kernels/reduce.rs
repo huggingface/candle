@@ -1,5 +1,7 @@
 use crate::linear_split;
 use crate::utils::{BufferOffset, EncoderProvider};
+#[cfg(feature = "wax")]
+use crate::wax::dispatch::wax_on;
 use crate::{
     debug_group, set_params, Buffer, ComputeCommandEncoder, Device, Kernels, MetalKernelError,
     Output, Source,
@@ -193,6 +195,34 @@ pub fn call_rms_norm(
     alpha_offset: usize,
     output: &Buffer,
 ) -> Result<(), MetalKernelError> {
+    #[cfg(feature = "wax")]
+    if wax_on("rms_norm") {
+        let tag = match kernel_name {
+            "rmsnorm_f32" => Some("f32"),
+            "rmsnorm_f16" => Some("f16"),
+            "rmsnorm_bf16" => Some("bf16"),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            return crate::wax::rms_norm::call_wax_rms_norm(
+                device,
+                ep,
+                tag,
+                length / elements_to_sum,
+                elements_to_sum,
+                eps,
+                BufferOffset {
+                    buffer: input,
+                    offset_in_bytes: input_offset,
+                },
+                BufferOffset {
+                    buffer: alpha,
+                    offset_in_bytes: alpha_offset,
+                },
+                output,
+            );
+        }
+    }
     let pipeline = kernels.load_pipeline(device, Source::Reduce, kernel_name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -402,6 +432,44 @@ pub fn call_rope(
     sin_offset: usize,
     output: &Buffer,
 ) -> Result<(), MetalKernelError> {
+    #[cfg(feature = "wax")]
+    if wax_on("rope") {
+        let tag = match kernel_name {
+            "rope_f32" => Some("f32"),
+            "rope_f16" => Some("f16"),
+            "rope_bf16" => Some("bf16"),
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            return crate::wax::rope::call_wax_rope(
+                device,
+                ep,
+                tag,
+                bh * (td / d),
+                td / d,
+                d,
+                if stride_b == 0 {
+                    bh * (td / d)
+                } else {
+                    stride_b / d
+                },
+                if stride_b == 0 { 0 } else { (td / d) * (d / 2) },
+                BufferOffset {
+                    buffer: src,
+                    offset_in_bytes: src_offset,
+                },
+                BufferOffset {
+                    buffer: cos,
+                    offset_in_bytes: cos_offset,
+                },
+                BufferOffset {
+                    buffer: sin,
+                    offset_in_bytes: sin_offset,
+                },
+                output,
+            );
+        }
+    }
     let pipeline = kernels.load_pipeline(device, Source::Reduce, kernel_name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
