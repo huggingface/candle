@@ -1129,7 +1129,18 @@ impl candle::CustomOp3 for Sdpa {
             // Route to the 2 pass fused attention if the k seqlen is large.
             // https://github.com/ml-explore/mlx/pull/1597
             const TWO_PASS_K_THRESHOLD: usize = 1024;
-            if k_seq >= TWO_PASS_K_THRESHOLD {
+            // wax-metal picks its own two-pass threshold
+            #[cfg(feature = "wax")]
+            let two_pass = candle_metal_kernels::wax::sdpa::prefers_two_pass(
+                q_head,
+                q_l.dims()[0],
+                q_l.dims()[1],
+                k_seq,
+            )
+            .unwrap_or(k_seq >= TWO_PASS_K_THRESHOLD);
+            #[cfg(not(feature = "wax"))]
+            let two_pass = k_seq >= TWO_PASS_K_THRESHOLD;
+            if two_pass {
                 let mut intermediate_shape = [
                     &out_dims[0..out_dims.len() - 2],
                     &[candle_metal_kernels::SDPA_2PASS_BLOCKS],

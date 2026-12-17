@@ -39,6 +39,7 @@ cutile = ["cuda", "candle/cutile", "dep:candle-kernels"]
 cudnn = ["candle/cudnn"]
 mkl = ["dep:intel-mkl-src", "candle/mkl"]
 metal = ["candle/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
+wax = ["candle/wax"]
 metal-debug-labels = ["metal", "candle/metal-debug-labels"]
 
 [[bench]]
