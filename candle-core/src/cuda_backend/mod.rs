@@ -564,6 +564,12 @@ impl Map1 for Gather<'_> {
     }
 }
 
+/// The launch configuration of the index-add and scatter-add kernels, which run one thread per
+/// source element.  The kernels stride over the elements, so the thread count may be capped.
+fn launch_per_source_element(elem_count: usize) -> LaunchConfig {
+    LaunchConfig::for_num_elems(elem_count.min(u32::MAX as usize) as u32)
+}
+
 struct IndexAdd<'a>(&'a CudaStorage, &'a Layout, usize);
 impl Map2InPlace for IndexAdd<'_> {
     fn f<T: DeviceRepr + WithDType + ValidAsZeroBits>(
@@ -604,7 +610,7 @@ impl Map2InPlace for IndexAdd<'_> {
         let src_dim_sz = src_l.dims()[dim];
         let dst_dim_sz = dst_l.dims()[dim];
         let ids_dim_sz = ids_l.dims()[0];
-        let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
+        let cfg = launch_per_source_element(left_sz * ids_dim_sz * right_sz);
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
         let mut builder = func.builder();
         barg!(builder, ids);
@@ -709,7 +715,7 @@ impl Map2InPlace for ScatterAdd<'_> {
         let right_sz: usize = src_l.dims()[dim + 1..].iter().product();
         let src_dim_sz = src_l.dims()[dim];
         let dst_dim_sz = dst_l.dims()[dim];
-        let cfg = LaunchConfig::for_num_elems((left_sz * right_sz) as u32);
+        let cfg = launch_per_source_element(left_sz * src_dim_sz * right_sz);
         let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::INDEXING)?;
         let mut builder = func.builder();
         barg!(builder, ids);

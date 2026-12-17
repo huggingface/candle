@@ -11,6 +11,7 @@ criterion_main!(
     benchmarks::broadcast::benches,
     benchmarks::copy::benches,
     benchmarks::conv_transpose2d::benches,
+    benchmarks::index_add::benches,
     benchmarks::matmul::benches,
     benchmarks::qmatmul::benches,
     benchmarks::random::benches,

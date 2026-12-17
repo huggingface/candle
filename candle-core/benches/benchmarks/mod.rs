@@ -5,6 +5,7 @@ pub(crate) mod cat;
 pub(crate) mod contiguous;
 pub(crate) mod conv_transpose2d;
 pub(crate) mod copy;
+pub(crate) mod index_add;
 pub(crate) mod matmul;
 pub(crate) mod qmatmul;
 pub(crate) mod random;

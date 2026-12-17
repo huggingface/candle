@@ -1191,6 +1191,138 @@ fn index_add(device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// Index-add and scatter-add with many source elements per destination element, checked against
+/// the CPU backend.  The values are small integers so that sums are exact in every dtype, in
+/// whatever order a backend accumulates them.
+fn index_add_scatter_add_duplicates(device: &Device) -> Result<()> {
+    // A small deterministic generator, so the test needs no extra dependency.
+    let mut state = 0x2545F4914F6CDD1Du64;
+    let mut next = move |bound: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 33) as u32) % bound
+    };
+    let assert_exact = |sums: &Tensor, limit: usize| -> Result<()> {
+        if limit < usize::MAX {
+            let max = sums.to_dtype(DType::F32)?.max_all()?.to_scalar::<f32>()?;
+            assert!(max <= limit as f32, "sum {max} is not exact below {limit}");
+        }
+        Ok(())
+    };
+    // Metal is kept to the types its index kernels are known to cover.  The F8E4M3 kernels
+    // cannot be loaded on CUDA at the moment (#3886).
+    let (dtypes, ids_dtypes): (&[DType], &[DType]) = if device.is_metal() {
+        (&[DType::F32], &[DType::U32])
+    } else if device.is_cuda() {
+        (
+            &[
+                DType::F32,
+                DType::F64,
+                DType::U32,
+                DType::I64,
+                DType::U8,
+                DType::F16,
+                DType::BF16,
+            ],
+            &[DType::U32, DType::I64],
+        )
+    } else {
+        (
+            &[
+                DType::F32,
+                DType::F64,
+                DType::U32,
+                DType::I64,
+                DType::U8,
+                DType::F16,
+                DType::BF16,
+                DType::F8E4M3,
+            ],
+            &[DType::U32, DType::I64],
+        )
+    };
+    // (source dims, dim, size of the destination along dim)
+    let cases: [(&[usize], usize, usize); 4] = [
+        (&[20_000, 16], 0, 500),
+        (&[7, 300, 5], 1, 50),
+        (&[3, 4, 2_000], 2, 37),
+        (&[50_000], 0, 11),
+    ];
+    for (src_dims, dim, dst_dim) in cases {
+        let elem_count: usize = src_dims.iter().product();
+        let mut dst_dims = src_dims.to_vec();
+        dst_dims[dim] = dst_dim;
+        for dtype in dtypes.iter().copied() {
+            // Sums must be exact whatever the order of the additions.  u8 wraps, which is exact;
+            // the narrow floats only represent every integer up to a limit, so their sources
+            // are thinned out until the largest sum stays below it.
+            let exact_limit = match dtype {
+                DType::F16 => 2048,
+                DType::BF16 => 256,
+                DType::F8E4M3 => 16,
+                _ => usize::MAX,
+            };
+            let per_dst = src_dims[dim].div_ceil(dst_dim);
+            let keep_one_in = (16 * per_dst).div_ceil(exact_limit).max(1) as u32;
+            let src: Vec<u32> = (0..elem_count)
+                .map(|_| if next(keep_one_in) == 0 { next(4) } else { 0 })
+                .collect();
+            let src = Tensor::from_vec(src, src_dims, &Device::Cpu)?.to_dtype(dtype)?;
+            let init = Tensor::ones(dst_dims.as_slice(), dtype, &Device::Cpu)?;
+            for ids_dtype in ids_dtypes.iter().copied() {
+                // index-add: one id per position along dim.
+                let ids: Vec<u32> = (0..src_dims[dim]).map(|_| next(dst_dim as u32)).collect();
+                let ids =
+                    Tensor::from_vec(ids, src_dims[dim], &Device::Cpu)?.to_dtype(ids_dtype)?;
+                let expected = init.index_add(&ids, &src, dim)?;
+                assert_exact(&expected, exact_limit)?;
+                let got = init.to_device(device)?.index_add(
+                    &ids.to_device(device)?,
+                    &src.to_device(device)?,
+                    dim,
+                )?;
+                candle_core::test_utils::assert_tensor_eq(
+                    &got.to_device(&Device::Cpu)?,
+                    &expected,
+                )?;
+
+                // scatter-add: one id per source element, out of place and in place.
+                let ids: Vec<u32> = (0..elem_count).map(|_| next(dst_dim as u32)).collect();
+                let ids = Tensor::from_vec(ids, src_dims, &Device::Cpu)?.to_dtype(ids_dtype)?;
+                let expected = init.scatter_add(&ids, &src, dim)?;
+                assert_exact(&expected, exact_limit)?;
+                let (ids, src) = (ids.to_device(device)?, src.to_device(device)?);
+                let got = init.to_device(device)?.scatter_add(&ids, &src, dim)?;
+                candle_core::test_utils::assert_tensor_eq(
+                    &got.to_device(&Device::Cpu)?,
+                    &expected,
+                )?;
+                let got = Tensor::ones(dst_dims.as_slice(), dtype, device)?;
+                got.scatter_add_set(&ids, &src, dim)?;
+                candle_core::test_utils::assert_tensor_eq(
+                    &got.to_device(&Device::Cpu)?,
+                    &expected,
+                )?;
+            }
+        }
+    }
+
+    // Floating point sums of arbitrary values agree up to rounding.
+    let src = Tensor::randn(0f32, 1f32, (30_000, 8), &Device::Cpu)?;
+    let ids: Vec<u32> = (0..30_000).map(|_| next(100)).collect();
+    let ids = Tensor::from_vec(ids, 30_000, &Device::Cpu)?;
+    let init = Tensor::zeros((100, 8), DType::F32, &Device::Cpu)?;
+    let expected = init.index_add(&ids, &src, 0)?;
+    let got = init
+        .to_device(device)?
+        .index_add(&ids.to_device(device)?, &src.to_device(device)?, 0)?
+        .to_device(&Device::Cpu)?;
+    let diff = (got - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(diff < 1e-3, "largest difference {diff}");
+    Ok(())
+}
+
 fn slice_scatter(device: &Device) -> Result<()> {
     let t = Tensor::arange(0f32, 12f32, device)?.reshape((4, 3))?;
     assert_eq!(
@@ -1907,6 +2039,12 @@ test_device!(
     index_select_metal
 );
 test_device!(index_add, index_add_cpu, index_add_gpu, index_add_metal);
+test_device!(
+    index_add_scatter_add_duplicates,
+    index_add_scatter_add_duplicates_cpu,
+    index_add_scatter_add_duplicates_gpu,
+    index_add_scatter_add_duplicates_metal
+);
 test_device!(gather, gather_cpu, gather_gpu, gather_metal);
 test_device!(scatter, scatter_cpu, scatter_gpu, scatter_metal);
 test_device!(
