@@ -248,6 +248,29 @@ fn unary_grad(device: &Device) -> Result<()> {
         [12.99, 2.5, 20.0, 0.15]
     );
 
+    // A zero exponent is constant, including at a zero base. Its gradient
+    // must not evaluate 0 * x^(-1), which is NaN when x is zero.
+    let bases = Var::new(&[-2f32, -0., 0., 2.], device)?;
+    for exponent in [0., -0.] {
+        let powered = bases.powf(exponent)?;
+        assert_eq!(powered.to_vec1::<f32>()?, [1.; 4]);
+        let grads = powered.backward()?;
+        let grad = grads.get(&bases).context("no grad for bases")?;
+        assert_eq!(grad.to_vec1::<f32>()?, [0.; 4]);
+
+        // Preserve contributions from other paths through the same variable.
+        let y = (powered + bases.affine(3., 0.)?)?;
+        let grads = y.backward()?;
+        let grad = grads.get(&bases).context("no grad for bases")?;
+        assert_eq!(grad.to_vec1::<f32>()?, [3.; 4]);
+
+        // The zero gradient also has to propagate through intermediate nodes.
+        let y = bases.sqr()?.powf(exponent)?;
+        let grads = y.backward()?;
+        let grad = grads.get(&bases).context("no grad for bases")?;
+        assert_eq!(grad.to_vec1::<f32>()?, [0.; 4]);
+    }
+
     let y = x.tanh()?;
     let grads = y.backward()?;
     let grad_x = grads.get(&x).context("no grad for x")?;
