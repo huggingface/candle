@@ -44,6 +44,10 @@ pub(crate) struct FragAddr {
     suffix: &'static str,
     row_stride: i64,
     col_stride: i64,
+    /// Resolved registers for row strides only known at runtime.
+    row_dyn: Option<Value>,
+    /// Resolved registers for column strides only known at runtime.
+    col_dyn: Option<Value>,
     row_strides: Value,
     col_strides: Value,
     zeros: Value,
@@ -150,6 +154,69 @@ fn frag_geometry(pv: &wax_ir::types::PartitionViewType) -> Option<((i64, i64), (
     ))
 }
 
+/// Calculate offset from axes outside the fragment pair.
+fn frag_outer_offset(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    pv: &wax_ir::types::PartitionViewType,
+    index_ops: &[Value],
+    (row_axis, col_axis): (usize, usize),
+    dyns: Option<&Vec<Option<Value>>>,
+) -> Option<Value> {
+    let i32_ty = t::i32_ty(ctx);
+    let mut off: Option<Value> = None;
+    for (d, &idx) in index_ops.iter().enumerate() {
+        if d == row_axis || d == col_axis {
+            continue;
+        }
+        let stride = pv.tensor_view.strides.get(d).copied().unwrap_or(0);
+        let tile = i64::from(pv.tile_shape.get(d).copied().unwrap_or(1));
+        let reg = dyns.and_then(|v| v.get(d)).copied().flatten();
+        let scaled = match reg {
+            // Runtime stride. Multiply the register by the tile extent.
+            Some(r) if stride == wax_ir::DYNAMIC => {
+                if tile == 1 {
+                    r
+                } else {
+                    let c = air::const_int(ctx, BITS_32, tile as u64);
+                    let cv = emit_op(ctx, rewriter, c);
+                    let m = air::bin(ctx, BinKind::Mul, i32_ty, r, cv);
+                    emit(ctx, rewriter, m)
+                }
+            }
+            _ => {
+                let scale = stride * tile;
+                if scale == 0 {
+                    continue;
+                }
+                let c = air::const_int(ctx, BITS_32, scale as u64);
+                emit_op(ctx, rewriter, c)
+            }
+        };
+        let m = air::bin(ctx, BinKind::Mul, i32_ty, idx, scaled);
+        let term = emit(ctx, rewriter, m);
+        off = Some(match off {
+            None => term,
+            Some(a) => air_bin_i32(ctx, rewriter, a, term, BinKind::Add),
+        });
+    }
+    off
+}
+
+/// Wether an axis outside the fragment pair has a dynamic stride.
+fn outer_axis_dynamic(
+    pv: &wax_ir::types::PartitionViewType,
+    (row_axis, col_axis): (usize, usize),
+    dyns: Option<&Vec<Option<Value>>>,
+) -> bool {
+    pv.tensor_view.strides.iter().enumerate().any(|(d, s)| {
+        d != row_axis
+            && d != col_axis
+            && *s == wax_ir::DYNAMIC
+            && dyns.and_then(|v| v.get(d)).copied().flatten().is_none()
+    })
+}
+
 /// Intrinsic suffix for a fragment load at this element type.
 pub(crate) fn sgmma_load_suffix(e: &wax_ir::types::ScalarType) -> Option<&'static str> {
     use wax_ir::types::ScalarType as S;
@@ -178,6 +245,7 @@ struct EdgeGrid {
 }
 
 impl EdgeGrid {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &mut Context,
         rewriter: &mut DialectConversionRewriter,
@@ -188,8 +256,8 @@ impl EdgeGrid {
         tile_w: i64,
         (row_axis, col_axis): (usize, usize),
     ) -> Self {
-        // The extents, materialized from the planned bounds: a fixed ragged extent is a
-        // constant, a dynamic one the promoted parameter the prologue loaded.
+        // Get extents of provided dim. A fixed bound is a constant, while a dynamic one is a
+        // promoted scalar.
         let mut ext = |dim: usize| -> Option<Value> {
             bounds
                 .iter()
@@ -440,10 +508,15 @@ impl WaxToAir {
         let Some(((tile_h, tile_w), (row_stride, col_stride))) = frag_geometry(pv) else {
             return self.refuse(code, "fragment view is not 2D").map(|_| None);
         };
+        // Extract fragment axes.
+        let Some((row_axis, col_axis)) = frag_axes(pv) else {
+            return self.refuse(code, "fragment view is not 2D").map(|_| None);
+        };
         // Dynamic strides, resolved before conversion.
-        let dyns = self.addr.frag_strides.get(&op);
-        let row_d = dyns.and_then(|v| v.first()).copied().flatten();
-        let col_d = dyns.and_then(|v| v.get(1)).copied().flatten();
+        let dyns = self.addr.frag_strides.get(&op).cloned();
+        let dyn_at = |d: usize| dyns.as_ref().and_then(|v| v.get(d)).copied().flatten();
+        let row_d = dyn_at(row_axis);
+        let col_d = dyn_at(col_axis);
         if row_stride == wax_ir::DYNAMIC && row_d.is_none() {
             return self.refuse(code, "unresolved dyn row stride").map(|_| None);
         }
@@ -458,15 +531,12 @@ impl WaxToAir {
         };
         let ptr_ty = view.get_type(ctx);
 
-        // Extract fragment axes.
-        let Some((row_axis, col_axis)) = frag_axes(pv) else {
-            return self.refuse(code, "fragment view is not 2D").map(|_| None);
-        };
         // Validate dynamic strides against fragment axes.
+        // Can be dynamic and outside fragment axes as long as it has been resolved.
         for (d, s) in pv.tensor_view.strides.iter().enumerate() {
-            if *s == wax_ir::DYNAMIC && d != row_axis && d != col_axis {
+            if *s == wax_ir::DYNAMIC && d != row_axis && d != col_axis && dyn_at(d).is_none() {
                 return self
-                    .refuse(code, "dynamic stride outside the fragment axes")
+                    .refuse(code, "unresolved dynamic stride outside the fragment axes")
                     .map(|_| None);
             }
         }
@@ -487,7 +557,7 @@ impl WaxToAir {
                 } else {
                     let s = pv.tensor_view.strides.get(d).copied().unwrap_or(0);
                     let t = i64::from(pv.tile_shape.get(d).copied().unwrap_or(1));
-                    (s, t, None)
+                    (s, t, dyn_at(d))
                 };
                 let term = match sd {
                     Some(reg) => {
@@ -540,6 +610,8 @@ impl WaxToAir {
             suffix,
             row_stride,
             col_stride,
+            row_dyn: row_d,
+            col_dyn: col_d,
             row_strides,
             col_strides,
             zeros,
@@ -602,6 +674,8 @@ impl WaxToAir {
         int_ty: TypeHandle,
         frag_ty: TypeHandle,
         elem_bytes: i64,
+        row_axis: usize,
+        col_axis: usize,
         row_s: i64,
         col_s: i64,
     ) -> Option<MaskedFragPreamble> {
@@ -644,17 +718,19 @@ impl WaxToAir {
         let x4 = air_bin_i32(ctx, rewriter, x, c2, BinKind::Shl);
         let col = air_bin_i32(ctx, rewriter, clo, x4, BinKind::Add);
 
-        // Static strides are immediates, so they emit no stride of their own.
-        let (rs, cs) = match self
-            .addr
-            .frag_strides
-            .get(&op)
-            .and_then(|v| v.first())
-            .copied()
-            .flatten()
-        {
-            Some(reg) => (reg, air_const_i32(ctx, col_s)),
-            None => (air_const_i32(ctx, row_s), air_const_i32(ctx, col_s)),
+        // Resolve dynamic strides against what `collect_frag_strides` found.
+        // Static strides are already resolved.
+        let dyns = self.addr.frag_strides.get(&op).cloned();
+        let resolved = |axis: usize| -> Option<Value> {
+            dyns.as_ref().and_then(|v| v.get(axis)).copied().flatten()
+        };
+        let rs = match resolved(row_axis) {
+            Some(reg) => reg,
+            None => air_const_i32(ctx, row_s),
+        };
+        let cs = match resolved(col_axis) {
+            Some(reg) => reg,
+            None => air_const_i32(ctx, col_s),
         };
         Some(MaskedFragPreamble {
             frag_ty,
@@ -713,12 +789,33 @@ impl WaxToAir {
         let Some(((tile_h, tile_w), (row_s, col_s))) = frag_geometry(pv) else {
             return self.refuse(Opcode::LoadViewTko, "masked fragment view is not rank 2");
         };
-        // Dynamic row stride is fine. The mask math only needs the stride's runtime register,
-        // which `frag_strides` resolved. Dynamic col stride not supported yet.
-        if col_s == wax_ir::DYNAMIC {
+        let Some((row_axis, col_axis)) = frag_axes(pv) else {
+            return self.refuse(Opcode::LoadViewTko, "masked fragment view is not rank 2");
+        };
+        // Dynamic stride on a fragment axis is fine once resolved to a runtime register.
+        // Without one the static value is `i64::MIN`, so refuse rather than compute an address.
+        let has_reg = |axis: usize| {
+            self.addr
+                .frag_strides
+                .get(&op)
+                .and_then(|v| v.get(axis))
+                .copied()
+                .flatten()
+                .is_some()
+        };
+        if (row_s == wax_ir::DYNAMIC && !has_reg(row_axis))
+            || (col_s == wax_ir::DYNAMIC && !has_reg(col_axis))
+        {
             return self.refuse(
                 Opcode::LoadViewTko,
-                "masked fragment load with dynamic col stride",
+                "masked fragment load with an unresolved dynamic stride",
+            );
+        }
+        let odyns = self.addr.frag_strides.get(&op).cloned();
+        if outer_axis_dynamic(pv, (row_axis, col_axis), odyns.as_ref()) {
+            return self.refuse(
+                Opcode::LoadViewTko,
+                "unresolved dynamic stride outside the fragment axes",
             );
         }
         let Some(p) = self.masked_frag_preamble(
@@ -729,6 +826,8 @@ impl WaxToAir {
             int_ty,
             frag_ty,
             elem_bytes,
+            row_axis,
+            col_axis,
             row_s,
             col_s,
         ) else {
@@ -768,7 +867,15 @@ impl WaxToAir {
             index_ops,
             tile_h,
             tile_w,
-            frag_axes(pv).unwrap_or((0, 1)),
+            (row_axis, col_axis),
+        );
+        let outer = frag_outer_offset(
+            ctx,
+            rewriter,
+            pv,
+            index_ops,
+            (row_axis, col_axis),
+            odyns.as_ref(),
         );
         // TODO: Prefer no magic strings
         let emask_name = format!("@llvm.agx3.load.with.emask.global.v2{int_suf}");
@@ -780,6 +887,10 @@ impl WaxToAir {
                     let roff = air_bin_i32(ctx, rewriter, ar, rs, BinKind::Mul);
                     let coff = air_bin_i32(ctx, rewriter, ac0, cs, BinKind::Mul);
                     let off = air_bin_i32(ctx, rewriter, roff, coff, BinKind::Add);
+                    let off = match outer {
+                        Some(o) => air_bin_i32(ctx, rewriter, off, o, BinKind::Add),
+                        None => off,
+                    };
                     let g = air::GepOp::new(ctx, view.get_type(ctx), view, off, frag_ty);
                     let gep = emit_op(ctx, rewriter, g);
                     let mask = grid.mask(ctx, rewriter, ar, ac0);
@@ -858,6 +969,10 @@ impl WaxToAir {
                         };
                         let coff = air_bin_i32(ctx, rewriter, ac_addr, cs, BinKind::Mul);
                         let off = air_bin_i32(ctx, rewriter, roff, coff, BinKind::Add);
+                        let off = match outer {
+                            Some(o) => air_bin_i32(ctx, rewriter, off, o, BinKind::Add),
+                            None => off,
+                        };
                         let g = air::GepOp::new(ctx, view.get_type(ctx), view, off, frag_ty);
                         let gep = emit_op(ctx, rewriter, g);
                         let ld = air::LoadOp::new(ctx, frag_ty, gep, align);
@@ -1010,6 +1125,16 @@ impl WaxToAir {
         if col_s != 1 {
             return self.refuse(Opcode::StoreViewTko, "unsupported column stride");
         }
+        let Some(axes) = frag_axes(pv) else {
+            return self.refuse(Opcode::StoreViewTko, "masked fragment view is not rank 2");
+        };
+        let odyns = self.addr.frag_strides.get(&op).cloned();
+        if outer_axis_dynamic(pv, axes, odyns.as_ref()) {
+            return self.refuse(
+                Opcode::StoreViewTko,
+                "unresolved dynamic stride outside the fragment axes",
+            );
+        }
         let Some(p) = self.masked_frag_preamble(
             ctx,
             rewriter,
@@ -1018,6 +1143,8 @@ impl WaxToAir {
             int_ty,
             frag_ty,
             elem_bytes,
+            axes.0,
+            axes.1,
             row_s,
             col_s,
         ) else {
@@ -1036,16 +1163,8 @@ impl WaxToAir {
             bytes_i16,
             ..
         } = p;
-        let grid = EdgeGrid::new(
-            ctx,
-            rewriter,
-            &p,
-            &bounds,
-            index_ops,
-            tile_h,
-            tile_w,
-            frag_axes(pv).unwrap_or((0, 1)),
-        );
+        let grid = EdgeGrid::new(ctx, rewriter, &p, &bounds, index_ops, tile_h, tile_w, axes);
+        let outer = frag_outer_offset(ctx, rewriter, pv, index_ops, axes, odyns.as_ref());
 
         let u = air::UndefOp::new(ctx, pair_frag_ty);
         let undef_pair = emit_op(ctx, rewriter, u);
@@ -1091,6 +1210,10 @@ impl WaxToAir {
             let roff = air_bin_i32(ctx, rewriter, ar, rs, BinKind::Mul);
             let coff = air_bin_i32(ctx, rewriter, ac0, cs, BinKind::Mul);
             let off = air_bin_i32(ctx, rewriter, roff, coff, BinKind::Add);
+            let off = match outer {
+                Some(o) => air_bin_i32(ctx, rewriter, off, o, BinKind::Add),
+                None => off,
+            };
             let g = air::GepOp::new(ctx, view.get_type(ctx), view, off, frag_ty);
             let gep = emit_op(ctx, rewriter, g);
             let iptr = {
@@ -1372,12 +1495,39 @@ fn fragment_sub_ptr(
     r: usize,
     c: usize,
 ) -> Value {
-    let offset = (r as i64 * f.row_stride + c as i64 * f.col_stride) * 8;
-    if offset == 0 {
-        return f.base;
+    let mut offset: Option<Value> = None;
+    let mut constant = 0i64;
+    for (step, stride, reg) in [
+        (r as i64, f.row_stride, f.row_dyn),
+        (c as i64, f.col_stride, f.col_dyn),
+    ] {
+        if step == 0 {
+            continue;
+        }
+        match reg {
+            Some(v) if stride == wax_ir::DYNAMIC => {
+                let k = air_const_i32(ctx, step * 8);
+                let term = air_bin_i32(ctx, rewriter, v, k, BinKind::Mul);
+                offset = Some(match offset {
+                    None => term,
+                    Some(a) => air_bin_i32(ctx, rewriter, a, term, BinKind::Add),
+                });
+            }
+            _ => constant += step * stride * 8,
+        }
     }
-    let offset_c = air::const_int(ctx, BITS_32, offset as u64);
-    let offset_v = emit_op(ctx, rewriter, offset_c);
+    let offset_v = match (offset, constant) {
+        (None, 0) => return f.base,
+        (None, c) => {
+            let k = air::const_int(ctx, BITS_32, c as u64);
+            emit_op(ctx, rewriter, k)
+        }
+        (Some(v), 0) => v,
+        (Some(v), c) => {
+            let k = air_const_i32(ctx, c);
+            air_bin_i32(ctx, rewriter, v, k, BinKind::Add)
+        }
+    };
     let gep = air::GepOp::new(ctx, f.ptr_ty, f.base, offset_v, f.elem_ty);
     emit_op(ctx, rewriter, gep)
 }

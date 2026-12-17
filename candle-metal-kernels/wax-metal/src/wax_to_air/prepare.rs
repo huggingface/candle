@@ -2,31 +2,34 @@
 //! Add promoted dyn strides, extents, and `%_tp`/`%_tg` arguments. Remove redundant parameters.
 
 use super::*;
-use crate::air_dialect::types as t;
-use pliron::basic_block::BasicBlock;
 use pliron::irbuild::{inserter::IRInserter, listener::DummyListener};
 use pliron::r#type::Typed;
-use pliron::value::Value;
 
-/// Add promoted dyn strides, extents, and `%_tp`/`%_tg` arguments.
+/// Function constant prefix. Index follows.
+pub(crate) const FC_PREFIX: &str = "wax_fc_";
+
+/// Add implicit parameters.
+///
+/// Returns `%_tp`/`%_tg` arguments, promoted runtime scalars, and promoted function constants.
 pub fn add_implicit_params(
     ctx: &mut Context,
     func: Ptr<Operation>,
     entry: Ptr<BasicBlock>,
-) -> (Value, Value, Vec<Value>) {
+) -> (Value, Value, Vec<Value>, Vec<FunctionConstant>) {
     let stride_args = promoted_dyn_stride_args(ctx, func, entry);
-    let extent_args = promoted_extent_args(ctx, func, entry);
+    let (extent_args, constant_args) = extent_args_split(ctx, func, entry);
     let mut ordered = stride_args.clone();
     ordered.extend(extent_args.iter().copied());
     let mut loaded = promote_scalar_params(ctx, entry, &ordered);
     let promoted = loaded.split_off(stride_args.len());
+    let fcs = promote_function_constants(ctx, entry, &constant_args);
     drop_scalar_tile_params(ctx, entry);
     let vec3 = t::vec_ty(ctx, 3, t::i32_ty(ctx));
     let at = entry.deref(ctx).get_num_arguments();
     BasicBlock::insert_argument(entry, ctx, at, vec3);
     BasicBlock::insert_argument(entry, ctx, at + 1, vec3);
     let b = entry.deref(ctx);
-    (b.get_argument(at), b.get_argument(at + 1), promoted)
+    (b.get_argument(at), b.get_argument(at + 1), promoted, fcs)
 }
 
 /// Remove redundant parameters.
@@ -88,12 +91,55 @@ pub(crate) fn residual_wax_ops(ctx: &Context, func: Ptr<Operation>) -> Unconvert
     left
 }
 
-/// Block arguments with runtime extent.
-pub(crate) fn promoted_extent_args(
+/// Values a runtime loop bound is computed from.
+fn scalars_behind_loop_bounds(ctx: &Context, func: Ptr<Operation>) -> Vec<Value> {
+    let mut work: Vec<Value> = Vec::new();
+    for_each_block(ctx, func, &mut |ops| {
+        for &op in ops {
+            if opcode_of(ctx, op) != Some(Opcode::For) {
+                continue;
+            }
+            // Operands are `(lo, hi, step, inits...)`.
+            if let Some(hi) = op.deref(ctx).operands().nth(1) {
+                work.push(hi);
+            }
+        }
+    });
+
+    let mut seen: Vec<Value> = Vec::new();
+    while let Some(v) = work.pop() {
+        if seen.contains(&v) {
+            continue;
+        }
+        seen.push(v);
+        // Stop walk at block argument.
+        if let pliron::value::DefiningEntity::Op(def) = v.defining_entity() {
+            // Stop if we reach a view.
+            if matches!(
+                opcode_of(ctx, def),
+                Some(Opcode::MakeTensorView | Opcode::MakePartitionView | Opcode::MakeStridedView)
+            ) {
+                continue;
+            }
+            work.extend(def.deref(ctx).operands());
+        }
+    }
+    seen
+}
+
+/// Runtime extent block arguments, split by how to bind them.
+///
+/// An extent that is only used as a loop bound can be bound as a function constant instead of
+/// a runtime argument, which reduces the amount of metal kernels that have to be compiled
+/// dramatically. Others, like those that are used for a padded store's bounds, change from one
+/// dispatch to the next and must remain kernel arguments.
+///
+/// Returns `(runtime, constant)`.
+pub(crate) fn extent_args_split(
     ctx: &Context,
     func: Ptr<Operation>,
     entry: Ptr<BasicBlock>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Vec<Value>) {
     // Tensor views behind a padded store destination.
     let mut want: Vec<Value> = Vec::new();
     for_each_block(ctx, func, &mut |ops| {
@@ -120,23 +166,25 @@ pub(crate) fn promoted_extent_args(
             }
         }
     });
-    if want.is_empty() {
-        return Vec::new();
+    let bound = scalars_behind_loop_bounds(ctx, func);
+    if want.is_empty() && bound.is_empty() {
+        return (Vec::new(), Vec::new());
     }
 
-    let mut ordered: Vec<Value> = Vec::new();
+    // `(extent, must stay a runtime argument)`.
+    let mut seen: Vec<(Value, bool)> = Vec::new();
     for_each_block(ctx, func, &mut |ops| {
         for &op in ops {
             if opcode_of(ctx, op) != Some(Opcode::MakeTensorView) {
                 continue;
             }
-            let produces_wanted = {
+            // A realisation that stamped an extent has already decided it varies per call, and
+            // must remain a runtime argument.
+            let stamped_runtime = wax_ir::passes::view_extent::has_runtime_extent(ctx, op);
+            let produces_wanted = stamped_runtime || {
                 let o = op.deref(ctx);
                 (0..o.get_num_results()).any(|i| want.contains(&o.get_result(i)))
             };
-            if !produces_wanted {
-                continue;
-            }
             let (n_base, n_dyn_shape) = {
                 let (b, s, _) = wax_operand_segments(ctx, op);
                 (b, s)
@@ -151,25 +199,60 @@ pub(crate) fn promoted_extent_args(
                 .take(n_dyn_shape.min(operands.len().saturating_sub(n_base)))
             {
                 let ba = trace_through_assume(ctx, sv);
-                if !ordered.contains(&ba) {
-                    ordered.push(ba);
+                // Promote an extent the bounds mask needs, or one a loop bound is built from.
+                if !produces_wanted && !bound.contains(&sv) && !bound.contains(&ba) {
+                    continue;
+                }
+                match seen.iter_mut().find(|(v, _)| *v == ba) {
+                    Some(e) => e.1 |= produces_wanted,
+                    None => seen.push((ba, produces_wanted)),
                 }
             }
         }
     });
 
-    order_as_entry_args(ctx, entry, &mut ordered);
-    ordered
+    let mut runtime: Vec<Value> = Vec::new();
+    let mut constant: Vec<Value> = Vec::new();
+    for (v, is_runtime) in seen {
+        if is_runtime {
+            runtime.push(v)
+        } else {
+            constant.push(v)
+        }
+    }
+    order_as_entry_args(ctx, entry, &mut runtime);
+    order_as_entry_args(ctx, entry, &mut constant);
+    (runtime, constant)
 }
 
-/// See through a `wax.assume` to the value it forwards.
+/// Extents that stay kernel arguments. See [`extent_args_split`].
+pub(crate) fn promoted_extent_args(
+    ctx: &Context,
+    func: Ptr<Operation>,
+    entry: Ptr<BasicBlock>,
+) -> Vec<Value> {
+    extent_args_split(ctx, func, entry).0
+}
+
+/// See through `wax.assume` to the value it forwards.
+// TODO: Compare with similar impls like `cross_loop_reuse::view_base`.
 pub(crate) fn trace_through_assume(ctx: &Context, v: Value) -> Value {
-    match v.defining_entity() {
-        pliron::value::DefiningEntity::Op(def) if opcode_of(ctx, def) == Some(Opcode::Assume) => {
-            def.deref(ctx).operands().next().unwrap_or(v)
+    let mut cur = v;
+    // Bounded: the chain is one op per proved fact, never long.
+    for _ in 0..8 {
+        match cur.defining_entity() {
+            pliron::value::DefiningEntity::Op(def)
+                if opcode_of(ctx, def) == Some(Opcode::Assume) =>
+            {
+                match def.deref(ctx).operands().next() {
+                    Some(next) => cur = next,
+                    None => return cur,
+                }
+            }
+            _ => return cur,
         }
-        _ => v,
     }
+    cur
 }
 
 /// Position of a value in the entry block's arguments. `u32::MAX` means not found.
@@ -219,6 +302,36 @@ pub(crate) fn promoted_dyn_stride_args(
     });
     order_as_entry_args(ctx, entry, &mut ordered);
     ordered
+}
+
+/// Bind values as function constants instead of kernel arguments.
+///
+/// Same load as a promoted scalar, but with pointer in address space 2.
+/// Function constants are resolved at pipeline creation.
+///
+/// Index `i` is `[[function_constant(i)]]`, which is what the host binds against.
+// TODO: Support more than i32.
+pub(crate) fn promote_function_constants(
+    ctx: &mut Context,
+    entry: Ptr<BasicBlock>,
+    params: &[Value],
+) -> Vec<FunctionConstant> {
+    let i32_ty = t::i32_ty(ctx);
+    let ptr_ty = t::const_ptr_ty(ctx, i32_ty);
+    let mut out = Vec::with_capacity(params.len());
+    for (i, &old) in params.iter().enumerate() {
+        let name = format!("@{FC_PREFIX}{i}");
+        let gref = air::GlobalRefOp::new(ctx, ptr_ty, &name);
+        let ptr = gref.get_operation().deref(ctx).get_result(0);
+        let ld = air::LoadOp::new(ctx, i32_ty, ptr, 4);
+        // Global ref and load op placed at block start.
+        entry_start(entry).append_operation(ctx, ld.get_operation());
+        entry_start(entry).append_operation(ctx, gref.get_operation());
+        let loaded = ld.get_operation().deref(ctx).get_result(0);
+        old.replace_all_uses_with(ctx, &loaded);
+        out.push(FunctionConstant::int(name, i as u16));
+    }
+    out
 }
 
 /// Turn each promoted runtime scalar (dynamic stride or extent) into a constant buffer parameter.

@@ -38,6 +38,9 @@ pub use lower::{lower_to_metallib, lower_to_metallib_for};
 pub use metallib::{Function as MetallibFunction, wrap as wrap_metallib};
 pub use profile::{Platform, TargetProfile};
 
+/// The target's SIMD width.
+pub const SIMD_WIDTH: usize = 32;
+
 #[derive(Debug, thiserror::Error)]
 pub enum LowerError {
     #[error("unimplemented op: {0}")]

@@ -53,11 +53,28 @@
 //!
 //! Metadata section layout
 //! ```text
-//! 0x00  u32           (section size)
+//! 0x00  u32           (section size, not counting this field)
 //! 0x04  tags, if any
 //! ...   b"ENDT"
 //! ```
-//! We emit two empty metadata sections.
+//! The private section is always empty. The public one carries `CNST` when the library has
+//! function constants, and is otherwise empty too.
+//!
+//! `CNST` payload layout
+//! ```text
+//! 0x00  u16 constant count
+//! 0x02  one entry per constant
+//! ```
+//! Constant entry layout
+//! ```text
+//! 0x00  name, NUL-terminated
+//! ....  u8  MTLDataType        (29 int, 53 bool)
+//! ....  u16 function constant index
+//! ....  u8  (1)
+//! ```
+//! Without this tag the runtime does not know the library HAS function constants, and
+//! `makeFunction(name:constantValues:)` binds nothing: pipeline creation then fails with
+//! "cannot lower module with unresolved function constants", however correct the AIR is.
 
 use crate::profile::TargetProfile;
 use sha2::{Digest, Sha256};
@@ -89,6 +106,16 @@ impl Function {
     }
 }
 
+/// A function constant the library exposes, as the `CNST` tag records it.
+#[derive(Clone, Debug)]
+pub struct Constant {
+    pub name: String,
+    /// `MTLDataType`.
+    pub data_type: u8,
+    /// `[[function_constant(N)]]`.
+    pub index: u16,
+}
+
 fn tag(out: &mut Vec<u8>, name: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(name);
     out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
@@ -102,6 +129,16 @@ fn tag(out: &mut Vec<u8>, name: &[u8; 4], payload: &[u8]) {
 /// tag repeat the target's platform and AIR version, and the loader checks them
 /// against the module.
 pub fn wrap(bitcode: &[u8], functions: &[Function], profile: &TargetProfile) -> Vec<u8> {
+    wrap_with_constants(bitcode, functions, &[], profile)
+}
+
+/// [`wrap`], declaring the library's function constants.
+pub fn wrap_with_constants(
+    bitcode: &[u8],
+    functions: &[Function],
+    constants: &[Constant],
+    profile: &TargetProfile,
+) -> Vec<u8> {
     let digest: [u8; 32] = Sha256::digest(bitcode).into();
 
     let mut entries = Vec::new();
@@ -137,18 +174,35 @@ pub fn wrap(bitcode: &[u8], functions: &[Function], profile: &TargetProfile) -> 
     // Recorded size is for entries only. Not count prefix, not list terminator.
     let func_list_size = func_list.len() - 8;
 
-    // Empty metadata section.
-    let empty_md = {
-        let mut m = Vec::with_capacity(8);
-        m.extend_from_slice(&4u32.to_le_bytes());
+    let section = |tags: Vec<u8>| {
+        let mut m = Vec::with_capacity(tags.len() + 8);
+        m.extend_from_slice(&((tags.len() + 4) as u32).to_le_bytes());
+        m.extend_from_slice(&tags);
         m.extend_from_slice(b"ENDT");
         m
     };
+    let public_md = if constants.is_empty() {
+        section(Vec::new())
+    } else {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(constants.len() as u16).to_le_bytes());
+        for c in constants {
+            payload.extend_from_slice(c.name.as_bytes());
+            payload.push(0);
+            payload.push(c.data_type);
+            payload.extend_from_slice(&c.index.to_le_bytes());
+            payload.push(1);
+        }
+        let mut tags = Vec::new();
+        tag(&mut tags, b"CNST", &payload);
+        section(tags)
+    };
+    let private_md = section(Vec::new());
 
     let func_off = HEADER_LEN;
     let pub_off = func_off + func_list.len();
-    let priv_off = pub_off + empty_md.len();
-    let bc_off = priv_off + empty_md.len();
+    let priv_off = pub_off + public_md.len();
+    let bc_off = priv_off + private_md.len();
     let total = bc_off + bitcode.len();
 
     let mut out = vec![0u8; HEADER_LEN];
@@ -160,15 +214,15 @@ pub fn wrap(bitcode: &[u8], functions: &[Function], profile: &TargetProfile) -> 
     put(0x18, func_off);
     put(0x20, func_list_size);
     put(0x28, pub_off);
-    put(0x30, empty_md.len());
+    put(0x30, public_md.len());
     put(0x38, priv_off);
-    put(0x40, empty_md.len());
+    put(0x40, private_md.len());
     put(0x48, bc_off);
     put(0x50, bitcode.len());
 
     out.extend_from_slice(&func_list);
-    out.extend_from_slice(&empty_md);
-    out.extend_from_slice(&empty_md);
+    out.extend_from_slice(&public_md);
+    out.extend_from_slice(&private_md);
     out.extend_from_slice(bitcode);
     debug_assert_eq!(out.len(), total);
     out

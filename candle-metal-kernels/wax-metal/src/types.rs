@@ -235,11 +235,10 @@ pub fn sgmma_dims(ty: &Type) -> Option<(usize, usize)> {
 
 // TODO: Migrate all unroll related concepts out of `types.rs`. `metadata.rs` or `utils.rs`.
 
-// TODO: Simplify to `Option<u32>` and move the zero check to caller.
-pub(crate) fn loop_unroll_override() -> Option<Option<u32>> {
+pub(crate) fn loop_unroll_override() -> Option<u32> {
     let v = std::env::var_os("WAX_METAL_UNROLL")?;
     let n = v.to_str().and_then(|s| s.parse::<u32>().ok())?;
-    Some((n != 0).then_some(n))
+    (n != 0).then(|| n)
 }
 
 /// LLVM unrolling defaults.
@@ -254,6 +253,7 @@ const UNROLL_RUNTIME_COUNT: u32 = 8;
 ///
 /// Approach is simple. Start at `UNROLL_RUNTIME_COUNT` and halve until budget fits.
 /// `count <= 1` implies no unrolling aka `None`.
+#[allow(dead_code)]
 pub(crate) fn loop_unroll_factor(body_straight: bool, body_insts: usize) -> Option<u32> {
     if !body_straight || body_insts == 0 {
         return None;

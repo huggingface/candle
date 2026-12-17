@@ -50,6 +50,8 @@ pub struct LoweredKernel {
     pub scratch_bytes: usize,
     /// Runtime scalars to be bound after buffers.
     pub scalar_args: Vec<i32>,
+    /// Function constants to bind at pipeline creation, as `(index, value)`.
+    pub constants: Vec<(u32, i32)>,
     /// The secondary dispatch of this kernel.
     pub second: Option<SecondaryDispatch>,
 }

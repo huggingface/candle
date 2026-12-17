@@ -38,14 +38,11 @@ pub(crate) fn apply_loop_unroll(ctx: &mut Context, loops: &[(Ptr<BasicBlock>, Pt
             .filter(|&&o| !is_const_pool_value(ctx, o))
             .count();
 
-        // The tuning override wins over the formula. Both only apply to a straight body.
+        // Automatic LLVM loop unrolling is currently disabled as not unrolling has been proved
+        // more performant. `WAX_METAL_UNROLL` can be used to force unrolling.
         let count = match crate::types::loop_unroll_override() {
-            Some(Some(n)) if straight && insts > 0 => n,
-            Some(_) => continue,
-            None => match crate::types::loop_unroll_factor(straight, insts) {
-                Some(n) => n,
-                None => continue,
-            },
+            Some(n) if straight && insts > 0 => n,
+            _ => continue,
         };
         let Some(latch_term) = back.deref(ctx).iter(ctx).last() else {
             continue;

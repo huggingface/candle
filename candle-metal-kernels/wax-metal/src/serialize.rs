@@ -2,13 +2,33 @@
 
 use crate::launch::{Launch, LoweredKernel, SecondaryDispatch};
 
+// TODO: Switch to serialization library.
+
+/// Format version stamped during encoding, checked during decoding. Bump when layout changes.
+const FORMAT: u32 = 0x7761_7804;
+
+fn put_format(v: &mut Vec<u8>) {
+    put_u32(v, FORMAT);
+}
+
+fn take_format(raw: &[u8]) -> Option<&[u8]> {
+    let (tag, rest) = get_u32(raw)?;
+    (tag == FORMAT).then_some(rest)
+}
+
 impl LoweredKernel {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.metallib.len() + 256);
+        put_format(&mut v);
         put_bytes(&mut v, self.entry.as_bytes());
         put_launch(&mut v, &self.launch);
         put_u64(&mut v, self.scratch_bytes as u64);
         put_scalars(&mut v, &self.scalar_args);
+        put_u32(&mut v, self.constants.len() as u32);
+        for &(i, val) in &self.constants {
+            put_u32(&mut v, i);
+            put_u32(&mut v, val as u32);
+        }
         match &self.second {
             None => v.push(0),
             Some(s) => {
@@ -23,10 +43,19 @@ impl LoweredKernel {
     }
 
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let raw = take_format(raw)?;
         let (entry, rest) = get_string(raw)?;
         let (launch, rest) = get_launch(rest)?;
         let (scratch_bytes, rest) = get_u64(rest)?;
         let (scalar_args, rest) = get_scalars(rest)?;
+        let (n_const, mut rest) = get_u32(rest)?;
+        let mut constants = Vec::with_capacity(n_const as usize);
+        for _ in 0..n_const {
+            let (i, r) = get_u32(rest)?;
+            let (val, r) = get_u32(r)?;
+            constants.push((i, val as i32));
+            rest = r;
+        }
         let (&tag, rest) = rest.split_first()?;
         let (second, rest) = match tag {
             0 => (None, rest),
@@ -51,7 +80,89 @@ impl LoweredKernel {
             launch,
             scratch_bytes: scratch_bytes as usize,
             scalar_args,
+            constants,
             second,
+        })
+    }
+}
+
+impl crate::gemm::GemmArtifact {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.metallib.len() + 128);
+        put_format(&mut v);
+        put_bytes(&mut v, self.entry.as_bytes());
+        put_u32(&mut v, self.threads.unwrap_or(0) as u32);
+        put_u32(&mut v, self.tile.0 as u32);
+        put_u32(&mut v, self.tile.1 as u32);
+        put_u32(&mut v, self.gemv_per_block.unwrap_or(0) as u32);
+        for list in [&self.scalars, &self.constants] {
+            put_u32(&mut v, list.len() as u32);
+            for p in list {
+                put_u32(&mut v, p.param as u32);
+                put_u32(&mut v, p.dim as u32);
+                v.push(match p.role {
+                    crate::lower::ScalarRole::Extent => 0,
+                    crate::lower::ScalarRole::Stride => 1,
+                    crate::lower::ScalarRole::ViewExtent => 2,
+                });
+                put_bytes(&mut v, p.symbol.as_deref().unwrap_or("").as_bytes());
+            }
+        }
+        put_bytes(&mut v, &self.metallib);
+        v
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let raw = take_format(raw)?;
+        let (entry, rest) = get_string(raw)?;
+        let (threads, rest) = get_u32(rest)?;
+        let (bm, rest) = get_u32(rest)?;
+        let (bn, rest) = get_u32(rest)?;
+        let (per, mut rest) = get_u32(rest)?;
+        let mut lists: Vec<Vec<crate::lower::PromotedScalar>> = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (n, r) = get_u32(rest)?;
+            rest = r;
+            let mut out = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let (param, r) = get_u32(rest)?;
+                let (dim, r) = get_u32(r)?;
+                let (&role, r) = r.split_first()?;
+                let (sym, r) = get_string(r)?;
+                rest = r;
+                out.push(crate::lower::PromotedScalar {
+                    param: if param == u32::MAX {
+                        usize::MAX
+                    } else {
+                        param as usize
+                    },
+                    dim: if dim == u32::MAX {
+                        usize::MAX
+                    } else {
+                        dim as usize
+                    },
+                    // Unknown tag is an unknown kernel. Refused.
+                    role: match role {
+                        0 => crate::lower::ScalarRole::Extent,
+                        1 => crate::lower::ScalarRole::Stride,
+                        2 => crate::lower::ScalarRole::ViewExtent,
+                        _ => return None,
+                    },
+                    symbol: (!sym.is_empty()).then_some(sym),
+                });
+            }
+            lists.push(out);
+        }
+        let constants = lists.pop()?;
+        let scalars = lists.pop()?;
+        Some(crate::gemm::GemmArtifact {
+            metallib: get_bytes(rest)?.0.to_vec(),
+            entry,
+            threads: (threads > 0).then_some(threads as usize),
+            tile: (bm as usize, bn as usize),
+            scalars,
+            constants,
+            gemv_per_block: (per > 0).then_some(per as usize),
         })
     }
 }
@@ -139,6 +250,7 @@ mod tests {
             launch: Launch::new((7, 1, 1), (256, 1, 1)),
             scratch_bytes: 1024,
             scalar_args: vec![3, -4],
+            constants: vec![(0, 2048), (7, -1)],
             second: Some(SecondaryDispatch {
                 entry: "reduce".into(),
                 launch: Launch::new((2, 3, 4), (32, 1, 1)),
@@ -156,6 +268,7 @@ mod tests {
         assert_eq!(got.launch, k.launch);
         assert_eq!(got.scratch_bytes, k.scratch_bytes);
         assert_eq!(got.scalar_args, k.scalar_args);
+        assert_eq!(got.constants, k.constants);
         let (a, b) = (got.second.unwrap(), k.second.unwrap());
         assert_eq!(
             (a.entry, a.launch, a.scalar_args),
@@ -189,5 +302,102 @@ mod tests {
         let mut blob = kernel(4).to_bytes();
         blob[..8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(LoweredKernel::from_bytes(&blob).is_none());
+    }
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use crate::gemm::GemmArtifact;
+    use crate::lower::{PromotedScalar, ScalarRole};
+
+    #[test]
+    fn every_scalar_role_survives_the_round_trip() {
+        let scalars: Vec<PromotedScalar> = [
+            ScalarRole::Extent,
+            ScalarRole::Stride,
+            ScalarRole::ViewExtent,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, role)| PromotedScalar {
+            param: i,
+            dim: i + 1,
+            role,
+            symbol: (role == ScalarRole::ViewExtent).then(|| "n".to_string()),
+        })
+        .collect();
+        let art = GemmArtifact {
+            metallib: vec![9u8; 32],
+            entry: "gemv".into(),
+            threads: Some(256),
+            tile: (1, 32),
+            scalars: scalars.clone(),
+            constants: vec![PromotedScalar {
+                param: usize::MAX,
+                dim: usize::MAX,
+                role: ScalarRole::ViewExtent,
+                symbol: Some("n".to_string()),
+            }],
+            gemv_per_block: Some(8),
+        };
+        let back = GemmArtifact::from_bytes(&art.to_bytes()).expect("decodes");
+        assert_eq!(back.scalars, scalars);
+        assert_eq!(back.constants[0].role, ScalarRole::ViewExtent);
+        assert_eq!(back.constants[0].symbol.as_deref(), Some("n"));
+        assert_eq!(back.constants[0].param, usize::MAX);
+        assert_eq!(back.gemv_per_block, Some(8));
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::FORMAT;
+    use crate::gemm::GemmArtifact;
+    use crate::lower::{PromotedScalar, ScalarRole};
+
+    fn artifact() -> GemmArtifact {
+        GemmArtifact {
+            metallib: vec![7u8; 48],
+            entry: "gemv".into(),
+            threads: Some(512),
+            tile: (1, 32),
+            scalars: vec![PromotedScalar {
+                param: 0,
+                dim: 1,
+                role: ScalarRole::ViewExtent,
+                symbol: Some("n".to_string()),
+            }],
+            constants: Vec::new(),
+            gemv_per_block: Some(32),
+        }
+    }
+
+    #[test]
+    fn entry_from_another_layout_is_refused() {
+        let good = artifact().to_bytes();
+        assert!(GemmArtifact::from_bytes(&good).is_some());
+        let mut older = good.clone();
+        older.drain(4 + 4 + 4 + 4 + 4..4 + 4 + 4 + 4 + 4 + 4);
+        assert!(GemmArtifact::from_bytes(&older).is_none() || older[..4] != good[..4]);
+        let mut wrong_stamp = good.clone();
+        wrong_stamp[..4].copy_from_slice(&(FORMAT ^ 1).to_le_bytes());
+        assert!(GemmArtifact::from_bytes(&wrong_stamp).is_none());
+    }
+
+    #[test]
+    fn lowered_kernel_carries_the_stamp() {
+        let k = crate::launch::LoweredKernel {
+            metallib: vec![3u8; 16],
+            entry: "gemm".into(),
+            launch: crate::Launch::new((2, 1, 1), (32, 1, 1)),
+            scratch_bytes: 0,
+            scalar_args: vec![5],
+            constants: vec![(0, 7)],
+            second: None,
+        };
+        let mut b = k.to_bytes();
+        assert!(crate::launch::LoweredKernel::from_bytes(&b).is_some());
+        b[0] ^= 0xff;
+        assert!(crate::launch::LoweredKernel::from_bytes(&b).is_none());
     }
 }

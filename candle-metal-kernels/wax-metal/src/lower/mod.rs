@@ -99,6 +99,8 @@ pub fn lower_to_metallib_for(
     }
     let func = module.entries()[0];
     optimize(&mut module.ctx, func)?;
+    wax_ir::passes::dead_code::erase_orphan_constants(&mut module.ctx, func);
+
     let args = kernel_args_for_module(module, func)
         .ok_or_else(|| LowerError::MalformedIr("entry function has no entry block".into()))?;
     let (metallib, threads) =
@@ -246,22 +248,35 @@ pub fn kernel_args_for_module(
     ))
 }
 
-// TODO: change to something like
-// enum DynArg {
-//     Extent { param: usize, dim: usize },
-//     Stride { param: usize, dim: usize },   // or Stride(Unknown)
-// }
-/// Tensor dimension/stride to infer from types, to be added to the function signature.
-/// Coordinates into the function signature.
+/// Which role a promoted scalar has.
+///
+/// The `Extent` and `Stride` roles follow the natural tensor layout. `ViewExtent` does not
+/// necessarily follow the natural tensor layout, hence "view".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarRole {
+    /// The dimension's extent in the natural tensor layout.
+    Extent,
+    /// The dimension's stride in the natural tensor layout.
+    Stride,
+    /// Extent of a specific view, not necessarily following the natural layout.
+    /// [`PromotedScalar::symbol`] contains the name of the quantity.
+    ViewExtent,
+}
+
+/// Coordinates into the function signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotedScalar {
     /// Tensor parameter index to this extent.
     pub param: usize,
     /// Tensor dimension.
     pub dim: usize,
+    /// Extent or stride of that dimension, and the frame it is read against.
+    pub role: ScalarRole,
+    /// For [`ScalarRole::ViewExtent`] only. Name of the quantity.
+    pub symbol: Option<String>,
 }
 
-/// Extract dynamic dimensions/strides from the types in the module IR.
+/// Extract dynamic scalars from the types in the module IR.
 pub fn promoted_scalars(module: &WaxModule) -> Vec<PromotedScalar> {
     let Some(&func) = module.entries().first() else {
         return Vec::new();
@@ -269,8 +284,38 @@ pub fn promoted_scalars(module: &WaxModule) -> Vec<PromotedScalar> {
     promoted_scalars_for(module, func)
 }
 
-/// The same, for a named function.
+/// [`promoted_scalars`] for a named function.
 pub fn promoted_scalars_for(module: &WaxModule, func: wax_ir::OpId) -> Vec<PromotedScalar> {
+    describe_promoted(module, func, false)
+}
+
+/// Extract constant scalars from the types in the module IR.
+pub fn promoted_constants(module: &WaxModule) -> Vec<PromotedScalar> {
+    match module.entries().first() {
+        Some(&func) => describe_promoted(module, func, true),
+        None => Vec::new(),
+    }
+}
+
+/// [`promoted_constants`] for a named function.
+pub fn promoted_constants_for(module: &WaxModule, func: wax_ir::OpId) -> Vec<PromotedScalar> {
+    describe_promoted(module, func, true)
+}
+
+/// The symbol a realisation stamped on view dim `dim`, if present.
+fn view_extent_symbol(
+    ctx: &pliron::context::Context,
+    op: wax_ir::OpId,
+    dim: usize,
+) -> Option<String> {
+    wax_ir::passes::view_extent::symbol_of(ctx, op, dim)
+}
+
+fn describe_promoted(
+    module: &WaxModule,
+    func: wax_ir::OpId,
+    constants: bool,
+) -> Vec<PromotedScalar> {
     use pliron::r#type::Typed;
     let ctx = &module.ctx;
     let Some(entry) = crate::wax_to_air::entry_block(ctx, func) else {
@@ -284,14 +329,15 @@ pub fn promoted_scalars_for(module: &WaxModule, func: wax_ir::OpId) -> Vec<Promo
 
     // Map each dynamic dimension/stride to the (`tensor view base`, `dim`) it is the extent of.
     let mut desc: HashMap<pliron::value::Value, PromotedScalar> = HashMap::new();
+    let mut bases: Vec<usize> = Vec::new();
     crate::wax_to_air::for_each_block(ctx, func, &mut |ops| {
         for &op in ops {
-            // TODO: use wax_ir::dialect::source::opcode_of directly
             if opcode_of(ctx, op) != Some(wax_ir::opcode::Opcode::MakeTensorView) {
                 continue;
             }
-            let (n_base, n_dyn_shape, _) = crate::wax_to_air::wax_operand_segments(ctx, op);
-            if n_dyn_shape == 0 {
+            let (n_base, n_dyn_shape, n_dyn_stride) =
+                crate::wax_to_air::wax_operand_segments(ctx, op);
+            if n_dyn_shape == 0 && n_dyn_stride == 0 {
                 continue;
             }
 
@@ -302,12 +348,15 @@ pub fn promoted_scalars_for(module: &WaxModule, func: wax_ir::OpId) -> Vec<Promo
             let Some(param) = arg_index(base) else {
                 continue;
             };
+            if !bases.contains(&param) {
+                bases.push(param);
+            }
 
-            let shape: Vec<i64> = match wax_ir::dialect::types::from_pliron(
+            let (shape, strides): (Vec<i64>, Vec<i64>) = match wax_ir::dialect::types::from_pliron(
                 ctx,
                 op.deref(ctx).get_result(0).get_type(ctx),
             ) {
-                Some(wax_ir::types::Type::TensorView(tv)) => tv.shape.clone(),
+                Some(wax_ir::types::Type::TensorView(tv)) => (tv.shape.clone(), tv.strides.clone()),
                 _ => continue,
             };
             let dyn_dims: Vec<usize> = shape
@@ -326,25 +375,73 @@ pub fn promoted_scalars_for(module: &WaxModule, func: wax_ir::OpId) -> Vec<Promo
                 let ba = crate::wax_to_air::trace_through_assume(ctx, sv);
 
                 if let Some(&dim) = dyn_dims.get(i) {
-                    desc.entry(ba).or_insert(PromotedScalar { param, dim });
+                    // Handle symbolic view extents.
+                    let (role, symbol) = match view_extent_symbol(ctx, op, dim) {
+                        Some(sym) => (ScalarRole::ViewExtent, Some(sym)),
+                        None => (ScalarRole::Extent, None),
+                    };
+                    desc.entry(ba).or_insert(PromotedScalar {
+                        param,
+                        dim,
+                        role,
+                        symbol,
+                    });
+                }
+            }
+            // The i-th dynamic stride operand is the stride of the i-th dynamic dim
+            let dyn_strides: Vec<usize> = strides
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| **s == wax_ir::DYNAMIC)
+                .map(|(i, _)| i)
+                .collect();
+            let sstart = n_base + n_dyn_shape;
+            for (i, &sv) in operands
+                .iter()
+                .skip(sstart)
+                .take(n_dyn_stride.min(operands.len().saturating_sub(sstart)))
+                .enumerate()
+            {
+                let ba = crate::wax_to_air::trace_through_assume(ctx, sv);
+                if let Some(&dim) = dyn_strides.get(i) {
+                    desc.entry(ba).or_insert(PromotedScalar {
+                        param,
+                        dim,
+                        role: ScalarRole::Stride,
+                        symbol: None,
+                    });
                 }
             }
         }
     });
 
-    // Binding order equals kernel signature order. Dynamic strides, then extents.
+    bases.sort_unstable();
+    let ordinal = |param: usize| bases.iter().position(|&b| b == param).unwrap_or(param);
+
+    // Get runtime and constant extents.
+    let (runtime_extents, constant_extents) =
+        crate::wax_to_air::extent_args_split(ctx, func, entry);
+    let wanted: Vec<pliron::value::Value> = if constants {
+        constant_extents
+    } else {
+        let mut v = crate::wax_to_air::promoted_dyn_stride_args(ctx, func, entry);
+        v.extend(runtime_extents);
+        v
+    };
     let mut out = Vec::new();
-    for v in crate::wax_to_air::promoted_dyn_stride_args(ctx, func, entry)
-        .into_iter()
-        .chain(crate::wax_to_air::promoted_extent_args(ctx, func, entry))
-    {
-        if let Some(&d) = desc.get(&v) {
-            out.push(d);
+    for v in wanted {
+        if let Some(d) = desc.get(&v) {
+            out.push(PromotedScalar {
+                param: ordinal(d.param),
+                ..d.clone()
+            });
         } else {
             // Could not infer. Must be provided by caller.
             out.push(PromotedScalar {
                 param: usize::MAX,
                 dim: usize::MAX,
+                role: ScalarRole::Extent,
+                symbol: None,
             });
         }
     }

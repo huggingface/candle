@@ -31,6 +31,8 @@ const MODULE_CODE_VERSION: u32 = 1;
 const MODULE_CODE_TRIPLE: u32 = 2;
 const MODULE_CODE_DATALAYOUT: u32 = 3;
 const MODULE_CODE_SECTIONNAME: u32 = 5;
+/// Metal reads function constant initializers out of this section.
+pub const FC_INITIALIZER_SECTION: &str = "air.fc_initializer";
 const MODULE_CODE_GLOBALVAR: u32 = 7;
 const MODULE_CODE_FUNCTION: u32 = 8;
 const MODULE_CODE_SOURCE_FILENAME: u32 = 16;
@@ -349,6 +351,11 @@ pub struct Global {
     /// internal = 3, external = 0.
     pub linkage: u32,
     pub unnamed_addr: bool,
+    /// Index into the module section table (0 = none), as [`Function::section`].
+    pub section: u32,
+    /// Mark global as written from outside the module. Used for function constants.
+    pub externally_initialized: bool,
+    pub is_constant: bool,
 }
 
 // TODO: Use this instead of bool flag in `Function`?
@@ -562,6 +569,9 @@ impl Module {
             init: Some(init),
             linkage: 3,
             unnamed_addr: true,
+            section: 0,
+            externally_initialized: false,
+            is_constant: false,
         });
         (self.globals.len() - 1) as u32
     }
@@ -579,6 +589,31 @@ impl Module {
             init: Some(init),
             linkage: 3,
             unnamed_addr: true,
+            section: 0,
+            externally_initialized: false,
+            is_constant: false,
+        });
+        (self.globals.len() - 1) as u32
+    }
+
+    /// Declare a Metal function constant.
+    ///
+    /// Written at pipeline creation, via `MTLFunctionConstantValues`.
+    pub fn function_constant(&mut self, name: &str, ty: Ty, align: u32) -> u32 {
+        self.types.intern(&ty);
+        let init = self.consts.intern(Const::Undef(ty.clone()));
+        let section = self.section_id(FC_INITIALIZER_SECTION);
+        self.globals.push(Global {
+            name: name.to_string(),
+            ty,
+            address_space: 2,
+            align,
+            init: Some(init),
+            linkage: 3,
+            unnamed_addr: false,
+            section,
+            externally_initialized: true,
+            is_constant: true,
         });
         (self.globals.len() - 1) as u32
     }
@@ -654,6 +689,10 @@ impl Module {
         }
         // Calculate const base index
         let const_base = (self.globals.len() + self.funcs.len()) as u32;
+        // Record sections before anything that references them.
+        for s in &self.sections {
+            w.record_str(MODULE_CODE_SECTIONNAME, s);
+        }
         // Write globals
         for (g, (off, len)) in self.globals.iter().zip(&global_slots) {
             let ti = self
@@ -668,25 +707,21 @@ impl Module {
                     *len,
                     ti as u64,
                     // is_constant | explicit_type << 1 | addrspace << 2
-                    1 << 1 | (g.address_space as u64) << 2,
+                    g.is_constant as u64 | 1 << 1 | (g.address_space as u64) << 2,
                     init_id,
                     g.linkage as u64,
                     g.align.trailing_zeros() as u64 + 1,
-                    0, // section
+                    g.section as u64,
                     0, // visibility
                     0, // thread local
                     g.unnamed_addr as u64,
-                    0,
-                    0,
+                    g.externally_initialized as u64,
+                    0, // dllstorageclass
                     0,
                     0,
                     0,
                 ],
             );
-        }
-        // Sections recorded before the functions that reference them.
-        for s in &self.sections {
-            w.record_str(MODULE_CODE_SECTIONNAME, s);
         }
         for (f, (off, len)) in self.funcs.iter().zip(&name_slots) {
             let fty = self
@@ -769,6 +804,9 @@ mod tests {
             init: None,
             linkage: 3,
             unnamed_addr: true,
+            section: 0,
+            externally_initialized: false,
+            is_constant: false,
         });
         let e = m
             .to_bitcode()
@@ -868,5 +906,64 @@ mod tests {
         assert_eq!(off + size, bc.len(), "wrapper size covers the stream");
         assert_eq!(&bc[20..24], &[b'B', b'C', 0xC0, 0xDE], "bitcode magic");
         assert_eq!(bc.len() % 4, 0, "stream is word aligned");
+    }
+
+    fn module_with_constants() -> Module {
+        let mut m = air_module();
+        for t in [Ty::Int(8), Ty::Int(32)] {
+            m.types.intern(&t);
+        }
+        let decls: Vec<(&str, Ty, &str, i64)> = vec![
+            ("align_k", Ty::Int(8), "bool", 202),
+            ("tile_n", Ty::Int(32), "int", 210),
+        ];
+        let mut slots = Vec::new();
+        for (name, ty, _, index) in &decls {
+            let align = if *ty == Ty::Int(8) { 1 } else { 4 };
+            let g = m.function_constant(name, ty.clone(), align);
+            m.types.intern(&Ty::ptr(ty.clone(), 2));
+            let c = m.consts.intern(Const::Int(Ty::Int(32), *index));
+            slots.push((g, c));
+        }
+        let base = m.const_base();
+        let mut nodes = Vec::new();
+        for ((name, ty, type_name, _), (g, c)) in decls.iter().zip(&slots) {
+            let ptr = m.md.value(Ty::ptr(ty.clone(), 2), *g);
+            let tn = m.md.string(type_name);
+            let nm = m.md.string(name);
+            let idx = m.md.value(Ty::Int(32), base + *c);
+            nodes.push(m.md.tuple(&[ptr, tn, nm, idx]));
+        }
+        m.md.named("air.function_constants", &nodes);
+
+        let mut i32c = |v: i64| {
+            let c = m.consts.intern(Const::Int(Ty::Int(32), v));
+            m.md.value(Ty::Int(32), base + c)
+        };
+        let (v2, v8, v0, v3) = (i32c(2), i32c(8), i32c(0), i32c(3));
+        let ver = m.md.tuple(&[v2, v8, v0]);
+        m.md.named("air.version", &[ver]);
+        let metal = m.md.string("Metal");
+        let lang = m.md.tuple(&[metal, v3, v2, v0]);
+        m.md.named("air.language_version", &[lang]);
+        m
+    }
+
+    #[test]
+    fn function_constants_emit() {
+        let bc = module_with_constants()
+            .to_bitcode()
+            .expect("a module with function constants serialises");
+        assert!(!bc.is_empty());
+    }
+
+    #[test]
+    fn function_constant_is_an_externally_initialised_section_global() {
+        let m = module_with_constants();
+        let g = &m.globals[0];
+        assert_eq!(g.address_space, 2, "constant address space");
+        assert!(g.externally_initialized, "the driver writes it");
+        assert!(g.is_constant, "immutable to the kernel");
+        assert_ne!(g.section, 0, "lives in air.fc_initializer");
     }
 }

@@ -66,8 +66,8 @@ pub fn lower_mpp_gemm_splitk(
         })?;
     let ck = crate::wax_to_air::convert_kernel(reduce_module, reduce_func)
         .map_err(crate::LowerError::Unimplemented)?;
-    let (air_r, param_r, callees_r, globals_r) =
-        (ck.air, ck.param_types, ck.callees, ck.tg_globals);
+    let (air_r, param_r, callees_r, globals_r, fcs_r) =
+        (ck.air, ck.param_types, ck.callees, ck.tg_globals, ck.fcs);
 
     // Merge function prototypes from both gemm and reduce into one list.
     let mut union: Vec<Callee> = std::mem::take(&mut abi.callees);
@@ -76,7 +76,12 @@ pub fn lower_mpp_gemm_splitk(
             union.push(Callee::new(n, r.clone(), p.clone()));
         }
     }
-    let mut bm = BitcodeModuleAssembler::new(profile);
+    let constants: Vec<crate::metallib::Constant> = fcs_r.iter().map(|f| f.declaration()).collect();
+    debug_assert!(
+        constants.is_empty(),
+        "MPP reduce kernel should not have function constants"
+    );
+    let mut bm = BitcodeModuleAssembler::with_function_constants(profile, fcs_r);
     for c in union {
         bm.declare_callee(c);
     }
@@ -88,7 +93,7 @@ pub fn lower_mpp_gemm_splitk(
         &air_p,
         crate::mpp::air::ENTRY_PARAMS,
         &|n| bm.callee_idx(n),
-        &|n| bm.global_idx(n),
+        &|n| bm.symbol_idx(n),
     )
     .map_err(unsupported)?;
     let body_r = body_from_air(
@@ -96,7 +101,7 @@ pub fn lower_mpp_gemm_splitk(
         &air_r,
         param_r.len(),
         &|n| bm.callee_idx(n),
-        &|n| bm.global_idx(n),
+        &|n| bm.symbol_idx(n),
     )
     .map_err(unsupported)?;
 
@@ -145,6 +150,7 @@ fn lowered(
         launch: cfg.launch(),
         scratch_bytes: cfg.partial_elems() * 4,
         scalar_args: Vec::new(),
+        constants: Vec::new(),
         second,
     }
 }

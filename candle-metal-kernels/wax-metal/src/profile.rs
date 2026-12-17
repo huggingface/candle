@@ -31,6 +31,9 @@ pub enum Platform {
 
 use Platform::*;
 
+/// Threads one threadgroup holds.
+pub(crate) const MAX_THREADS_PER_THREADGROUP: usize = 1024;
+
 impl Platform {
     /// The OS component of the target triple (`air64_v28-apple-`**`ios`**`26.0.0`).
     pub fn os_name(self) -> &'static str {
@@ -325,7 +328,7 @@ impl TargetProfile {
 
     /// Threads one threadgroup may hold. Architectural ceiling on every Apple GPU since A11.
     pub fn max_threads_per_threadgroup(&self) -> usize {
-        1024
+        MAX_THREADS_PER_THREADGROUP
     }
 
     /// The 12 bytes at offset 0x04 of a `.metallib` header: format word, constant 2,

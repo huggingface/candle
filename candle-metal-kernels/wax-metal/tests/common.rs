@@ -15,13 +15,17 @@ pub fn specialise(
 ) -> Option<(wax_ir::Module, wax_metal::gemm::Rewritten)> {
     use wax_metal::gemm::{GemmSpec, realise};
 
+    let (trans_b, ldb, ldc) = layout_of(module, n);
     let spec = GemmSpec {
-        trans_b: trans_b_of(module),
+        trans_b,
+        trans_a: false,
         m: m as usize,
         n: n as usize,
         k: 0,
         elem_bytes: 4,
-        ldc: n as usize,
+        ldc,
+        lda: 0,
+        ldb,
         batch: 1,
         a_batch: 0,
         b_batch: 0,
@@ -31,16 +35,20 @@ pub fn specialise(
     Some((r.module, r.rewritten))
 }
 
-fn trans_b_of(module: &wax_ir::Module) -> bool {
+fn layout_of(module: &wax_ir::Module, n: i64) -> (bool, usize, usize) {
     use wax_ir::passes::{AnalysisManager, gemm_analysis::GemmAnalysis};
 
+    let fallback = (false, n as usize, n as usize);
     let Some(&func) = module.entries().first() else {
-        return false;
+        return fallback;
     };
     let mut analyses = AnalysisManager::default();
-    match analyses.get_analysis::<GemmAnalysis>(func, &module.ctx) {
-        Ok(a) => a.pattern.as_ref().map(|p| p.trans_b).unwrap_or(false),
-        Err(_) => false,
+    let Ok(a) = analyses.get_analysis::<GemmAnalysis>(func, &module.ctx) else {
+        return fallback;
+    };
+    match a.pattern.as_ref() {
+        Ok(p) => (p.trans_b, p.ldb as usize, p.ldc as usize),
+        Err(_) => fallback,
     }
 }
 

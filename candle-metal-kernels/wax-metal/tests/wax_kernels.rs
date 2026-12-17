@@ -1,5 +1,11 @@
 fn dsl_module(rows: i32, cols: i32, splits: i32, dtype: &str) -> wax_ir::Module {
-    dsl_entry(rows, cols, splits, dtype, wax_kernels::splitk_reduce::ENTRY)
+    dsl_entry(
+        rows,
+        cols,
+        splits,
+        dtype,
+        wax_kernels::splitk_reduce::ENTRY_PADDED,
+    )
 }
 
 fn dsl_entry(rows: i32, cols: i32, splits: i32, dtype: &str, entry: &str) -> wax_ir::Module {
@@ -85,12 +91,12 @@ fn dsl_and_direct_build_produces_identical_modules() {
 }
 
 #[test]
-fn packed_entry_promotes_nothing() {
-    let mut m = dsl_entry(8, 64, 4, "f32", wax_kernels::splitk_reduce::ENTRY_PACKED);
+fn plain_entry_promotes_nothing() {
+    let mut m = dsl_entry(8, 64, 4, "f32", wax_kernels::splitk_reduce::ENTRY);
     let promoted = wax_metal::lower::promoted_scalars(&m);
     assert!(
         promoted.is_empty(),
         "plain store should bake extents, promoted {promoted:?}"
     );
-    wax_metal::lower_to_metallib(&mut m).expect("packed lowers");
+    wax_metal::lower_to_metallib(&mut m).expect("the plain entry lowers");
 }

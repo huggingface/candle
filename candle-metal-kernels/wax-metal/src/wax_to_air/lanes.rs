@@ -246,10 +246,11 @@ impl WaxToAir {
         let zero_v = emit_op(ctx, rewriter, zero);
         index_ops.push(zero_v);
 
-        let off = match self.elem_offset(ctx, rewriter, &view_ty, &index_ops) {
-            Ok(v) => v,
-            Err(e) => return self.refuse(Opcode::LoadViewTko, e),
-        };
+        let off =
+            match self.elem_offset(ctx, rewriter, op, &view_ty, &index_ops, LaneSource::Thread) {
+                Ok(v) => v,
+                Err(e) => return self.refuse(Opcode::LoadViewTko, e),
+            };
         let Some(view) = op.deref(ctx).operands().next() else {
             return self.refuse(Opcode::LoadViewTko, "no view operand");
         };
@@ -392,7 +393,8 @@ impl WaxToAir {
             let i = air::insert_elem(ctx, vec_ty, packed, val, idx);
             packed = emit(ctx, rewriter, i);
         }
-        let off = match self.elem_offset(ctx, rewriter, view_ty, &index_ops) {
+        let off = match self.elem_offset(ctx, rewriter, op, view_ty, &index_ops, LaneSource::Thread)
+        {
             Ok(v) => v,
             Err(e) => return self.refuse(Opcode::StoreViewTko, e),
         };

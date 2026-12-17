@@ -73,8 +73,18 @@ fn padded_store_promotes_output_extents() {
     assert_eq!(
         promoted,
         vec![
-            wax_metal::lower::PromotedScalar { param: 0, dim: 0 },
-            wax_metal::lower::PromotedScalar { param: 0, dim: 1 },
+            wax_metal::lower::PromotedScalar {
+                param: 0,
+                dim: 0,
+                role: wax_metal::lower::ScalarRole::Extent,
+                symbol: None
+            },
+            wax_metal::lower::PromotedScalar {
+                param: 0,
+                dim: 1,
+                role: wax_metal::lower::ScalarRole::Extent,
+                symbol: None
+            },
         ]
     );
     assert_eq!(promoted.len(), wax_metal::lower::promoted_scalar_count(&m));
