@@ -177,6 +177,7 @@ impl crate::CustomOp1 for ArgSort {
     ) -> Result<(crate::MetalStorage, crate::Shape)> {
         use crate::backend::BackendStorage;
         use crate::DType;
+        use candle_metal_kernels::source::Source;
 
         let name = {
             if self.asc {
@@ -233,18 +234,51 @@ impl crate::CustomOp1 for ArgSort {
         while ncols_pad < ncols {
             ncols_pad *= 2;
         }
-        candle_metal_kernels::call_arg_sort(
-            device.metal_device(),
-            &command_encoder,
-            kernels,
-            name,
-            nrows,
-            ncols,
-            ncols_pad,
-            src,
-            &dst,
-        )
-        .map_err(crate::Error::wrap)?;
+        // The kernel runs one thread per column, padded to a power of two, in a single
+        // threadgroup, and Metal does not run a dispatch that asks for more threads than a
+        // threadgroup has. Wider rows are sorted by blocks that are then merged.
+        let max_threads = kernels
+            .load_pipeline(device.metal_device(), Source::Sort, name)
+            .map_err(crate::Error::wrap)?
+            .max_total_threads_per_threadgroup();
+        if ncols_pad <= max_threads {
+            candle_metal_kernels::call_arg_sort(
+                device.metal_device(),
+                &command_encoder,
+                kernels,
+                name,
+                nrows,
+                ncols,
+                ncols_pad,
+                src,
+                &dst,
+            )
+            .map_err(crate::Error::wrap)?;
+        } else {
+            let dtype = match storage.dtype() {
+                DType::BF16 => candle_metal_kernels::DType::BF16,
+                DType::F16 => candle_metal_kernels::DType::F16,
+                DType::F32 => candle_metal_kernels::DType::F32,
+                DType::I64 => candle_metal_kernels::DType::I64,
+                DType::U32 => candle_metal_kernels::DType::U32,
+                DType::U8 => candle_metal_kernels::DType::U8,
+                dtype => crate::bail!(
+                    "Metal argsort of rows of more than {max_threads} columns does not support {dtype:?}"
+                ),
+            };
+            candle_metal_kernels::call_mlx_arg_sort_with_order(
+                device.metal_device(),
+                &command_encoder,
+                kernels,
+                dtype,
+                self.asc,
+                nrows,
+                ncols,
+                src,
+                &dst,
+            )
+            .map_err(crate::Error::wrap)?;
+        }
         let dst = crate::MetalStorage::new(dst, device.clone(), el, DType::U32);
         Ok((dst, layout.shape().clone()))
     }

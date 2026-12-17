@@ -230,10 +230,6 @@ fn asort(device: &Device) -> Result<()> {
 
 /// Test sorting a large tensor that exceeds 1024 elements.
 fn asort_big(device: &Device) -> Result<()> {
-    // Skip on metal for now
-    if device.is_metal() {
-        return Ok(());
-    }
     const SIZE: usize = 2000;
     let data: Vec<f32> = (0..SIZE).map(|x| (SIZE - x) as f32).collect();
     let tensor = Tensor::new(data.as_slice(), device)?;
@@ -245,6 +241,108 @@ fn asort_big(device: &Device) -> Result<()> {
     let indexes = tensor.arg_sort_last_dim(false)?;
     let expected_indexes: Vec<u32> = (0..SIZE).map(|x| x as u32).collect();
     assert_eq!(indexes.to_vec1::<u32>()?, expected_indexes);
+    Ok(())
+}
+
+/// Pseudo random values spread over the range of `dtype`. They are all different for f32, u32 and
+/// i64, there are ties for the other types.
+fn asort_input(dtype: DType, rows: usize, cols: usize, device: &Device) -> Result<Tensor> {
+    let values: Vec<f64> = (0..rows * cols)
+        .map(|i| {
+            let k = ((i * 7919) % 100_003) as f64;
+            match dtype {
+                DType::U8 => k % 256.,
+                DType::F16 | DType::BF16 => k % 4001. - 2000.,
+                DType::U32 => k * 40_000.,
+                DType::I64 => k * 100_000_007. - 5e12,
+                _ => k - 50_000.,
+            }
+        })
+        .collect();
+    Tensor::from_vec(values, (rows, cols), &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(device)
+}
+
+/// Checks that every row of `indexes` is a permutation of the columns that sorts the same row of
+/// `tensor`. The order of equal values is not specified.
+fn check_arg_sort(tensor: &Tensor, indexes: &Tensor, asc: bool, what: &str) -> Result<()> {
+    let values = to_vec2_f64(tensor)?;
+    let indexes = indexes.to_vec2::<u32>()?;
+    assert_eq!(indexes.len(), values.len(), "{what}");
+    for (values, indexes) in values.iter().zip(indexes.iter()) {
+        assert_eq!(indexes.len(), values.len(), "{what}");
+        let mut seen = vec![false; values.len()];
+        for &i in indexes {
+            assert!(
+                (i as usize) < values.len(),
+                "{what}: index {i} is out of range"
+            );
+            assert!(!seen[i as usize], "{what}: index {i} is repeated");
+            seen[i as usize] = true;
+        }
+        let sorted: Vec<f64> = indexes.iter().map(|&i| values[i as usize]).collect();
+        let is_sorted = sorted
+            .windows(2)
+            .all(|w| if asc { w[0] <= w[1] } else { w[0] >= w[1] });
+        assert!(is_sorted, "{what}: the indexes do not sort the values");
+    }
+    Ok(())
+}
+
+fn to_vec2_f64(tensor: &Tensor) -> Result<Vec<Vec<f64>>> {
+    tensor
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .to_vec2::<f64>()
+}
+
+/// Sorts rows from 1024 columns, the most that a single threadgroup of the metal kernel for short
+/// rows sorts, to several blocks of the sort that the metal backend uses for the longer rows. A
+/// batch of no row of these widths is sorted too.
+fn asort_big_dtypes(device: &Device) -> Result<()> {
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for cols in [1024, 1025, 2000, 4097, 16000] {
+            let tensor = asort_input(dtype, 2, cols, device)?;
+            let cpu_tensor = tensor.to_device(&Device::Cpu)?;
+            // The second row alone is a view that does not start at the start of the storage.
+            let row = tensor.narrow(0, 1, 1)?;
+            for asc in [true, false] {
+                let what = format!("{dtype:?} {cols} columns, ascending: {asc}");
+                let indexes = tensor.arg_sort_last_dim(asc)?;
+                check_arg_sort(&tensor, &indexes, asc, &what)?;
+                let indexes = row.arg_sort_last_dim(asc)?;
+                check_arg_sort(&row, &indexes, asc, &what)?;
+                // There is no gather of u8 on metal.
+                if dtype != DType::U8 {
+                    let (sorted, _) = tensor.sort_last_dim(asc)?;
+                    let (expected, _) = cpu_tensor.sort_last_dim(asc)?;
+                    assert!(to_vec2_f64(&sorted)? == to_vec2_f64(&expected)?, "{what}");
+                }
+                // The indexes are the ones of the CPU when there is no tie.
+                if matches!(dtype, DType::F32 | DType::U32 | DType::I64) {
+                    let indexes = tensor.arg_sort_last_dim(asc)?;
+                    let expected = cpu_tensor.arg_sort_last_dim(asc)?;
+                    assert!(
+                        indexes.to_vec2::<u32>()? == expected.to_vec2::<u32>()?,
+                        "{what}"
+                    );
+                }
+                // No row to sort.
+                let empty = Tensor::zeros((0, cols), dtype, device)?;
+                let indexes = empty.arg_sort_last_dim(asc)?;
+                assert_eq!(indexes.dims(), &[0, cols], "{what}");
+                assert_eq!(indexes.dtype(), DType::U32, "{what}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1969,6 +2067,18 @@ test_device!(
     tensor_send_sync_gpu,
     tensor_send_sync_metal
 );
+
+// Not on cuda: its kernel keeps a whole row in shared memory, which limits the width of the rows.
+#[test]
+fn asort_big_dtypes_cpu() -> Result<()> {
+    asort_big_dtypes(&Device::Cpu)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn asort_big_dtypes_metal() -> Result<()> {
+    asort_big_dtypes(&Device::new_metal(0)?)
+}
 
 // There was originally a bug on the CPU implementation for randn
 // https://github.com/huggingface/candle/issues/381
