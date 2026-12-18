@@ -14,6 +14,9 @@ accelerate-src = { workspace = true, optional = true }
 byteorder = { workspace = true }
 candle-kernels = { workspace = true, optional = true }
 candle-metal-kernels = { workspace = true, optional = true }
+candle-vulkan-kernels = { workspace = true, optional = true }
+ash = { workspace = true, optional = true }
+gpu-allocator = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
@@ -36,13 +39,15 @@ yoke = { workspace = true }
 zerocopy = { workspace = true }
 zip = { workspace = true }
 parking_lot = "0.12.5"
+tracing = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokenizers = { workspace = true, features = ["fancy-regex"] }
+ tokenizers = { workspace = true, features = ["fancy-regex"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
 criterion = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [features]
 default = []
@@ -58,6 +63,7 @@ metal = [
     "dep:candle-metal-kernels",
 ]
 metal-debug-labels = ["metal", "candle-metal-kernels/debug-labels"]
+vulkan = ["dep:candle-vulkan-kernels", "dep:ash", "dep:gpu-allocator", "dep:tracing"]
 
 [[bench]]
 name = "bench_main"
@@ -70,6 +76,10 @@ required-features = ["metal"]
 [[example]]
 name = "cuda_basics"
 required-features = ["cuda"]
+
+[[example]]
+name = "vulkan_basics"
+required-features = ["vulkan"]
 
 [[example]]
 name = "cutile"
