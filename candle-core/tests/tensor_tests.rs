@@ -1036,6 +1036,73 @@ fn cat(device: &Device) -> Result<()> {
         cat_cont.to_vec3::<f32>()?,
         "cat along dim=1 with padded outer stride should match contiguous result"
     );
+
+    // Mixed dtype promotion: f16/f32 promotes to f32, f64 wins over both.
+    let f16 = Tensor::new(&[1f32, 2.], device)?.to_dtype(DType::F16)?;
+    let f32 = Tensor::new(&[3f32, 4.], device)?;
+    let f64 = Tensor::new(&[5f64, 6.], device)?;
+    for (lhs, rhs, expected) in [
+        (&f16, &f32, [1., 2., 3., 4.]),
+        (&f32, &f16, [3., 4., 1., 2.]),
+    ] {
+        let cat = Tensor::cat(&[lhs, rhs], 0)?;
+        assert_eq!(cat.dtype(), DType::F32);
+        assert_eq!(cat.to_vec1::<f32>()?, expected);
+    }
+    for (lhs, rhs, expected) in [
+        (&f64, &f32, [5., 6., 3., 4.]),
+        (&f32, &f64, [3., 4., 5., 6.]),
+    ] {
+        let cat = Tensor::cat(&[lhs, rhs], 0)?;
+        assert_eq!(cat.dtype(), DType::F64);
+        assert_eq!(cat.to_vec1::<f64>()?, expected);
+    }
+    let cat = Tensor::cat(&[&f16, &f32, &f64], 0)?;
+    assert_eq!(cat.dtype(), DType::F64);
+    assert_eq!(cat.to_vec1::<f64>()?, [1., 2., 3., 4., 5., 6.]);
+
+    // Same promotion for the dim != 0 copy2d path.
+    let a16 = Tensor::new(&[[1f32, 2.], [3., 4.]], device)?.to_dtype(DType::F16)?;
+    let b32 = Tensor::new(&[[5f32, 6.], [7., 8.]], device)?;
+    for (lhs, rhs, expected) in [
+        (&a16, &b32, [[1., 2., 5., 6.], [3., 4., 7., 8.]]),
+        (&b32, &a16, [[5., 6., 1., 2.], [7., 8., 3., 4.]]),
+    ] {
+        let cat = Tensor::cat(&[lhs, rhs], 1)?;
+        assert_eq!(cat.dtype(), DType::F32);
+        assert_eq!(cat.to_vec2::<f32>()?, expected);
+    }
+
+    // Non-contiguous dim != 0 inputs go through the transpose/cat0 path.
+    let a16 = Tensor::new(&[[1f32, 2.], [3., 4.]], device)?
+        .t()?
+        .to_dtype(DType::F16)?;
+    let b32 = Tensor::new(&[[5f32, 6.], [7., 8.]], device)?;
+    let cat = Tensor::cat(&[&a16, &b32], 1)?;
+    assert_eq!(cat.dtype(), DType::F32);
+    assert_eq!(cat.to_vec2::<f32>()?, [[1., 3., 5., 6.], [2., 4., 7., 8.]]);
+
+    // Backprop must use the promoted tensors so gradients flow through casts.
+    let x = candle_core::Var::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let y = candle_core::Var::new(&[[5f64, 6.], [7., 8.]], device)?;
+    let x_t = x.as_tensor().t()?;
+    let y_t = y.as_tensor().t()?.to_dtype(DType::F16)?;
+    let cat = Tensor::cat(&[&x_t, &y_t], 1)?;
+    let grads = cat.sum_all()?.backward()?;
+    assert_eq!(
+        grads
+            .get(x.as_tensor())
+            .ok_or_else(|| candle_core::Error::Msg("no grad for x".into()))?
+            .to_vec2::<f32>()?,
+        [[1., 1.], [1., 1.]]
+    );
+    assert_eq!(
+        grads
+            .get(y.as_tensor())
+            .ok_or_else(|| candle_core::Error::Msg("no grad for y".into()))?
+            .to_vec2::<f64>()?,
+        [[1., 1.], [1., 1.]]
+    );
     Ok(())
 }
 
