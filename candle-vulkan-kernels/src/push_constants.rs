@@ -263,3 +263,188 @@ pub struct BinaryParams {
     /// LHS data dims (rightmost first).
     pub lhs_data_dims: [u64; 8],
 }
+
+/// `rms_norm`/`layer_norm`/`add_rms_norm`/`post_rms_norm_add` shaders:
+/// `Params { uint64_t n_rows; uint64_t n; float eps; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct NormParams {
+    /// Number of rows.
+    pub n_rows: u64,
+    /// Row length (the normalized dim).
+    pub n: u64,
+    /// Epsilon; f32 so the non-f64 norm shaders do not require
+    /// `shaderFloat64`.
+    pub eps: f32,
+}
+
+/// `upsample` shader:
+/// `Params { uint64_t planes; uint64_t d0..d3; float scale_h; float scale_w;
+/// uint64_t align; }`. The `dN` fields hold the src/dst extents; the
+/// scale fields are only used by the bilinear entry point.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct UpsampleParams {
+    /// Number of planes (batch x channels).
+    pub planes: u64,
+    /// First src/dst extent (nearest1d: src_sz).
+    pub d0: u64,
+    /// Second extent (nearest1d: dst_sz).
+    pub d1: u64,
+    /// Third extent (2d: dst_h).
+    pub d2: u64,
+    /// Fourth extent (2d: dst_w).
+    pub d3: u64,
+    /// Vertical scale factor (bilinear only), f32 so the non-f64 shaders do
+    /// not require `shaderFloat64`.
+    pub scale_h: f32,
+    /// Horizontal scale factor (bilinear only).
+    pub scale_w: f32,
+    /// 1 if `align_corners` (bilinear only).
+    pub align: u64,
+}
+
+/// `sigmoid` shader: `Params { uint64_t count; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct SigmoidParams {
+    /// Number of elements.
+    pub count: u64,
+}
+
+/// `softmax` shader: `Params { uint64_t n_rows; uint64_t n; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct SoftmaxParams {
+    /// Number of rows.
+    pub n_rows: u64,
+    /// Row length.
+    pub n: u64,
+}
+
+/// `pool2d` shader:
+/// `Params { uint64_t planes; uint64_t h; uint64_t w; uint64_t k_h;
+/// uint64_t k_w; uint64_t s_h; uint64_t s_w; uint64_t h_out;
+/// uint64_t w_out; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct Pool2dParams {
+    /// Number of planes (batch x channels).
+    pub planes: u64,
+    /// Input height.
+    pub h: u64,
+    /// Input width.
+    pub w: u64,
+    /// Kernel height.
+    pub k_h: u64,
+    /// Kernel width.
+    pub k_w: u64,
+    /// Stride height.
+    pub s_h: u64,
+    /// Stride width.
+    pub s_w: u64,
+    /// Output height.
+    pub h_out: u64,
+    /// Output width.
+    pub w_out: u64,
+}
+
+/// `conv` shader:
+/// `Params { uint64_t b; uint64_t c_in; uint64_t c_out; uint64_t k1;
+/// uint64_t k2; uint64_t i1; uint64_t i2; uint64_t o1; uint64_t o2;
+/// uint64_t padding; uint64_t stride; uint64_t dilation; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct ConvParams {
+    /// Batch size.
+    pub b: u64,
+    /// Input channels.
+    pub c_in: u64,
+    /// Output channels.
+    pub c_out: u64,
+    /// Kernel extent 1 (kernel size for 1D, k_h for 2D).
+    pub k1: u64,
+    /// Kernel extent 2 (k_w for 2D, 0 for 1D).
+    pub k2: u64,
+    /// Input extent 1 (length for 1D, height for 2D).
+    pub i1: u64,
+    /// Input extent 2 (width for 2D, 0 for 1D).
+    pub i2: u64,
+    /// Output extent 1.
+    pub o1: u64,
+    /// Output extent 2.
+    pub o2: u64,
+    /// Padding.
+    pub padding: u64,
+    /// Stride.
+    pub stride: u64,
+    /// Dilation.
+    pub dilation: u64,
+}
+
+/// `rope` shader: `Params { uint64_t bh; uint64_t t; uint64_t d;
+/// uint64_t h; uint64_t cs_stride; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct RopeParams {
+    /// Batch x heads (batch for the THD layout).
+    pub bh: u64,
+    /// Sequence length.
+    pub t: u64,
+    /// Head dimension.
+    pub d: u64,
+    /// Number of heads (1 for the unbatched 2D entry).
+    pub h: u64,
+    /// Cos/sin batch stride (`t * d / 2` for batched cos/sin, else 0).
+    pub cs_stride: u64,
+}
+
+/// `rotary_emb_int` shader:
+/// `Params { uint64_t b; uint64_t h; uint64_t t; uint64_t d;
+/// uint64_t unbatched; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct RotaryEmbIntParams {
+    /// Batch size.
+    pub b: u64,
+    /// Number of heads.
+    pub h: u64,
+    /// Sequence length.
+    pub t: u64,
+    /// Head dimension.
+    pub d: u64,
+    /// 1 for the unbatched layout.
+    pub unbatched: u64,
+}
+
+/// `argsort` shader: `Params { uint64_t rows; uint64_t cols; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct ArgsortParams {
+    /// Number of rows.
+    pub rows: u64,
+    /// Row length (the sorted dim).
+    pub cols: u64,
+}
+
+/// `gemm` (tiled) shader:
+/// `Params { uint64_t batch; uint64_t m; uint64_t n; uint64_t k;
+/// uint64_t rhs_transposed; uint64_t sk; uint64_t sn; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct GemmParams {
+    /// Number of batches.
+    pub batch: u64,
+    /// Output rows.
+    pub m: u64,
+    /// Output columns.
+    pub n: u64,
+    /// Reduction extent.
+    pub k: u64,
+    /// 1 if the RHS is stored transposed.
+    pub rhs_transposed: u64,
+    /// LHS stride over k.
+    pub sk: u64,
+    /// LHS stride over n (0 for the contiguous layout).
+    pub sn: u64,
+}

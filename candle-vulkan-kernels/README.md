@@ -11,9 +11,23 @@ machinery, and the core/basic kernels: construction and transfer
 (`zero_fill`, `const_fill_bytes`, `const_set*`, `copy2d*`), elementwise
 (`unary*`, `binary*`, `cmp*`, `where*`, `affine*`), `reduce*`,
 `gather_idx*`, `index_add*`, `scatter*`, and the `to_dtype*` conversions.
-Dense kernels (conv/pool/upsample/GEMM/norm/rope/softmax/sigmoid/sort) and
-quantized/FP8/cooperative-matrix/fused model kernels are added in follow-up
-PRs.
+
+V2 adds the dense op family: convolution (`conv`, `conv_f16`, `conv_f64`,
+`conv_bf16`), pooling (`pool2d*`), upsampling (`upsample*`), tiled and
+cooperative-matrix GEMM (`gemm*`, `gemm_coopmat*`, `gemm_coopmat_wg*`,
+`affine_coopmat*`, `affine_coopmat_wg*`, including the `-DCOOPMAT_CONVERT`
+register-conversion variants and fused bias epilogues), `argsort`, the
+fused norms (`rms_norm`, `layer_norm`, `add_rms_norm`,
+`post_rms_norm_add`), `sigmoid`, `softmax`, rotary embeddings (`rope`,
+`rope` batched/THD entries, `rotary_emb_int`), and `quantize_lhs_i8`.
+Quantized/FP8 kernels and fused model paths are added in later PRs.
+
+The cooperative-matrix and workgroup-scope GEMM/affine shaders are compiled
+with the SPIR-V 1.4/1.6 cooperative-matrix capabilities (`COOPMAT_SHADERS`,
+`WG_SHADERS`, `COOPMAT_CONVERT_SHADERS` in `build.rs`); `rms_norm` uses
+`-fp-mode precise`; `conv_bf16` gets a native-`BFloat16` variant. Their
+runtime selection is feature- and probe-gated in `candle-core`'s Vulkan
+device.
 
 ## Shader modules
 
@@ -27,10 +41,12 @@ shared code in with `import`:
 - `sat_cast_f64.slang`: saturating f64 -> integer conversions, kept in a
   separate module so non-f64 shaders do not require `shaderFloat64`.
 - `common_*.slang`: the shared push-constant `Params` layouts for each kernel
-  family (`common_affine`, `common_binary`, `common_cmp`,
-  `common_const_fill_bytes`, `common_const_set`, `common_copy2d`,
-  `common_gather_idx`, `common_index_add`, `common_reduce`,
-  `common_scatter`, `common_unary`, `common_where`, `common_zero_fill`).
+  family (`common_affine`, `common_argsort`, `common_binary`, `common_cmp`,
+  `common_const_fill_bytes`, `common_const_set`, `common_conv`,
+  `common_copy2d`, `common_gather_idx`, `common_gemm`, `common_index_add`,
+  `common_norm`, `common_pool2d`, `common_reduce`, `common_rope`,
+  `common_rotary_emb_int`, `common_scatter`, `common_sigmoid`, `common_softmax`,
+  `common_unary`, `common_upsample`, `common_where`, `common_zero_fill`).
 
 Non-f64 shaders use `float` push-constant parameters and never declare
 `double`; only the `*_f64.slang` shaders (and `sat_cast_f64.slang`) use

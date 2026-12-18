@@ -6,9 +6,9 @@ macro_rules! test_device {
     // stable. https://github.com/rust-lang/rust/issues/29599
     //
     // The five-argument form additionally generates a Vulkan test. Op-family
-    // tests opt in once their Vulkan kernels are present; V1 keeps the
-    // four-argument form so existing CPU/CUDA/Metal tests do not run on the
-    // partial Vulkan backend.
+    // tests opt in once their Vulkan kernels are present; the four-argument
+    // form remains for tests whose Vulkan kernels are not implemented yet
+    // (quantized/model fast-path PRs).
     ($fn_name: ident, $test_cpu: ident, $test_cuda: ident, $test_metal: ident, $test_vulkan: ident) => {
         #[test]
         fn $test_cpu() -> Result<()> {

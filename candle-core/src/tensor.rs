@@ -1766,6 +1766,15 @@ impl Tensor {
             let storage = zeros.binary_impl::<crate::op::Add>(&bias.storage(), &out_l, &bias_l)?;
             return Ok(from_storage(storage, c_shape, op, false));
         }
+        let rhs_broadcast;
+        let rhs = if b_dims.len() == 2 && bsz > 1 {
+            // A rank-2 rhs is shared across the batch; materialize the
+            // broadcast so backend storage calls see a rank-3 rhs.
+            rhs_broadcast = rhs.broadcast_left(bsz)?;
+            &rhs_broadcast
+        } else {
+            rhs
+        };
         let storage = self.storage().affine_matmul(
             &rhs.storage(),
             &bias.storage(),

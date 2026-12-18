@@ -574,6 +574,57 @@ const TO_DTYPE_BF16_F8E4M3_NATIVE_SPV: &[u8] =
 const TO_DTYPE_F8E4M3_BF16_NATIVE_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/to_dtype_f8e4m3_bf16_native.spv"));
 
+const GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv"));
+const GEMM_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16.spv"));
+const GEMM_F64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f64.spv"));
+const GEMM_COOPMAT_F16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_f16.spv"));
+const GEMM_COOPMAT_BF16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_bf16.spv"));
+const GEMM_COOPMAT_F16_CONV_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_f16_conv.spv"));
+const GEMM_COOPMAT_BF16_CONV_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_bf16_conv.spv"));
+const GEMM_COOPMAT_WG_F16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_wg_f16.spv"));
+const GEMM_COOPMAT_WG_BF16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_coopmat_wg_bf16.spv"));
+const AFFINE_COOPMAT_WG_F16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_wg_f16.spv"));
+const AFFINE_COOPMAT_WG_BF16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_wg_bf16.spv"));
+const AFFINE_COOPMAT_F16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_f16.spv"));
+const AFFINE_COOPMAT_F16_CONV_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_f16_conv.spv"));
+const AFFINE_COOPMAT_BF16_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_bf16.spv"));
+const AFFINE_COOPMAT_BF16_CONV_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_bf16_conv.spv"));
+const QUANTIZE_LHS_I8_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quantize_lhs_i8.spv"));
+const ROTARY_EMB_INT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rotary_emb_int.spv"));
+const ARGSORT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/argsort.spv"));
+const POOL2D_SLANG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pool2d.spv"));
+const POOL2D_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pool2d_f16.spv"));
+const POOL2D_F64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pool2d_f64.spv"));
+const UPSAMPLE_SLANG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/upsample.spv"));
+const UPSAMPLE_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/upsample_f16.spv"));
+const UPSAMPLE_F64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/upsample_f64.spv"));
+const CONV_SLANG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv.spv"));
+const CONV_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv_f16.spv"));
+const CONV_F64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv_f64.spv"));
+const CONV_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv_bf16.spv"));
+const CONV_BF16_NATIVE_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/conv_bf16_native.spv"));
+const RMS_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.spv"));
+const ADD_RMS_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm.spv"));
+const POST_RMS_NORM_ADD_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/post_rms_norm_add.spv"));
+const LAYER_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm.spv"));
+const SIGMOID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sigmoid.spv"));
+const SOFTMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax.spv"));
+const ROPE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv"));
+
 /// The set of compiled compute shaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -748,6 +799,41 @@ pub enum Source {
     IndexAddF64U32,
     IndexAddF64I64,
     IndexAddF64U8,
+    Gemm,
+    GemmF16,
+    GemmF64,
+    GemmCoopMatF16,
+    GemmCoopMatBf16,
+    GemmCoopMatF16Conv,
+    GemmCoopMatBf16Conv,
+    GemmCoopMatWgF16,
+    GemmCoopMatWgBf16,
+    AffineCoopMatWgF16,
+    AffineCoopMatWgBf16,
+    AffineCoopMatF16,
+    AffineCoopMatF16Conv,
+    AffineCoopMatBf16,
+    AffineCoopMatBf16Conv,
+    QuantizeLhsI8,
+    RotaryEmbInt,
+    ArgsortSlang,
+    Pool2dSlang,
+    Pool2dF16,
+    Pool2dF64,
+    UpsampleSlang,
+    UpsampleF16,
+    UpsampleF64,
+    ConvSlang,
+    ConvF16,
+    ConvF64,
+    ConvBf16,
+    RmsNorm,
+    AddRmsNorm,
+    PostRmsNormAdd,
+    LayerNorm,
+    Sigmoid,
+    Softmax,
+    Rope,
 }
 
 impl Source {
@@ -1170,6 +1256,59 @@ impl Source {
             | KernelName::BinaryDivI64
             | KernelName::BinaryMaximumI64
             | KernelName::BinaryMinimumI64 => 224,
+            KernelName::ArgsortAscF32 | KernelName::ArgsortDescF32 => 16,
+            KernelName::GemmF32
+            | KernelName::GemmF16
+            | KernelName::GemmF64
+            | KernelName::GemmCoopMatF16
+            | KernelName::GemmCoopMatBf16
+            | KernelName::GemmCoopMatF16Conv
+            | KernelName::GemmCoopMatBf16Conv
+            | KernelName::GemmCoopMatWgF16
+            | KernelName::GemmCoopMatWgBf16
+            | KernelName::AffineCoopMatWgF16
+            | KernelName::AffineCoopMatWgBf16
+            | KernelName::AffineCoopMatF16
+            | KernelName::AffineCoopMatF16Conv
+            | KernelName::AffineCoopMatBf16
+            | KernelName::AffineCoopMatBf16Conv => 56,
+            KernelName::QuantizeLhsI8F32 => 16,
+            KernelName::RmsNorm
+            | KernelName::AddRmsNorm
+            | KernelName::PostRmsNormAdd
+            | KernelName::LayerNorm => 24,
+            KernelName::UpsampleBilinear2dF16
+            | KernelName::UpsampleBilinear2dF32
+            | KernelName::UpsampleBilinear2dF64
+            | KernelName::UpsampleNearest1dF16
+            | KernelName::UpsampleNearest1dF32
+            | KernelName::UpsampleNearest1dF64
+            | KernelName::UpsampleNearest2dF16
+            | KernelName::UpsampleNearest2dF32
+            | KernelName::UpsampleNearest2dF64 => 56,
+            KernelName::Sigmoid => 8,
+            KernelName::Softmax => 16,
+            KernelName::AvgPool2dF32
+            | KernelName::MaxPool2dF32
+            | KernelName::AvgPool2dF16
+            | KernelName::MaxPool2dF16
+            | KernelName::AvgPool2dF64
+            | KernelName::MaxPool2dF64 => 72,
+            KernelName::Conv1dF32
+            | KernelName::Conv2dF32
+            | KernelName::ConvTranspose1dF32
+            | KernelName::ConvTranspose2dF32
+            | KernelName::Conv1dF16
+            | KernelName::Conv2dF16
+            | KernelName::ConvTranspose1dF16
+            | KernelName::ConvTranspose2dF16
+            | KernelName::Conv1dF64
+            | KernelName::Conv2dF64
+            | KernelName::ConvTranspose1dF64
+            | KernelName::ConvTranspose2dF64
+            | KernelName::ConvTranspose2dBf16 => 96,
+            KernelName::Rope | KernelName::RopeBatched | KernelName::RopeThd => 40,
+            KernelName::RotaryEmbInt => 40,
             _ => 0,
         }
     }
@@ -1348,6 +1487,41 @@ impl Source {
             Self::IndexAddF64U32 => INDEX_ADD_F64U32_SPV,
             Self::IndexAddF64I64 => INDEX_ADD_F64I64_SPV,
             Self::IndexAddF64U8 => INDEX_ADD_F64U8_SPV,
+            Self::Gemm => GEMM_SPV,
+            Self::GemmF16 => GEMM_F16_SPV,
+            Self::GemmF64 => GEMM_F64_SPV,
+            Self::GemmCoopMatF16 => GEMM_COOPMAT_F16_SPV,
+            Self::GemmCoopMatBf16 => GEMM_COOPMAT_BF16_SPV,
+            Self::GemmCoopMatF16Conv => GEMM_COOPMAT_F16_CONV_SPV,
+            Self::GemmCoopMatBf16Conv => GEMM_COOPMAT_BF16_CONV_SPV,
+            Self::GemmCoopMatWgF16 => GEMM_COOPMAT_WG_F16_SPV,
+            Self::GemmCoopMatWgBf16 => GEMM_COOPMAT_WG_BF16_SPV,
+            Self::AffineCoopMatWgF16 => AFFINE_COOPMAT_WG_F16_SPV,
+            Self::AffineCoopMatWgBf16 => AFFINE_COOPMAT_WG_BF16_SPV,
+            Self::AffineCoopMatF16 => AFFINE_COOPMAT_F16_SPV,
+            Self::AffineCoopMatF16Conv => AFFINE_COOPMAT_F16_CONV_SPV,
+            Self::AffineCoopMatBf16 => AFFINE_COOPMAT_BF16_SPV,
+            Self::AffineCoopMatBf16Conv => AFFINE_COOPMAT_BF16_CONV_SPV,
+            Self::QuantizeLhsI8 => QUANTIZE_LHS_I8_SPV,
+            Self::RotaryEmbInt => ROTARY_EMB_INT_SPV,
+            Self::ArgsortSlang => ARGSORT_SPV,
+            Self::Pool2dSlang => POOL2D_SLANG_SPV,
+            Self::Pool2dF16 => POOL2D_F16_SPV,
+            Self::Pool2dF64 => POOL2D_F64_SPV,
+            Self::UpsampleSlang => UPSAMPLE_SLANG_SPV,
+            Self::UpsampleF16 => UPSAMPLE_F16_SPV,
+            Self::UpsampleF64 => UPSAMPLE_F64_SPV,
+            Self::ConvSlang => CONV_SLANG_SPV,
+            Self::ConvF16 => CONV_F16_SPV,
+            Self::ConvF64 => CONV_F64_SPV,
+            Self::ConvBf16 => CONV_BF16_SPV,
+            Self::RmsNorm => RMS_NORM_SPV,
+            Self::AddRmsNorm => ADD_RMS_NORM_SPV,
+            Self::PostRmsNormAdd => POST_RMS_NORM_ADD_SPV,
+            Self::LayerNorm => LAYER_NORM_SPV,
+            Self::Sigmoid => SIGMOID_SPV,
+            Self::Softmax => SOFTMAX_SPV,
+            Self::Rope => ROPE_SPV,
         };
         bytes
             .as_chunks::<4>()
@@ -1366,6 +1540,7 @@ impl Source {
             Self::BinaryBf16 => (BINARY_BF16_NATIVE_SPV, true, false),
             Self::CmpBf16 => (CMP_BF16_NATIVE_SPV, true, false),
             Self::ConstSetBf16 => (CONST_SET_BF16_NATIVE_SPV, true, false),
+            Self::ConvBf16 => (CONV_BF16_NATIVE_SPV, true, false),
             Self::Copy2dBf16 => (COPY2D_BF16_NATIVE_SPV, true, false),
             Self::GatherIdxBf16 => (GATHER_IDX_BF16_NATIVE_SPV, true, false),
             Self::ReduceBf16 => (REDUCE_BF16_NATIVE_SPV, true, false),
@@ -1601,6 +1776,41 @@ impl AsRef<str> for Source {
             Self::IndexAddF64U32 => "index_add_f64_u32",
             Self::IndexAddF64I64 => "index_add_f64_i64",
             Self::IndexAddF64U8 => "index_add_f64_u8",
+            Self::Gemm => "gemm",
+            Self::GemmF16 => "gemm_f16",
+            Self::GemmF64 => "gemm_f64",
+            Self::GemmCoopMatF16 => "gemm_coopmat_f16",
+            Self::GemmCoopMatBf16 => "gemm_coopmat_bf16",
+            Self::GemmCoopMatF16Conv => "gemm_coopmat_f16_conv",
+            Self::GemmCoopMatBf16Conv => "gemm_coopmat_bf16_conv",
+            Self::GemmCoopMatWgF16 => "gemm_coopmat_wg_f16",
+            Self::GemmCoopMatWgBf16 => "gemm_coopmat_wg_bf16",
+            Self::AffineCoopMatWgF16 => "affine_coopmat_wg_f16",
+            Self::AffineCoopMatWgBf16 => "affine_coopmat_wg_bf16",
+            Self::AffineCoopMatF16 => "affine_coopmat_f16",
+            Self::AffineCoopMatF16Conv => "affine_coopmat_f16_conv",
+            Self::AffineCoopMatBf16 => "affine_coopmat_bf16",
+            Self::AffineCoopMatBf16Conv => "affine_coopmat_bf16_conv",
+            Self::QuantizeLhsI8 => "quantize_lhs_i8",
+            Self::RotaryEmbInt => "rotary_emb_int",
+            Self::ArgsortSlang => "argsort",
+            Self::Pool2dSlang => "pool2d",
+            Self::Pool2dF16 => "pool2d_f16",
+            Self::Pool2dF64 => "pool2d_f64",
+            Self::UpsampleSlang => "upsample",
+            Self::UpsampleF16 => "upsample_f16",
+            Self::UpsampleF64 => "upsample_f64",
+            Self::ConvSlang => "conv",
+            Self::ConvF16 => "conv_f16",
+            Self::ConvF64 => "conv_f64",
+            Self::ConvBf16 => "conv_bf16",
+            Self::RmsNorm => "rms_norm",
+            Self::AddRmsNorm => "add_rms_norm",
+            Self::PostRmsNormAdd => "post_rms_norm_add",
+            Self::LayerNorm => "layer_norm",
+            Self::Sigmoid => "sigmoid",
+            Self::Softmax => "softmax",
+            Self::Rope => "rope",
         }
     }
 }

@@ -423,6 +423,62 @@ pub enum KernelName {
     IndexAddF64U32,
     IndexAddF64I64,
     IndexAddF64U8,
+    ArgsortAscF32,
+    ArgsortDescF32,
+    GemmF32,
+    GemmF16,
+    GemmF64,
+    GemmCoopMatF16,
+    GemmCoopMatBf16,
+    GemmCoopMatF16Conv,
+    GemmCoopMatBf16Conv,
+    GemmCoopMatWgF16,
+    GemmCoopMatWgBf16,
+    AffineCoopMatWgF16,
+    AffineCoopMatWgBf16,
+    AffineCoopMatF16,
+    AffineCoopMatF16Conv,
+    AffineCoopMatBf16,
+    AffineCoopMatBf16Conv,
+    QuantizeLhsI8F32,
+    RotaryEmbInt,
+    AvgPool2dF32,
+    MaxPool2dF32,
+    UpsampleNearest1dF32,
+    UpsampleNearest2dF32,
+    UpsampleBilinear2dF32,
+    AvgPool2dF16,
+    MaxPool2dF16,
+    UpsampleNearest1dF16,
+    UpsampleNearest2dF16,
+    UpsampleBilinear2dF16,
+    AvgPool2dF64,
+    MaxPool2dF64,
+    UpsampleNearest1dF64,
+    UpsampleNearest2dF64,
+    UpsampleBilinear2dF64,
+    Conv1dF32,
+    Conv2dF32,
+    ConvTranspose1dF32,
+    ConvTranspose2dF32,
+    Conv1dF16,
+    Conv2dF16,
+    ConvTranspose1dF16,
+    ConvTranspose2dF16,
+    Conv1dF64,
+    Conv2dF64,
+    ConvTranspose1dF64,
+    ConvTranspose2dF64,
+    ConvTranspose2dBf16,
+    RmsNorm,
+    AddRmsNorm,
+    PostRmsNormAdd,
+    LayerNorm,
+    Sigmoid,
+    Softmax,
+    Rope,
+    RopeBatched,
+    RopeThd,
 }
 
 impl AsRef<str> for KernelName {
@@ -846,6 +902,54 @@ impl AsRef<str> for KernelName {
             Self::IndexAddF64U32 => "main",
             Self::IndexAddF64I64 => "main",
             Self::IndexAddF64U8 => "main",
+            Self::ArgsortAscF32 => "main_argsort_asc",
+            Self::ArgsortDescF32 => "main_argsort_desc",
+            Self::GemmF32
+            | Self::GemmF16
+            | Self::GemmF64
+            | Self::GemmCoopMatF16
+            | Self::GemmCoopMatBf16
+            | Self::GemmCoopMatF16Conv
+            | Self::GemmCoopMatBf16Conv
+            | Self::GemmCoopMatWgF16
+            | Self::GemmCoopMatWgBf16
+            | Self::AffineCoopMatWgF16
+            | Self::AffineCoopMatWgBf16
+            | Self::AffineCoopMatF16
+            | Self::AffineCoopMatF16Conv
+            | Self::AffineCoopMatBf16
+            | Self::AffineCoopMatBf16Conv
+            | Self::QuantizeLhsI8F32
+            | Self::RotaryEmbInt
+            | Self::RmsNorm
+            | Self::AddRmsNorm
+            | Self::PostRmsNormAdd
+            | Self::LayerNorm
+            | Self::Sigmoid
+            | Self::Softmax
+            | Self::Rope => "main",
+            Self::RopeBatched => "main_batched",
+            Self::RopeThd => "main_thd",
+            Self::AvgPool2dF32 | Self::AvgPool2dF16 | Self::AvgPool2dF64 => "main_avg_pool2d",
+            Self::MaxPool2dF32 | Self::MaxPool2dF16 | Self::MaxPool2dF64 => "main_max_pool2d",
+            Self::UpsampleNearest1dF32
+            | Self::UpsampleNearest1dF16
+            | Self::UpsampleNearest1dF64 => "main_upsample_nearest1d",
+            Self::UpsampleNearest2dF32
+            | Self::UpsampleNearest2dF16
+            | Self::UpsampleNearest2dF64 => "main_upsample_nearest2d",
+            Self::UpsampleBilinear2dF32
+            | Self::UpsampleBilinear2dF16
+            | Self::UpsampleBilinear2dF64 => "main_upsample_bilinear2d",
+            Self::Conv1dF32 | Self::Conv1dF16 | Self::Conv1dF64 => "main_conv1d",
+            Self::Conv2dF32 | Self::Conv2dF16 | Self::Conv2dF64 => "main_conv2d",
+            Self::ConvTranspose1dF32 | Self::ConvTranspose1dF16 | Self::ConvTranspose1dF64 => {
+                "main_conv_transpose1d"
+            }
+            Self::ConvTranspose2dF32
+            | Self::ConvTranspose2dF16
+            | Self::ConvTranspose2dF64
+            | Self::ConvTranspose2dBf16 => "main_conv_transpose2d",
         }
     }
 }
@@ -1269,6 +1373,58 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         | KernelName::WhereF8e4m3
         | KernelName::WhereF16
         | KernelName::WhereF64 => 4,
+        KernelName::ArgsortAscF32 | KernelName::ArgsortDescF32 => 2,
+        KernelName::GemmF32
+        | KernelName::GemmF16
+        | KernelName::GemmF64
+        | KernelName::GemmCoopMatF16
+        | KernelName::GemmCoopMatBf16
+        | KernelName::GemmCoopMatF16Conv
+        | KernelName::GemmCoopMatBf16Conv
+        | KernelName::GemmCoopMatWgF16
+        | KernelName::GemmCoopMatWgBf16 => 3,
+        KernelName::AffineCoopMatWgF16
+        | KernelName::AffineCoopMatWgBf16
+        | KernelName::AffineCoopMatF16
+        | KernelName::AffineCoopMatF16Conv
+        | KernelName::AffineCoopMatBf16
+        | KernelName::AffineCoopMatBf16Conv => 4,
+        KernelName::QuantizeLhsI8F32 => 3,
+        KernelName::UpsampleBilinear2dF16
+        | KernelName::UpsampleBilinear2dF32
+        | KernelName::UpsampleBilinear2dF64
+        | KernelName::UpsampleNearest1dF16
+        | KernelName::UpsampleNearest1dF32
+        | KernelName::UpsampleNearest1dF64
+        | KernelName::UpsampleNearest2dF16
+        | KernelName::UpsampleNearest2dF32
+        | KernelName::UpsampleNearest2dF64
+        | KernelName::AvgPool2dF32
+        | KernelName::MaxPool2dF32
+        | KernelName::AvgPool2dF16
+        | KernelName::MaxPool2dF16
+        | KernelName::AvgPool2dF64
+        | KernelName::MaxPool2dF64
+        | KernelName::Sigmoid
+        | KernelName::Softmax => 2,
+        KernelName::Conv1dF32
+        | KernelName::Conv2dF32
+        | KernelName::ConvTranspose1dF32
+        | KernelName::ConvTranspose2dF32
+        | KernelName::Conv1dF16
+        | KernelName::Conv2dF16
+        | KernelName::ConvTranspose1dF16
+        | KernelName::ConvTranspose2dF16
+        | KernelName::Conv1dF64
+        | KernelName::Conv2dF64
+        | KernelName::ConvTranspose1dF64
+        | KernelName::ConvTranspose2dF64
+        | KernelName::ConvTranspose2dBf16 => 3,
+        KernelName::Rope | KernelName::RopeBatched | KernelName::RopeThd => 4,
+        KernelName::RotaryEmbInt => 4,
+        KernelName::RmsNorm => 3,
+        KernelName::AddRmsNorm => 5,
+        KernelName::PostRmsNormAdd | KernelName::LayerNorm => 4,
     }
 }
 

@@ -1,4 +1,4 @@
-//! Integration tests for the Vulkan runtime and V1 kernels.
+//! Integration tests for the Vulkan runtime and V1-V2 kernels.
 //!
 //! Device selection: `CANDLE_VULKAN_TEST_GPU=<n>` (defaults to physical
 //! device 0). Never target a `PHYSICAL_DEVICE_TYPE_CPU` (llvmpipe) device.
@@ -1105,5 +1105,1929 @@ fn test_vulkan_shader_printf() {
             captured.contains(line),
             "missing printf output {line:?}:\n{captured}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V2 dense ops
+// ---------------------------------------------------------------------------
+
+/// `matmul` (2D and 3D, standard and transposed rhs) vs the CPU backend.
+#[test]
+fn test_vulkan_matmul() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    // 2D: (4,8) @ (8,6) and (4,8) @ (6,8)^T.
+    let a: Vec<f32> = (0..32).map(|i| (i as f32) * 0.2 - 3.0).collect();
+    let b: Vec<f32> = (0..48).map(|i| (i as f32) * 0.1 - 2.0).collect();
+    let ag = candle_core::Tensor::new(a.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((4, 8)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(a.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((4, 8)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(b.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((8, 6)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(b.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((8, 6)))
+        .unwrap();
+    let g = ag.clone().matmul(&bg).unwrap();
+    let c = ac.clone().matmul(&bc).unwrap();
+    for (x, y) in g
+        .to_vec2::<f32>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(c.to_vec2::<f32>().unwrap().into_iter().flatten())
+    {
+        assert!(
+            (x - y).abs() < 1e-3 * (1.0 + y.abs()),
+            "matmul: gpu {x} cpu {y}"
+        );
+    }
+    // Transposed rhs: (4,8) @ (6,8)^T -> (4,6).
+    let bt_g = candle_core::Tensor::new(b.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((6, 8)))
+        .unwrap();
+    let bt_c = candle_core::Tensor::new(b.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((6, 8)))
+        .unwrap();
+    let g2 = ag.clone().matmul(&bt_g.t().unwrap()).unwrap();
+    let c2 = ac.clone().matmul(&bt_c.t().unwrap()).unwrap();
+    for (x, y) in g2
+        .to_vec2::<f32>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(c2.to_vec2::<f32>().unwrap().into_iter().flatten())
+    {
+        assert!(
+            (x - y).abs() < 1e-3 * (1.0 + y.abs()),
+            "matmul T: gpu {x} cpu {y}"
+        );
+    }
+    // 3D batched: (2,3,4) @ (2,4,5).
+    let a3: Vec<f32> = (0..24).map(|i| (i as f32) * 0.3 - 2.0).collect();
+    let b3: Vec<f32> = (0..40).map(|i| (i as f32) * 0.15 - 1.5).collect();
+    let a3g = candle_core::Tensor::new(a3.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((2, 3, 4)))
+        .unwrap();
+    let a3c = candle_core::Tensor::new(a3.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((2, 3, 4)))
+        .unwrap();
+    let b3g = candle_core::Tensor::new(b3.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((2, 4, 5)))
+        .unwrap();
+    let b3c = candle_core::Tensor::new(b3.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((2, 4, 5)))
+        .unwrap();
+    let g3 = a3g.matmul(&b3g).unwrap();
+    let c3 = a3c.matmul(&b3c).unwrap();
+    for (x, y) in g3
+        .to_vec3::<f32>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .zip(c3.to_vec3::<f32>().unwrap().into_iter().flatten().flatten())
+    {
+        assert!(
+            (x - y).abs() < 1e-3 * (1.0 + y.abs()),
+            "matmul 3d: gpu {x} cpu {y}"
+        );
+    }
+    tracing::debug!("Vulkan device {gpu_id} matmul OK");
+}
+
+/// `avg_pool2d` vs the CPU backend.
+#[test]
+fn test_vulkan_avg_pool2d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    // (b, c, h, w) = (1, 2, 8, 8)
+    let v: Vec<f32> = (0..128).map(|i| (i as f32) * 0.2 - 12.0).collect();
+    let g = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    let c = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    for (k, s) in [
+        ((2usize, 2usize), (2usize, 2usize)),
+        ((3usize, 2usize), (1usize, 1usize)),
+    ] {
+        let gg = g.clone().avg_pool2d_with_stride(k, s).unwrap();
+        let cc = c.clone().avg_pool2d_with_stride(k, s).unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (a, b) in gv.iter().zip(cv.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5 * (1.0 + b.abs()),
+                "avg_pool k={k:?} s={s:?}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} avg_pool2d OK");
+}
+
+/// `max_pool2d` vs the CPU backend.
+#[test]
+fn test_vulkan_max_pool2d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let v: Vec<f32> = (0..128).map(|i| (i as f32) * 0.2 - 12.0).collect();
+    let g = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    let c = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    for (k, s) in [
+        ((2usize, 2usize), (2usize, 2usize)),
+        ((3usize, 2usize), (1usize, 1usize)),
+    ] {
+        let gg = g.clone().max_pool2d_with_stride(k, s).unwrap();
+        let cc = c.clone().max_pool2d_with_stride(k, s).unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (a, b) in gv.iter().zip(cv.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5 * (1.0 + b.abs()),
+                "max_pool k={k:?} s={s:?}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} max_pool2d OK");
+}
+
+/// `upsample_nearest1d` vs the CPU backend.
+#[test]
+fn test_vulkan_upsample_nearest1d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let v: Vec<f32> = (0..48).map(|i| (i as f32) * 0.4 - 8.0).collect();
+    let g = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((2, 3, 8)))
+        .unwrap();
+    let c = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((2, 3, 8)))
+        .unwrap();
+    for dst in [16usize, 8usize, 3usize] {
+        let gg = g.clone().upsample_nearest1d(dst).unwrap();
+        let cc = c.clone().upsample_nearest1d(dst).unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (a, b) in gv.iter().zip(cv.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5 * (1.0 + b.abs()),
+                "upsample1d dst={dst}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} upsample_nearest1d OK");
+}
+
+/// `upsample_nearest2d` vs the CPU backend.
+#[test]
+fn test_vulkan_upsample_nearest2d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let v: Vec<f32> = (0..128).map(|i| (i as f32) * 0.3 - 10.0).collect();
+    let g = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    let c = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    for (h, w) in [(16usize, 16usize), (4usize, 12usize), (6usize, 3usize)] {
+        let gg = g.clone().upsample_nearest2d(h, w).unwrap();
+        let cc = c.clone().upsample_nearest2d(h, w).unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (a, b) in gv.iter().zip(cv.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5 * (1.0 + b.abs()),
+                "upsample2d {h}x{w}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} upsample_nearest2d OK");
+}
+
+/// `upsample_bilinear2d` (align_corners on/off, with/without scale) vs CPU.
+#[test]
+fn test_vulkan_upsample_bilinear2d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let v: Vec<f32> = (0..128).map(|i| (i as f32) * 0.3 - 10.0).collect();
+    let g = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    let c = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 8, 8)))
+        .unwrap();
+    let cases: Vec<(String, candle_core::Tensor, candle_core::Tensor)> = vec![
+        (
+            "ac_false 16x16".into(),
+            g.clone().upsample_bilinear2d(16, 16, false).unwrap(),
+            c.clone().upsample_bilinear2d(16, 16, false).unwrap(),
+        ),
+        (
+            "ac_true 6x10".into(),
+            g.clone().upsample_bilinear2d(6, 10, true).unwrap(),
+            c.clone().upsample_bilinear2d(6, 10, true).unwrap(),
+        ),
+        (
+            "scale 2x -> 16x16".into(),
+            g.clone()
+                .upsample_bilinear2d_with_scale(2.0f64, 2.0f64, false)
+                .unwrap(),
+            c.clone()
+                .upsample_bilinear2d_with_scale(2.0f64, 2.0f64, false)
+                .unwrap(),
+        ),
+    ];
+    for (name, gg, cc) in &cases {
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4 * (1.0 + b.abs()),
+                "bilinear {name}: mismatch at {i}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} upsample_bilinear2d OK");
+}
+
+/// `conv1d` vs the CPU backend.
+#[test]
+fn test_vulkan_conv1d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let b = 2usize;
+    let c_in = 3usize;
+    let l_in = 12usize;
+    let c_out = 4usize;
+    let k = 4usize;
+    let in_v: Vec<f32> = (0..b * c_in * l_in)
+        .map(|i| (i as f32) * 0.1 - 5.0)
+        .collect();
+    let w_v: Vec<f32> = (0..c_out * c_in * k)
+        .map(|i| (i as f32) * 0.05 - 0.9)
+        .collect();
+    let cases: Vec<(usize, usize, usize)> = vec![(0, 1, 1), (2, 2, 1), (1, 2, 2)];
+    for (padding, stride, dilation) in cases {
+        {
+            let gin = candle_core::Tensor::new(in_v.as_slice(), &dev)
+                .unwrap()
+                .reshape(candle_core::Shape::from((b, c_in, l_in)))
+                .unwrap();
+            let gk = candle_core::Tensor::new(w_v.as_slice(), &dev)
+                .unwrap()
+                .reshape(candle_core::Shape::from((c_out, c_in, k)))
+                .unwrap();
+            let cin = candle_core::Tensor::new(in_v.as_slice(), &cpu)
+                .unwrap()
+                .reshape(candle_core::Shape::from((b, c_in, l_in)))
+                .unwrap();
+            let ck = candle_core::Tensor::new(w_v.as_slice(), &cpu)
+                .unwrap()
+                .reshape(candle_core::Shape::from((c_out, c_in, k)))
+                .unwrap();
+            let gg = gin.conv1d(&gk, padding, stride, dilation, 1).unwrap();
+            let cc = cin.conv1d(&ck, padding, stride, dilation, 1).unwrap();
+            let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(gv.len(), cv.len());
+            for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4 * (1.0 + b.abs()),
+                    "conv1d p={padding} s={stride} d={dilation} at {i}: gpu {a} cpu {b}"
+                );
+            }
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} conv1d OK");
+}
+
+/// `conv2d` vs the CPU backend.
+#[test]
+fn test_vulkan_conv2d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let b = 2usize;
+    let c_in = 2usize;
+    let i_h = 8usize;
+    let i_w = 10usize;
+    let c_out = 3usize;
+    let k_h = 3usize;
+    let k_w = 3usize;
+    let in_v: Vec<f32> = (0..b * c_in * i_h * i_w)
+        .map(|i| (i as f32) * 0.1 - 6.0)
+        .collect();
+    let w_v: Vec<f32> = (0..c_out * c_in * k_h * k_w)
+        .map(|i| (i as f32) * 0.05 - 0.5)
+        .collect();
+    let cases: Vec<(usize, usize, usize)> = vec![(0, 1, 1), (1, 2, 1), (0, 1, 2)];
+    for (padding, stride, dilation) in cases {
+        let gin = candle_core::Tensor::new(in_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, i_h, i_w)))
+            .unwrap();
+        let gk = candle_core::Tensor::new(w_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_out, c_in, k_h, k_w)))
+            .unwrap();
+        let cin = candle_core::Tensor::new(in_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, i_h, i_w)))
+            .unwrap();
+        let ck = candle_core::Tensor::new(w_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_out, c_in, k_h, k_w)))
+            .unwrap();
+        let gg = gin.conv2d(&gk, padding, stride, dilation, 1).unwrap();
+        let cc = cin.conv2d(&ck, padding, stride, dilation, 1).unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4 * (1.0 + b.abs()),
+                "conv2d p={padding} s={stride} d={dilation} at {i}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} conv2d OK");
+}
+
+/// `conv_transpose1d` vs the CPU backend.
+#[test]
+fn test_vulkan_conv_transpose1d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let b = 2usize;
+    let c_in = 3usize;
+    let l_in = 6usize;
+    let c_out = 4usize;
+    let k = 4usize;
+    let in_v: Vec<f32> = (0..b * c_in * l_in)
+        .map(|i| (i as f32) * 0.2 - 3.0)
+        .collect();
+    let w_v: Vec<f32> = (0..c_in * c_out * k)
+        .map(|i| (i as f32) * 0.05 - 0.9)
+        .collect();
+    let cases: Vec<(usize, usize, usize, usize)> = vec![(0, 0, 1, 1), (1, 0, 2, 1), (0, 1, 2, 2)];
+    for (padding, out_padding, stride, dilation) in cases {
+        let gin = candle_core::Tensor::new(in_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, l_in)))
+            .unwrap();
+        let gk = candle_core::Tensor::new(w_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_in, c_out, k)))
+            .unwrap();
+        let cin = candle_core::Tensor::new(in_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, l_in)))
+            .unwrap();
+        let ck = candle_core::Tensor::new(w_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_in, c_out, k)))
+            .unwrap();
+        let gg = gin
+            .conv_transpose1d(&gk, padding, out_padding, stride, dilation, 1)
+            .unwrap();
+        let cc = cin
+            .conv_transpose1d(&ck, padding, out_padding, stride, dilation, 1)
+            .unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4 * (1.0 + b.abs()),
+                "convtr1d p={padding} op={out_padding} s={stride} d={dilation} at {i}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} conv_transpose1d OK");
+}
+
+/// `conv_transpose2d` vs the CPU backend.
+#[test]
+fn test_vulkan_conv_transpose2d() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let b = 2usize;
+    let c_in = 2usize;
+    let i_h = 5usize;
+    let i_w = 6usize;
+    let c_out = 3usize;
+    let k_h = 3usize;
+    let k_w = 3usize;
+    let in_v: Vec<f32> = (0..b * c_in * i_h * i_w)
+        .map(|i| (i as f32) * 0.1 - 4.0)
+        .collect();
+    let w_v: Vec<f32> = (0..c_in * c_out * k_h * k_w)
+        .map(|i| (i as f32) * 0.05 - 0.7)
+        .collect();
+    let cases: Vec<(usize, usize, usize, usize)> = vec![(0, 0, 1, 1), (1, 0, 2, 1), (0, 1, 2, 1)];
+    for (padding, out_padding, stride, dilation) in cases {
+        let gin = candle_core::Tensor::new(in_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, i_h, i_w)))
+            .unwrap();
+        let gk = candle_core::Tensor::new(w_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_in, c_out, k_h, k_w)))
+            .unwrap();
+        let cin = candle_core::Tensor::new(in_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, i_h, i_w)))
+            .unwrap();
+        let ck = candle_core::Tensor::new(w_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_in, c_out, k_h, k_w)))
+            .unwrap();
+        let gg = gin
+            .conv_transpose2d(&gk, padding, out_padding, stride, dilation)
+            .unwrap();
+        let cc = cin
+            .conv_transpose2d(&ck, padding, out_padding, stride, dilation)
+            .unwrap();
+        let gv: Vec<f32> = gg.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let cv: Vec<f32> = cc.clone().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4 * (1.0 + b.abs()),
+                "convtr2d p={padding} op={out_padding} s={stride} d={dilation} at {i}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} conv_transpose2d OK");
+}
+
+/// Matmul for F16 (native half, F32 accumulate) vs the CPU backend.
+#[test]
+fn test_vulkan_matmul_f16() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let f: Vec<f32> = (0..32).map(|i| (i as f32) * 0.2 - 3.0).collect();
+    let g: Vec<f32> = (0..48).map(|i| (i as f32) * 0.1 - 2.0).collect();
+    let av: Vec<half::f16> = f.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let bv: Vec<half::f16> = g.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let ag = candle_core::Tensor::new(av.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((4, 8)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(av.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((4, 8)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(bv.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((8, 6)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(bv.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((8, 6)))
+        .unwrap();
+    let gres = ag.clone().matmul(&bg).unwrap();
+    let cres = ac.clone().matmul(&bc).unwrap();
+    for (x, y) in gres
+        .to_vec2::<half::f16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(cres.to_vec2::<half::f16>().unwrap().into_iter().flatten())
+    {
+        assert!(
+            (x.to_f32() - y.to_f32()).abs() < 0.05 * (1.0 + y.to_f32().abs()),
+            "matmul f16: gpu {} cpu {}",
+            x.to_f32(),
+            y.to_f32()
+        );
+    }
+    tracing::debug!("Vulkan device {gpu_id} matmul f16 OK");
+}
+
+/// Matmul for F64 (native double) vs the CPU backend.
+#[test]
+fn test_vulkan_matmul_f64() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    if !supports_f64(&dev) {
+        eprintln!("skipping: device does not support shaderFloat64");
+        return;
+    }
+    let cpu = candle_core::Device::Cpu;
+    let f: Vec<f64> = (0..32).map(|i| (i as f64) * 0.2 - 3.0).collect();
+    let g: Vec<f64> = (0..48).map(|i| (i as f64) * 0.1 - 2.0).collect();
+    let ag = candle_core::Tensor::new(f.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((4, 8)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(f.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((4, 8)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(g.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((8, 6)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(g.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((8, 6)))
+        .unwrap();
+    let gres = ag.clone().matmul(&bg).unwrap();
+    let cres = ac.clone().matmul(&bc).unwrap();
+    for (x, y) in gres
+        .to_vec2::<f64>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(cres.to_vec2::<f64>().unwrap().into_iter().flatten())
+    {
+        assert!(
+            (x - y).abs() < 1e-9 * (1.0 + y.abs()),
+            "matmul f64: gpu {x} cpu {y}"
+        );
+    }
+    tracing::debug!("Vulkan device {gpu_id} matmul f64 OK");
+}
+
+/// Matmul for BF16 (BFloat16) vs the CPU backend. The shapes are not
+///
+/// aligned to the cooperative-matrix GEMM gate (m, k, n multiples of
+///
+/// 16), so this exercises the f16-widening fallback path.
+#[test]
+fn test_vulkan_matmul_bf16() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let f: Vec<half::bf16> = (0..512)
+        .map(|i| half::bf16::from_f32((i as f32) * 0.2 - 3.0))
+        .collect();
+    let g: Vec<half::bf16> = (0..384)
+        .map(|i| half::bf16::from_f32((i as f32) * 0.1 - 2.0))
+        .collect();
+    let ag = candle_core::Tensor::new(f.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((32, 16)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(f.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((32, 16)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(g.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((16, 24)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(g.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((16, 24)))
+        .unwrap();
+    let gres = ag.clone().matmul(&bg).unwrap();
+    let cres = ac.clone().matmul(&bc).unwrap();
+    for (x, y) in gres
+        .to_vec2::<half::bf16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(cres.to_vec2::<half::bf16>().unwrap().into_iter().flatten())
+    {
+        assert!(
+            (x.to_f32() - y.to_f32()).abs() < 0.05 * (1.0 + y.to_f32().abs()),
+            "matmul bf16: gpu {} cpu {}",
+            x.to_f32(),
+            y.to_f32()
+        );
+    }
+    tracing::debug!("Vulkan device {gpu_id} matmul bf16 OK");
+}
+
+/// Matmul with m, k and n multiples of 16, the shapes the
+///
+/// cooperative-matrix GEMM kernels are gated on (the cooperative-
+///
+/// matrix load/store stride must be a multiple of the 16-element
+///
+/// tile row, and the lhs rows must not run past the end of the lhs
+///
+/// allocation): exercises the `linalg.CoopMat` kernels for F16 and
+///
+/// BF16 on capable devices (other shapes use the classic kernels,
+///
+/// covered by the plain matmul tests).
+#[test]
+fn test_vulkan_matmul_coopmat_aligned() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    // Path verification: this test exists to exercise the cooperative-matrix
+    // GEMM. When the device (or probe) does not select coopmat, the matmuls
+    // below would silently fall back to the tiled kernel and still compare
+    // equal, so skip rather than validating the wrong path.
+    let vdev = match &dev {
+        candle_core::Device::Vulkan(v) => v,
+        _ => unreachable!(),
+    };
+    if !vdev.coopmat_gemm_available(candle_core::DType::F16) {
+        eprintln!("skipping: cooperative-matrix F16 GEMM not available on this device");
+        return;
+    }
+    let cpu = candle_core::Device::Cpu;
+    // The coopmat dispatch is only selected for matmuls of at least
+    // ~0.5 GFLOP, so use a 1024^3 shape to exercise the coopmat path.
+    let m = 1024usize;
+    let k = 1024usize;
+    let n = 1024usize;
+    // Bounded values keep the products and the f16/bf16 accumulators in range.
+    let f: Vec<f32> = (0..(m * k))
+        .map(|i| ((i % 251) as f32) * 0.001 - 0.125)
+        .collect();
+    let g: Vec<f32> = (0..(k * n))
+        .map(|i| ((i % 241) as f32) * 0.001 - 0.120)
+        .collect();
+    // F16.
+    let af: Vec<half::f16> = f.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let gf: Vec<half::f16> = g.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let ag = candle_core::Tensor::new(af.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((m, k)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(af.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((m, k)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(gf.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((k, n)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(gf.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((k, n)))
+        .unwrap();
+    let gres = ag.clone().matmul(&bg).unwrap();
+    let cres = ac.clone().matmul(&bc).unwrap();
+    let gv: Vec<half::f16> = gres
+        .to_vec2::<half::f16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let cv: Vec<half::f16> = cres
+        .to_vec2::<half::f16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let bads: Vec<(usize, f32, f32)> = gv
+        .iter()
+        .zip(cv.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| (a.to_f32() - b.to_f32()).abs() >= 0.05 * (1.0 + b.to_f32().abs()))
+        .map(|(i, (a, b))| (i, a.to_f32(), b.to_f32()))
+        .collect();
+    let first: Vec<(usize, f32, f32)> = bads.iter().take(24).cloned().collect();
+    assert!(
+        bads.is_empty(),
+        "matmul f16 coopmat: {} mismatches, first: {first:?}",
+        bads.len()
+    );
+    // BF16 coopmat needs shaderBFloat16CooperativeMatrix on top of the base
+    // feature (e.g. RDNA 3.5 iGPUs lack it). Skip the BF16 leg rather than
+    // silently validating the tiled fallback.
+    if !vdev.coopmat_gemm_available(candle_core::DType::BF16) {
+        eprintln!("skipping BF16 coopmat leg: not available on this device");
+        return;
+    }
+    // BF16.
+    let ab: Vec<half::bf16> = f.iter().map(|x| half::bf16::from_f32(*x)).collect();
+    let gb: Vec<half::bf16> = g.iter().map(|x| half::bf16::from_f32(*x)).collect();
+    let ag = candle_core::Tensor::new(ab.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((m, k)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(ab.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((m, k)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(gb.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((k, n)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(gb.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((k, n)))
+        .unwrap();
+    let gres = ag.clone().matmul(&bg).unwrap();
+    let cres = ac.clone().matmul(&bc).unwrap();
+    for (x, y) in gres
+        .to_vec2::<half::bf16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(cres.to_vec2::<half::bf16>().unwrap().into_iter().flatten())
+    {
+        assert!(
+            (x.to_f32() - y.to_f32()).abs() < 0.05 * (1.0 + y.to_f32().abs()),
+            "matmul bf16 coopmat: gpu {} cpu {}",
+            x.to_f32(),
+            y.to_f32()
+        );
+    }
+    tracing::debug!("Vulkan device {gpu_id} matmul coopmat-aligned OK");
+}
+
+/// conv1d for F16 (native half, F32 accumulate) vs the CPU backend.
+#[test]
+fn test_vulkan_conv1d_f16() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    let b = 2usize;
+    let c_in = 3usize;
+    let l_in = 12usize;
+    let c_out = 4usize;
+    let k = 4usize;
+    let in_f: Vec<f32> = (0..b * c_in * l_in)
+        .map(|i| (i as f32) * 0.1 - 5.0)
+        .collect();
+    let w_f: Vec<f32> = (0..c_out * c_in * k)
+        .map(|i| (i as f32) * 0.05 - 0.9)
+        .collect();
+    let in_v: Vec<half::f16> = in_f.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let w_v: Vec<half::f16> = w_f.iter().map(|x| half::f16::from_f32(*x)).collect();
+    for (padding, stride, dilation) in [(0, 1, 1), (2, 2, 1)] {
+        let gin = candle_core::Tensor::new(in_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, l_in)))
+            .unwrap();
+        let gk = candle_core::Tensor::new(w_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_out, c_in, k)))
+            .unwrap();
+        let cin = candle_core::Tensor::new(in_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, l_in)))
+            .unwrap();
+        let ck = candle_core::Tensor::new(w_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_out, c_in, k)))
+            .unwrap();
+        let gg = gin.conv1d(&gk, padding, stride, dilation, 1).unwrap();
+        let cc = cin.conv1d(&ck, padding, stride, dilation, 1).unwrap();
+        let gv = gg
+            .clone()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<half::f16>()
+            .unwrap();
+        let cv = cc
+            .clone()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<half::f16>()
+            .unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+            assert!(
+                (a.to_f32() - b.to_f32()).abs() < 0.05 * (1.0 + b.to_f32().abs()),
+                "conv1d f16 p={padding} s={stride} at {i}: gpu {} cpu {}",
+                a.to_f32(),
+                b.to_f32()
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} conv1d f16 OK");
+}
+
+/// conv1d for F64 (native double) vs the CPU backend.
+#[test]
+fn test_vulkan_conv1d_f64() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    if !supports_f64(&dev) {
+        eprintln!("skipping: device does not support shaderFloat64");
+        return;
+    }
+    let cpu = candle_core::Device::Cpu;
+    let b = 2usize;
+    let c_in = 3usize;
+    let l_in = 12usize;
+    let c_out = 4usize;
+    let k = 4usize;
+    let in_v: Vec<f64> = (0..b * c_in * l_in)
+        .map(|i| (i as f64) * 0.1 - 5.0)
+        .collect();
+    let w_v: Vec<f64> = (0..c_out * c_in * k)
+        .map(|i| (i as f64) * 0.05 - 0.9)
+        .collect();
+    for (padding, stride, dilation) in [(0, 1, 1), (2, 2, 1)] {
+        let gin = candle_core::Tensor::new(in_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, l_in)))
+            .unwrap();
+        let gk = candle_core::Tensor::new(w_v.as_slice(), &dev)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_out, c_in, k)))
+            .unwrap();
+        let cin = candle_core::Tensor::new(in_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((b, c_in, l_in)))
+            .unwrap();
+        let ck = candle_core::Tensor::new(w_v.as_slice(), &cpu)
+            .unwrap()
+            .reshape(candle_core::Shape::from((c_out, c_in, k)))
+            .unwrap();
+        let gg = gin.conv1d(&gk, padding, stride, dilation, 1).unwrap();
+        let cc = cin.conv1d(&ck, padding, stride, dilation, 1).unwrap();
+        let gv = gg.clone().flatten_all().unwrap().to_vec1::<f64>().unwrap();
+        let cv = cc.clone().flatten_all().unwrap().to_vec1::<f64>().unwrap();
+        assert_eq!(gv.len(), cv.len());
+        for (i, (a, b)) in gv.iter().zip(cv.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-9 * (1.0 + b.abs()),
+                "conv1d f64 p={padding} s={stride} at {i}: gpu {a} cpu {b}"
+            );
+        }
+    }
+    tracing::debug!("Vulkan device {gpu_id} conv1d f64 OK");
+}
+
+#[test]
+fn test_vulkan_avg_pool2d_f16() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let f: Vec<f32> = (0..16).map(|i| (i as f32) * 0.5 - 3.0).collect();
+    let v: Vec<half::f16> = f.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let t = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 2, 4)))
+        .unwrap();
+    let out = t.avg_pool2d((2, 2)).unwrap();
+    let got: Vec<f32> = out
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<half::f16>()
+        .unwrap()
+        .into_iter()
+        .map(f32::from)
+        .collect();
+    let cpu = candle_core::Device::Cpu;
+    let tc = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 2, 4)))
+        .unwrap();
+    let exp: Vec<f32> = tc
+        .avg_pool2d((2, 2))
+        .unwrap()
+        .to_dtype(candle_core::DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    assert_eq!(got.len(), exp.len());
+    for (g, e) in got.iter().zip(exp.iter()) {
+        assert!((g - e).abs() < 0.05f32, "got {} vs exp {}", g, e);
+    }
+}
+
+#[test]
+fn test_vulkan_max_pool2d_f64() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    if !supports_f64(&dev) {
+        eprintln!("skipping: device does not support shaderFloat64");
+        return;
+    }
+    let f: Vec<f64> = (0..16).map(|i| (i as f64) * 0.5 - 3.0).collect();
+    let t = candle_core::Tensor::new(f.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 2, 4)))
+        .unwrap();
+    let out = t.max_pool2d((2, 2)).unwrap();
+    let got: Vec<f64> = out.flatten_all().unwrap().to_vec1().unwrap();
+    let cpu = candle_core::Device::Cpu;
+    let tc = candle_core::Tensor::new(f.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 2, 4)))
+        .unwrap();
+    let exp: Vec<f64> = tc
+        .max_pool2d((2, 2))
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    assert_eq!(got.len(), exp.len());
+    for (g, e) in got.iter().zip(exp.iter()) {
+        assert!((g - e).abs() < 1e-9f64, "got {} vs exp {}", g, e);
+    }
+}
+
+#[test]
+fn test_vulkan_upsample_nearest2d_f16() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let f: Vec<f32> = (0..8).map(|i| (i as f32) * 0.5 - 1.0).collect();
+    let v: Vec<half::f16> = f.iter().map(|x| half::f16::from_f32(*x)).collect();
+    let t = candle_core::Tensor::new(v.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 2, 2)))
+        .unwrap();
+    let out = t.upsample_nearest2d(4, 4).unwrap();
+    let got: Vec<f32> = out
+        .to_dtype(candle_core::DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    let cpu = candle_core::Device::Cpu;
+    let tc = candle_core::Tensor::new(v.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((1, 2, 2, 2)))
+        .unwrap();
+    let exp: Vec<f32> = tc
+        .upsample_nearest2d(4, 4)
+        .unwrap()
+        .to_dtype(candle_core::DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    assert_eq!(got.len(), exp.len());
+    for (g, e) in got.iter().zip(exp.iter()) {
+        assert!((g - e).abs() < 0.05f32, "got {} vs exp {}", g, e);
+    }
+}
+
+#[test]
+fn test_vulkan_rms_norm() {
+    use candle_core::backend::BackendDevice;
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let n_rows = 5usize;
+    let n = 64usize;
+    let eps: f64 = 1e-6;
+    let x_vals: Vec<f32> = (0..n_rows * n)
+        .map(|i| ((i % 7) as f32) * 0.3 - 1.0)
+        .collect();
+    let alpha_vals: Vec<f32> = (0..n).map(|i| 1.0 + ((i % 5) as f32) * 0.2).collect();
+    // CPU reference
+    let mut ref_t = vec![0.0f32; n_rows * n];
+    for i in 0..n_rows {
+        let base = i * n;
+        let sum2: f32 = (0..n).map(|j| x_vals[base + j] * x_vals[base + j]).sum();
+        let m = (sum2 / n as f32 + eps as f32).sqrt();
+        for j in 0..n {
+            ref_t[base + j] = x_vals[base + j] / m * alpha_vals[j];
+        }
+    }
+    for dtype in [
+        candle_core::DType::F32,
+        candle_core::DType::F16,
+        candle_core::DType::BF16,
+    ] {
+        let shape = (n_rows, n);
+        let in_storage = match dtype {
+            candle_core::DType::F32 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F32(x_vals.clone()))
+                .unwrap(),
+            candle_core::DType::BF16 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::BF16(
+                    x_vals.iter().map(|v| half::bf16::from_f32(*v)).collect(),
+                ))
+                .unwrap(),
+            _ => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F16(
+                    x_vals.iter().map(|v| half::f16::from_f32(*v)).collect(),
+                ))
+                .unwrap(),
+        };
+        let alpha_storage = match dtype {
+            candle_core::DType::F32 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F32(alpha_vals.clone()))
+                .unwrap(),
+            candle_core::DType::BF16 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::BF16(
+                    alpha_vals
+                        .iter()
+                        .map(|v| half::bf16::from_f32(*v))
+                        .collect(),
+                ))
+                .unwrap(),
+            _ => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F16(
+                    alpha_vals.iter().map(|v| half::f16::from_f32(*v)).collect(),
+                ))
+                .unwrap(),
+        };
+        let in_l = candle_core::Layout::contiguous(shape);
+        let alpha_l = candle_core::Layout::contiguous(n);
+        let out = in_storage
+            .rms_norm(&in_l, &alpha_storage, &alpha_l, eps)
+            .unwrap();
+        assert_eq!(out.dtype(), dtype, "rms_norm output dtype mismatch");
+        let out_cpu = out.to_cpu_storage().unwrap();
+        let out_f32: Vec<f32> = match out_cpu {
+            candle_core::CpuStorage::F32(v) => v,
+            candle_core::CpuStorage::F16(v) => v.iter().map(|v| v.to_f32()).collect(),
+            candle_core::CpuStorage::BF16(v) => v.iter().map(|v| v.to_f32()).collect(),
+            _ => panic!("unexpected out dtype"),
+        };
+        assert_eq!(out_f32.len(), ref_t.len(), "rms_norm length mismatch");
+        let max_err = out_f32
+            .iter()
+            .zip(ref_t.iter())
+            .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+            .fold(0.0f32, f32::max);
+        let tol = if dtype == candle_core::DType::BF16 {
+            1e-2
+        } else {
+            2e-3
+        };
+        assert!(
+            max_err <= tol,
+            "{dtype:?}: rms_norm max_err {max_err} exceeds {tol}"
+        );
+    }
+    tracing::debug!("Vulkan rms_norm OK for F32 + F16 + BF16");
+}
+
+/// LayerNorm (fused mean/variance reduction + normalize) vs the CPU reference,
+/// with a row longer than the workgroup so each thread folds multiple columns.
+#[test]
+fn test_vulkan_layer_norm() {
+    use candle_core::backend::BackendDevice;
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let n_rows = 3usize;
+    let n = 512usize;
+    let eps = 1e-5f64;
+    let x: Vec<f32> = (0..n_rows * n).map(|i| (i as f32) * 0.01 - 2.0).collect();
+    let alpha: Vec<f32> = (0..n).map(|i| (i as f32) * 0.001 + 0.5).collect();
+    let beta: Vec<f32> = (0..n).map(|i| (i as f32) * 0.002 - 0.1).collect();
+    let mut ref_t = vec![0.0f32; n_rows * n];
+    for i in 0..n_rows {
+        let base = i * n;
+        let sum: f64 = (0..n).map(|j| x[base + j] as f64).sum();
+        let sum2: f64 = (0..n).map(|j| (x[base + j] as f64).powi(2)).sum();
+        let mean = sum / n as f64;
+        let var = sum2 / n as f64 - mean * mean;
+        let inv_std = 1.0 / (var + eps).sqrt();
+        for j in 0..n {
+            ref_t[base + j] =
+                ((x[base + j] as f64 - mean) * inv_std * alpha[j] as f64 + beta[j] as f64) as f32;
+        }
+    }
+    let in_storage = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(x))
+        .unwrap();
+    let alpha_storage = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(alpha))
+        .unwrap();
+    let beta_storage = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(beta))
+        .unwrap();
+    let in_l = candle_core::Layout::contiguous((n_rows, n));
+    let p_l = candle_core::Layout::contiguous(n);
+    let out = in_storage
+        .layer_norm(&in_l, &alpha_storage, &p_l, &beta_storage, &p_l, eps)
+        .unwrap();
+    let out_f32 = match out.to_cpu_storage().unwrap() {
+        candle_core::CpuStorage::F32(v) => v,
+        _ => panic!("unexpected out dtype"),
+    };
+    let max_err = out_f32
+        .iter()
+        .zip(ref_t.iter())
+        .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+        .fold(0.0f32, f32::max);
+    assert!(max_err <= 2e-3, "layer_norm max_err {max_err} exceeds 2e-3");
+    tracing::debug!("Vulkan layer_norm OK (max_err {max_err})");
+}
+
+#[test]
+fn test_vulkan_softmax_last_dim() {
+    use candle_core::backend::BackendDevice;
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let n_rows = 4usize;
+    let n = 32usize;
+    let x_vals: Vec<f32> = (0..n_rows * n)
+        .map(|i| ((i % 11) as f32) * 0.4 - 2.0)
+        .collect();
+    // CPU reference (numerically-stable softmax per row)
+    let mut ref_t = vec![0.0f32; n_rows * n];
+    for i in 0..n_rows {
+        let base = i * n;
+        let mx = (0..n)
+            .map(|j| x_vals[base + j])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = (0..n).map(|j| (x_vals[base + j] - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for j in 0..n {
+            ref_t[base + j] = exps[j] / sum;
+        }
+    }
+    for dtype in [
+        candle_core::DType::F32,
+        candle_core::DType::F16,
+        candle_core::DType::BF16,
+    ] {
+        let shape = (n_rows, n);
+        let in_storage = match dtype {
+            candle_core::DType::F32 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F32(x_vals.clone()))
+                .unwrap(),
+            candle_core::DType::BF16 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::BF16(
+                    x_vals.iter().map(|v| half::bf16::from_f32(*v)).collect(),
+                ))
+                .unwrap(),
+            _ => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F16(
+                    x_vals.iter().map(|v| half::f16::from_f32(*v)).collect(),
+                ))
+                .unwrap(),
+        };
+        let in_l = candle_core::Layout::contiguous(shape);
+        let out = in_storage.softmax_last_dim(&in_l).unwrap();
+        assert_eq!(out.dtype(), dtype, "softmax output dtype mismatch");
+        let out_cpu = out.to_cpu_storage().unwrap();
+        let out_f32: Vec<f32> = match out_cpu {
+            candle_core::CpuStorage::F32(v) => v,
+            candle_core::CpuStorage::F16(v) => v.iter().map(|v| v.to_f32()).collect(),
+            candle_core::CpuStorage::BF16(v) => v.iter().map(|v| v.to_f32()).collect(),
+            _ => panic!("unexpected out dtype"),
+        };
+        assert_eq!(out_f32.len(), ref_t.len(), "softmax length mismatch");
+        let max_err = out_f32
+            .iter()
+            .zip(ref_t.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // bf16 has an 8-bit mantissa, so its output values are quantized to
+        // ~0.4% before comparison; use a looser tolerance for it.
+        let (tol, sum_tol) = if dtype == candle_core::DType::BF16 {
+            (1e-2, 1e-2)
+        } else {
+            (2e-3, 1e-3)
+        };
+        assert!(
+            max_err <= tol,
+            "{dtype:?}: softmax max_err {max_err} exceeds {tol}"
+        );
+        // each row must sum to 1
+        for i in 0..n_rows {
+            let row_sum: f32 = (i * n..(i + 1) * n).map(|k| out_f32[k]).sum();
+            assert!(
+                (row_sum - 1.0).abs() <= sum_tol,
+                "{dtype:?}: softmax row {i} sum {row_sum} != 1"
+            );
+        }
+    }
+    tracing::debug!("Vulkan softmax_last_dim OK for F32 + F16 + BF16");
+}
+
+/// Softmax with a row longer than the 256-thread workgroup: each thread walks a
+/// strided slice of the row, so the parallel reduction spans multiple elements
+/// per thread.
+#[test]
+fn test_vulkan_softmax_wide_row() {
+    use candle_core::backend::BackendDevice;
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let n_rows = 3usize;
+    let n = 1024usize;
+    let x_vals: Vec<f32> = (0..n_rows * n)
+        .map(|i| ((i % 37) as f32) * 0.13 - 2.0)
+        .collect();
+    let mut ref_t = vec![0.0f32; n_rows * n];
+    for i in 0..n_rows {
+        let base = i * n;
+        let mx = (0..n)
+            .map(|j| x_vals[base + j])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = (0..n).map(|j| (x_vals[base + j] - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for j in 0..n {
+            ref_t[base + j] = exps[j] / sum;
+        }
+    }
+    let in_storage = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(x_vals))
+        .unwrap();
+    let in_l = candle_core::Layout::contiguous((n_rows, n));
+    let out = in_storage.softmax_last_dim(&in_l).unwrap();
+    let out_f32 = match out.to_cpu_storage().unwrap() {
+        candle_core::CpuStorage::F32(v) => v,
+        _ => panic!("unexpected out dtype"),
+    };
+    let max_err = out_f32
+        .iter()
+        .zip(ref_t.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= 2e-3,
+        "softmax wide-row max_err {max_err} exceeds 2e-3"
+    );
+    tracing::debug!("Vulkan softmax wide row (n={n}) OK (max_err {max_err})");
+}
+
+#[test]
+fn test_vulkan_rotary_emb() {
+    use candle_core::backend::BackendDevice;
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let (b, h, t, d) = (1usize, 2usize, 4usize, 16usize);
+    let half_d = d / 2;
+    let src_vals: Vec<f32> = (0..b * h * t * d)
+        .map(|i| ((i % 9) as f32) * 0.25 - 1.0)
+        .collect();
+    let cos_vals: Vec<f32> = (0..t * half_d).map(|i| f32::cos(i as f32 * 0.3)).collect();
+    let sin_vals: Vec<f32> = (0..t * half_d).map(|i| f32::sin(i as f32 * 0.3)).collect();
+    // CPU reference (candle contiguous, non-interleaved, 2D cos/sin)
+    let mut ref_t = vec![0.0f32; b * h * t * d];
+    for bh_i in 0..b * h {
+        for i_t in 0..t {
+            for i_d in 0..half_d {
+                let i1 = bh_i * t * d + i_t * d + i_d;
+                let i2 = i1 + half_d;
+                let i_cs = i_t * half_d + i_d;
+                let s1 = src_vals[i1];
+                let s2 = src_vals[i2];
+                let c = cos_vals[i_cs];
+                let s = sin_vals[i_cs];
+                ref_t[i1] = s1 * c - s2 * s;
+                ref_t[i2] = s1 * s + s2 * c;
+            }
+        }
+    }
+    for dtype in [candle_core::DType::F32, candle_core::DType::F16] {
+        let to_storage = |vals: &Vec<f32>| match dtype {
+            candle_core::DType::F32 => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F32(vals.clone()))
+                .unwrap(),
+            _ => device
+                .storage_from_cpu_storage(&candle_core::CpuStorage::F16(
+                    vals.iter().map(|v| half::f16::from_f32(*v)).collect(),
+                ))
+                .unwrap(),
+        };
+        let src = to_storage(&src_vals);
+        let cos_s = to_storage(&cos_vals);
+        let sin_s = to_storage(&sin_vals);
+        let src_l = candle_core::Layout::contiguous((b, h, t, d));
+        let cos_l = candle_core::Layout::contiguous((t, half_d));
+        let out = src.rope(&src_l, &cos_s, &cos_l, &sin_s, &cos_l).unwrap();
+        assert_eq!(out.dtype(), dtype, "rope output dtype mismatch");
+        let out_cpu = out.to_cpu_storage().unwrap();
+        let out_f32: Vec<f32> = match out_cpu {
+            candle_core::CpuStorage::F32(v) => v,
+            candle_core::CpuStorage::F16(v) => v.iter().map(|v| v.to_f32()).collect(),
+            _ => panic!("unexpected out dtype"),
+        };
+        assert_eq!(out_f32.len(), ref_t.len(), "rope length mismatch");
+        let max_err = out_f32
+            .iter()
+            .zip(ref_t.iter())
+            .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 2e-3,
+            "{dtype:?}: rope max_err {max_err} exceeds 2e-3"
+        );
+    }
+    tracing::debug!("Vulkan rotary_emb OK for F32 + F16");
+}
+
+/// Fused add + RMSNorm: `residual = x + h`, `norm = RMSNorm(residual) * alpha`.
+#[test]
+fn test_vulkan_fused_add_rms_norm() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let dev = candle_core::Device::Vulkan(device);
+    let n_rows = 5usize;
+    let n = 129usize; // not a multiple of the thread count
+    let eps = 1e-5f32;
+    fn prng(i: usize) -> f32 {
+        let x =
+            (i as u64).wrapping_mul(2654435761u64).wrapping_shr(11) as f32 / (1u64 << 21) as f32;
+        x * 2.0 - 1.0
+    }
+    let x_data: Vec<f32> = (0..n_rows * n).map(|i| prng(i + 1)).collect();
+    let h_data: Vec<f32> = (0..n_rows * n).map(|i| prng(i + 5000)).collect();
+    let alpha_data: Vec<f32> = (0..n).map(|i| prng(i + 9000)).collect();
+    let x = candle_core::Tensor::from_vec(x_data.clone(), (n_rows, n), &dev).unwrap();
+    let h = candle_core::Tensor::from_vec(h_data.clone(), (n_rows, n), &dev).unwrap();
+    let alpha = candle_core::Tensor::from_vec(alpha_data.clone(), (n,), &dev).unwrap();
+    let (residual, norm) = x.fused_add_rms_norm(&h, &alpha, eps).unwrap();
+    let residual_cpu = residual
+        .to_device(&candle_core::Device::Cpu)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let norm_cpu = norm
+        .to_device(&candle_core::Device::Cpu)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    // Reference: residual = x + h; norm = residual / m * alpha.
+    let mut ref_residual = vec![0.0f32; n_rows * n];
+    let mut ref_norm = vec![0.0f32; n_rows * n];
+    for i in 0..n_rows {
+        let sum2: f64 = (0..n)
+            .map(|j| {
+                let a = (x_data[i * n + j] + h_data[i * n + j]) as f64;
+                ref_residual[i * n + j] = a as f32;
+                a * a
+            })
+            .sum();
+        let m = (sum2 / n as f64 + eps as f64).sqrt();
+        for j in 0..n {
+            ref_norm[i * n + j] =
+                (ref_residual[i * n + j] as f64 / m * alpha_data[j] as f64) as f32;
+        }
+    }
+    let res_err = residual_cpu
+        .iter()
+        .flatten()
+        .zip(ref_residual.iter())
+        .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+        .fold(0.0f32, f32::max);
+    let norm_err = norm_cpu
+        .iter()
+        .flatten()
+        .zip(ref_norm.iter())
+        .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        res_err <= 2e-3,
+        "fused_add_rms_norm residual max err {res_err} exceeds 2e-3"
+    );
+    assert!(
+        norm_err <= 2e-3,
+        "fused_add_rms_norm norm max err {norm_err} exceeds 2e-3"
+    );
+    tracing::debug!(
+        "Vulkan fused add + rmsnorm matches the reference (residual {res_err}, norm {norm_err})"
+    );
+}
+
+/// 16x16 f16 matmul (single tile, single K slab): the smallest shape
+///
+/// that reaches the cooperative-matrix GEMM path (or its probe-driven
+///
+/// fallback to the classic kernel).
+#[test]
+fn test_vulkan_matmul_f16_coopmat() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    // Path verification: only meaningful when the cooperative-matrix kernel
+    // is actually selected (16-multiple dims); otherwise the tiled fallback
+    // would pass here and mask a coopmat regression.
+    let vdev = match &dev {
+        candle_core::Device::Vulkan(v) => v,
+        _ => unreachable!(),
+    };
+    if !vdev.coopmat_gemm_available(candle_core::DType::F16) {
+        eprintln!("skipping: cooperative-matrix F16 GEMM not available on this device");
+        return;
+    }
+    let cpu = candle_core::Device::Cpu;
+    // Large enough to select the cooperative-matrix dispatch (see the
+    // ~0.5 GFLOP threshold in the Vulkan matmul path).
+    let m = 1024usize;
+    let k = 1024usize;
+    let n = 1024usize;
+    let f: Vec<half::f16> = (0..(m * k))
+        .map(|i| half::f16::from_f32(((i % 251) as f32) * 0.001 - 0.125))
+        .collect();
+    let g: Vec<half::f16> = (0..(k * n))
+        .map(|i| half::f16::from_f32(((i % 241) as f32) * 0.001 - 0.120))
+        .collect();
+    let ag = candle_core::Tensor::new(f.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((m, k)))
+        .unwrap();
+    let ac = candle_core::Tensor::new(f.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((m, k)))
+        .unwrap();
+    let bg = candle_core::Tensor::new(g.as_slice(), &dev)
+        .unwrap()
+        .reshape(candle_core::Shape::from((k, n)))
+        .unwrap();
+    let bc = candle_core::Tensor::new(g.as_slice(), &cpu)
+        .unwrap()
+        .reshape(candle_core::Shape::from((k, n)))
+        .unwrap();
+    let gres = ag.clone().matmul(&bg).unwrap();
+    let cres = ac.clone().matmul(&bc).unwrap();
+    let gv: Vec<half::f16> = gres
+        .to_vec2::<half::f16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let cv: Vec<half::f16> = cres
+        .to_vec2::<half::f16>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let bads: Vec<(usize, f32, f32)> = gv
+        .iter()
+        .zip(cv.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| (a.to_f32() - b.to_f32()).abs() >= 0.05 * (1.0 + b.to_f32().abs()))
+        .map(|(i, (a, b))| (i, a.to_f32(), b.to_f32()))
+        .collect();
+    let first: Vec<(usize, f32, f32)> = bads.iter().take(5).cloned().collect();
+    assert!(
+        bads.is_empty(),
+        "16x16 f16 matmul: {} mismatches, first: {first:?}",
+        bads.len()
+    );
+}
+
+/// One affine case: builds the f32 data, the CPU f32 reference
+///
+/// (`lhs @ rhs + bias`), and the GPU f16/bf16 results.
+fn affine_case(
+    dev: &candle_core::Device,
+    cpu: &candle_core::Device,
+    m: usize,
+    n: usize,
+    k: usize,
+    batch: usize,
+    transposed: bool,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    use candle_core::Tensor;
+    let lhs: Vec<f32> = (0..batch * m * k)
+        .map(|i| ((i % 7) as f32) * 0.1 - 0.5)
+        .collect();
+    let rhs: Vec<f32> = (0..batch * k * n)
+        .map(|i| ((i % 5) as f32) * 0.1 - 0.3)
+        .collect();
+    let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 1.0).collect();
+    // CPU reference in f32.
+    let lc = if batch == 1 {
+        Tensor::new(lhs.as_slice(), cpu)
+            .unwrap()
+            .reshape((m, k))
+            .unwrap()
+    } else {
+        Tensor::new(lhs.as_slice(), cpu)
+            .unwrap()
+            .reshape((batch, m, k))
+            .unwrap()
+    };
+    // The CPU reference must use the same matrix the GPU sees: the
+    // transposed cases build the rhs as a (.., n, k) storage viewed as
+    // (.., k, n), so mirror that construction here.
+    let rc = if batch == 1 {
+        if transposed {
+            Tensor::new(rhs.as_slice(), cpu)
+                .unwrap()
+                .reshape((n, k))
+                .unwrap()
+                .t()
+                .unwrap()
+        } else {
+            Tensor::new(rhs.as_slice(), cpu)
+                .unwrap()
+                .reshape((k, n))
+                .unwrap()
+        }
+    } else if transposed {
+        Tensor::new(rhs.as_slice(), cpu)
+            .unwrap()
+            .reshape((batch, n, k))
+            .unwrap()
+            .t()
+            .unwrap()
+    } else {
+        Tensor::new(rhs.as_slice(), cpu)
+            .unwrap()
+            .reshape((batch, k, n))
+            .unwrap()
+    };
+    let bc = Tensor::new(bias.as_slice(), cpu).unwrap();
+    let ref_out = lc.matmul(&rc).unwrap().broadcast_add(&bc).unwrap();
+    let ref_v: Vec<f32> = match ref_out.dims().len() {
+        2 => ref_out
+            .to_vec2::<f32>()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => ref_out
+            .to_vec3::<f32>()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect(),
+    };
+    // GPU in f16 and bf16.
+    let run = |dt: candle_core::DType| -> Vec<f32> {
+        let conv = |v: &Vec<f32>| match dt {
+            candle_core::DType::F16 => Tensor::new(
+                v.iter()
+                    .map(|x| half::f16::from_f32(*x))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                dev,
+            )
+            .unwrap(),
+            _ => Tensor::new(
+                v.iter()
+                    .map(|x| half::bf16::from_f32(*x))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                dev,
+            )
+            .unwrap(),
+        };
+        let lg = if batch == 1 {
+            conv(&lhs).reshape((m, k)).unwrap()
+        } else {
+            conv(&lhs).reshape((batch, m, k)).unwrap()
+        };
+        let rg = match (batch == 1, transposed) {
+            (true, false) => conv(&rhs).reshape((k, n)).unwrap(),
+            (true, true) => conv(&rhs).reshape((n, k)).unwrap().t().unwrap(),
+            (false, false) => conv(&rhs).reshape((batch, k, n)).unwrap(),
+            (false, true) => conv(&rhs).reshape((batch, n, k)).unwrap().t().unwrap(),
+        };
+        let bg = conv(&bias);
+        let out = lg.affine_matmul(&rg, &bg).unwrap();
+        match dt {
+            candle_core::DType::F16 => {
+                let v: Vec<half::f16> = match out.dims().len() {
+                    2 => out
+                        .to_vec2::<half::f16>()
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    _ => out
+                        .to_vec3::<half::f16>()
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .collect(),
+                };
+                v.into_iter().map(|x| x.to_f32()).collect()
+            }
+            _ => {
+                let v: Vec<half::bf16> = match out.dims().len() {
+                    2 => out
+                        .to_vec2::<half::bf16>()
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    _ => out
+                        .to_vec3::<half::bf16>()
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .collect(),
+                };
+                v.into_iter().map(|x| x.to_f32()).collect()
+            }
+        }
+    };
+    let f16_v = run(candle_core::DType::F16);
+    let bf16_v = run(candle_core::DType::BF16);
+    (f16_v, bf16_v, ref_v)
+}
+
+#[test]
+fn test_vulkan_affine_matmul() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    // (m, n, k, batch, rhs-transposed)
+    let cases: Vec<(usize, usize, usize, usize, bool)> = vec![
+        (16, 8, 16, 1, true),
+        (16, 8, 16, 2, true),
+        (16, 16, 32, 2, true),
+        (17, 16, 32, 1, true),
+        (17, 16, 32, 2, true),
+    ];
+    for (m, n, k, batch, transposed) in cases.iter().copied() {
+        let (f16_v, bf16_v, ref_v) = affine_case(&dev, &cpu, m, n, k, batch, transposed);
+        let label = format!("m={} n={} k={} b={} rt={}", m, n, k, batch, transposed);
+        let f16_bad: Vec<(usize, f32, f32)> = f16_v
+            .iter()
+            .zip(ref_v.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| (*a - *b).abs() >= 0.05 * (1.0 + b.abs()))
+            .map(|(i, (a, b))| (i, *a, *b))
+            .collect();
+        assert!(
+            f16_bad.is_empty(),
+            "f16 affine_matmul {label}: {} mismatches, first: {f16_bad:?}",
+            f16_bad.len()
+        );
+        let bf16_bad: Vec<(usize, f32, f32)> = bf16_v
+            .iter()
+            .zip(ref_v.iter())
+            .enumerate()
+            .filter(|(_, (a, b))| (*a - *b).abs() >= 0.1 + 0.05 * b.abs())
+            .map(|(i, (a, b))| (i, *a, *b))
+            .collect();
+        assert!(
+            bf16_bad.is_empty(),
+            "bf16 affine_matmul {label}: {} mismatches, first: {bf16_bad:?}",
+            bf16_bad.len()
+        );
+    }
+}
+
+#[test]
+fn test_vulkan_argsort() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    // 3 rows x 64 cols, with duplicates (ties) to exercise the stable
+    // (value, index) ordering that must match the CPU reference.
+    let cols = 64usize;
+    let rows = 3usize;
+    let vals: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let x = ((i % cols) as f32) * 0.37 - 5.0;
+            (x * 3.0).round() / 3.0
+        })
+        .collect();
+    let vg = candle_core::Tensor::new(vals.as_slice(), &dev)
+        .unwrap()
+        .reshape((rows, cols))
+        .unwrap();
+    let vc = candle_core::Tensor::new(vals.as_slice(), &cpu)
+        .unwrap()
+        .reshape((rows, cols))
+        .unwrap();
+    for asc in [true, false] {
+        let gidx = vg.arg_sort_last_dim(asc).unwrap();
+        let cidx = vc.arg_sort_last_dim(asc).unwrap();
+        let g: Vec<u32> = gidx
+            .to_vec2::<u32>()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        let c: Vec<u32> = cidx
+            .to_vec2::<u32>()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(g, c, "argsort asc={asc} indices differ from CPU");
+    }
+}
+
+/// Direct storage-method coverage for the fused norm kernels
+/// (`fused_add_rms_norm`, `fused_post_norm_add`); the Tensor-level fused
+/// methods are wired to these in a later PR.
+#[test]
+fn test_vulkan_fused_rms_norm_kernels() {
+    (*INIT);
+    let Some(dev) = device() else { return };
+    let vd = dev.as_vulkan_device().unwrap();
+    let n_rows = 5usize;
+    let n = 129usize;
+    let eps = 1e-5f64;
+    let x: Vec<f32> = (0..n_rows * n)
+        .map(|i| ((i % 7) as f32) * 0.3 - 1.0)
+        .collect();
+    let h: Vec<f32> = (0..n_rows * n)
+        .map(|i| ((i % 5) as f32) * 0.2 - 0.4)
+        .collect();
+    let alpha: Vec<f32> = (0..n).map(|i| 1.0 + ((i % 3) as f32) * 0.1).collect();
+    let x_s = vd
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(x.clone()))
+        .unwrap();
+    let h_s = vd
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(h.clone()))
+        .unwrap();
+    let a_s = vd
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(alpha.clone()))
+        .unwrap();
+    let x_l = candle_core::Layout::contiguous((n_rows, n));
+    let a_l = candle_core::Layout::contiguous(n);
+    let as_f32 = |s: &candle_core::VulkanStorage| match s.to_cpu_storage().unwrap() {
+        candle_core::CpuStorage::F32(v) => v,
+        _ => panic!("expected F32"),
+    };
+    // residual = x + h; norm = RMSNorm(residual) * alpha
+    let (residual, norm) = x_s
+        .fused_add_rms_norm(&x_l, &h_s, &x_l, &a_s, &a_l, eps)
+        .unwrap();
+    let got_res = as_f32(&residual);
+    let got_norm = as_f32(&norm);
+    for i in 0..n_rows {
+        let row = i * n;
+        let mut sum2 = 0f64;
+        for j in 0..n {
+            let r = (x[row + j] + h[row + j]) as f64;
+            sum2 += r * r;
+            assert!((got_res[row + j] as f64 - r).abs() < 1e-4);
+        }
+        let m = (sum2 / n as f64 + eps).sqrt();
+        for j in 0..n {
+            let expected = got_res[row + j] as f64 / m * alpha[j] as f64;
+            assert!(
+                (got_norm[row + j] as f64 - expected).abs() < 2e-3 * (expected.abs() + 1.0),
+                "fused_add_rms_norm row {i} col {j}: got {}, expected {expected}",
+                got_norm[row + j]
+            );
+        }
+    }
+    // out = x + RMSNorm(h) * alpha
+    let out = x_s
+        .fused_post_norm_add(&x_l, &h_s, &x_l, &a_s, &a_l, eps)
+        .unwrap();
+    let got_out = as_f32(&out);
+    for i in 0..n_rows {
+        let row = i * n;
+        let mut sum2 = 0f64;
+        for j in 0..n {
+            let v = h[row + j] as f64;
+            sum2 += v * v;
+        }
+        let m = (sum2 / n as f64 + eps).sqrt();
+        for j in 0..n {
+            let expected = x[row + j] as f64 + h[row + j] as f64 / m * alpha[j] as f64;
+            assert!(
+                (got_out[row + j] as f64 - expected).abs() < 2e-3 * (expected.abs() + 1.0),
+                "fused_post_norm_add row {i} col {j}: got {}, expected {expected}",
+                got_out[row + j]
+            );
+        }
     }
 }
