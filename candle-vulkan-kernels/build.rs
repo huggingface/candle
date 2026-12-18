@@ -33,10 +33,35 @@ fn main() {
             .file_stem()
             .expect("slang shader without file stem")
             .to_string_lossy();
+        if FP8_SHADERS.iter().any(|s| *s == &*name) {
+            let fp8_out = Path::new(&out_dir).join(format!("{name}.spv"));
+            let fp8_flags: Vec<&str> = vec!["-capability", "spirv_1_6"];
+            compile_slang(&path, &fp8_out, None, &[], &fp8_flags);
+            println!("cargo:rerun-if-changed={}", path.display());
+            continue;
+        }
         if WG_SHADERS.iter().any(|s| *s == &*name) {
             let wg_out = Path::new(&out_dir).join(format!("{name}.spv"));
             let wg_flags: Vec<&str> = vec!["-capability", "spirv_1_6"];
             compile_slang(&path, &wg_out, None, &[], &wg_flags);
+            println!("cargo:rerun-if-changed={}", path.display());
+            continue;
+        }
+        if BLOCK_LOAD_SHADERS.iter().any(|s| *s == &*name) {
+            let block_out = Path::new(&out_dir).join(format!("{name}.spv"));
+            let block_flags: Vec<&str> = vec![
+                "-capability",
+                "spirv_1_6",
+                "-capability",
+                "spvCooperativeMatrixConversionsNV",
+                "-capability",
+                "spvCooperativeMatrixTensorAddressingNV",
+                "-capability",
+                "spvTensorAddressingNV",
+                "-capability",
+                "spvCooperativeMatrixBlockLoadsNV",
+            ];
+            compile_slang(&path, &block_out, None, &[], &block_flags);
             println!("cargo:rerun-if-changed={}", path.display());
             continue;
         }
@@ -200,6 +225,25 @@ const WG_SHADERS: &[&str] = &[
     "gemm_coopmat_wg_bf16",
     "affine_coopmat_wg_f16",
     "affine_coopmat_wg_bf16",
+];
+
+/// FP8 cooperative-matrix shaders. They need SPIR-V 1.6 and the
+/// `FloatE4M3` type; Slang emits the FP8 and cooperative-matrix
+/// capabilities from the shader itself.
+const FP8_SHADERS: &[&str] = &["gemm_fp8_coopmat"];
+
+/// Shaders that require `VK_NV_cooperative_matrix2` block loads (decode
+/// functions) in addition to tensor addressing and conversions. They are
+/// compiled once with the full capability set and are selected at runtime
+/// only on devices that support the required features.
+const BLOCK_LOAD_SHADERS: &[&str] = &[
+    "gemm_q4_0_coopmat",
+    "gemm_q4_1_coopmat",
+    "gemm_q5_0_coopmat",
+    "gemm_q8_0_coopmat",
+    "gemm_q4k_coopmat",
+    "gemm_q5k_coopmat",
+    "gemm_q6k_coopmat",
 ];
 
 /// Shaders that get the native-`FloatE4M3` variant (see the loop above):

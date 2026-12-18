@@ -20,14 +20,29 @@ register-conversion variants and fused bias epilogues), `argsort`, the
 fused norms (`rms_norm`, `layer_norm`, `add_rms_norm`,
 `post_rms_norm_add`), `sigmoid`, `softmax`, rotary embeddings (`rope`,
 `rope` batched/THD entries, `rotary_emb_int`), and `quantize_lhs_i8`.
-Quantized/FP8 kernels and fused model paths are added in later PRs.
+
+V3 adds the quantized op family: dequantization for all supported GGML
+dtypes (`dequant_f32/f16/bf16`, `dequant_q4_0/q4_1/q5_0/q5_1/q8_0/q8_1`,
+`dequant_q2k/q3k/q4k/q5k/q6k/q8k`, with shared `common_dequant` and
+`dequant_helpers`), fused quantized GEMV/GEMM (`fused_q4_0_gemm*`,
+`fused_q4k_gemm*`, `fused_q5_0_gemm`, `fused_q5_1_gemm`,
+`fused_q5k_gemm*`, `fused_q6k_gemm*`, `fused_q8_0_gemm`, `fused_q8_1_gemm`,
+`fused_q8k_gemm*`), fused routed-MoE GEMM (`fused_q{2k,3k,4k,6k}_moe_gemm`,
+`fused_q8_0_moe_gemm`), the DP4A Q8_0 decode kernel and probe
+(`fused_q8_0_gemm_dp4a`, `dp4a_probe`), FP8 (`gemm_fp8_coopmat`), and
+cooperative-matrix block-load prefill GEMM for Q4_0/Q4_1/Q5_0/Q8_0 and
+Q4_K/Q5_K/Q6_K (`gemm_q*_coopmat`) with arbitrary-`m` padding/truncation.
+Model fast paths (decode attention, KV-row copy, fused model dispatch) are
+added in a later PR.
 
 The cooperative-matrix and workgroup-scope GEMM/affine shaders are compiled
 with the SPIR-V 1.4/1.6 cooperative-matrix capabilities (`COOPMAT_SHADERS`,
-`WG_SHADERS`, `COOPMAT_CONVERT_SHADERS` in `build.rs`); `rms_norm` uses
-`-fp-mode precise`; `conv_bf16` gets a native-`BFloat16` variant. Their
-runtime selection is feature- and probe-gated in `candle-core`'s Vulkan
-device.
+`WG_SHADERS`, `COOPMAT_CONVERT_SHADERS` in `build.rs`); the FP8 GEMM uses
+SPIR-V 1.6 (`FP8_SHADERS`), and the block-load quantized prefill shaders use
+the cooperative-matrix2 block-load capabilities (`BLOCK_LOAD_SHADERS`).
+`rms_norm` uses `-fp-mode precise`; `conv_bf16` gets a native-`BFloat16`
+variant. Their runtime selection is feature- and probe-gated in
+`candle-core`'s Vulkan device.
 
 ## Shader modules
 
@@ -43,7 +58,8 @@ shared code in with `import`:
 - `common_*.slang`: the shared push-constant `Params` layouts for each kernel
   family (`common_affine`, `common_argsort`, `common_binary`, `common_cmp`,
   `common_const_fill_bytes`, `common_const_set`, `common_conv`,
-  `common_copy2d`, `common_gather_idx`, `common_gemm`, `common_index_add`,
+  `common_copy2d`, `common_dequant`, `common_fused_gemm`, `common_gather_idx`,
+  `common_gemm`, `common_index_add`, `common_moe_gemm`,
   `common_norm`, `common_pool2d`, `common_reduce`, `common_rope`,
   `common_rotary_emb_int`, `common_scatter`, `common_sigmoid`, `common_softmax`,
   `common_unary`, `common_upsample`, `common_where`, `common_zero_fill`).

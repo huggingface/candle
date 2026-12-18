@@ -35,11 +35,6 @@ impl From<&str> for VulkanError {
     }
 }
 
-/// A clean error for operations whose kernels belong to a later Vulkan PR.
-fn unsupported(op: &str) -> Error {
-    Error::Vulkan(format!("{op} is not implemented on the Vulkan backend yet").into())
-}
-
 /// f64 operations need the `shaderFloat64` device feature; report a clear
 /// error instead of failing pipeline validation on devices without it.
 fn require_f64(device: &VulkanDevice, op: &str) -> Result<()> {
@@ -374,6 +369,28 @@ impl VulkanStorageBuffer {
             Self::F8E8M0(b) => b.as_u8(),
         }
     }
+
+    /// A view over the same buffer restricted to the first `elem_count`
+    /// elements.
+    fn truncated(&self, elem_count: usize) -> Self {
+        let end = elem_count as u64;
+        match self {
+            Self::U8(b) => Self::U8(b.slice(0..end)),
+            Self::U32(b) => Self::U32(b.slice(0..end)),
+            Self::I16(b) => Self::I16(b.slice(0..end)),
+            Self::I32(b) => Self::I32(b.slice(0..end)),
+            Self::I64(b) => Self::I64(b.slice(0..end)),
+            Self::BF16(b) => Self::BF16(b.slice(0..end)),
+            Self::F16(b) => Self::F16(b.slice(0..end)),
+            Self::F32(b) => Self::F32(b.slice(0..end)),
+            Self::F64(b) => Self::F64(b.slice(0..end)),
+            Self::F8E4M3(b) => Self::F8E4M3(b.slice(0..end)),
+            Self::F6E2M3(b) => Self::F6E2M3(b.slice(0..end)),
+            Self::F6E3M2(b) => Self::F6E3M2(b.slice(0..end)),
+            Self::F4(b) => Self::F4(b.slice(0..end)),
+            Self::F8E8M0(b) => Self::F8E8M0(b.slice(0..end)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -450,6 +467,18 @@ impl VulkanStorage {
             device: device.clone(),
             dtype,
         })
+    }
+
+    /// Returns a storage view over the same buffer restricted to the first
+    /// `elem_count` elements.
+    pub(crate) fn truncated(&self, elem_count: usize) -> Self {
+        let buffer = self.buffer.truncated(elem_count);
+        self.device.buffer_instance_add(&buffer.buffer());
+        Self {
+            buffer,
+            device: self.device.clone(),
+            dtype: self.dtype,
+        }
     }
 
     /// Zero-fills this storage on the GPU (every byte set to 0).
@@ -10279,15 +10308,12 @@ impl BackendStorage for VulkanStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        if self.dtype == DType::F8E4M3 || rhs.dtype == DType::F8E4M3 {
-            return Err(unsupported("matmul with F8E4M3"));
-        }
         if !matches!(
             self.dtype,
-            DType::F32 | DType::F16 | DType::F64 | DType::BF16
+            DType::F32 | DType::F16 | DType::F64 | DType::BF16 | DType::F8E4M3
         ) || !matches!(
             rhs.dtype,
-            DType::F32 | DType::F16 | DType::F64 | DType::BF16
+            DType::F32 | DType::F16 | DType::F64 | DType::BF16 | DType::F8E4M3
         ) {
             return Err(Error::Vulkan(
                 "matmul: unsupported or mismatched dtype on the Vulkan backend"
@@ -10372,9 +10398,85 @@ impl BackendStorage for VulkanStorage {
             rhs_l.start_offset()
         };
         let rhs_len = bsz * n * k;
-        let out = VulkanStorage::new(&self.device, bsz * m * n, self.dtype)?;
+        // FP8 matmul accumulates in f32 and returns an f32 tensor; the
+        // other dtypes keep their input dtype.
+        let out_dtype = if self.dtype == DType::F8E4M3 {
+            DType::F32
+        } else {
+            self.dtype
+        };
+        let out = VulkanStorage::new(&self.device, bsz * m * n, out_dtype)?;
         let kernels = self.device.kernels();
         match self.dtype {
+            DType::F8E4M3 => {
+                let input: BufferView<u8> = match &self.buffer {
+                    VulkanStorageBuffer::F8E4M3(b) => b
+                        .as_u8()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<u8> = match &rhs_ref.buffer {
+                    VulkanStorageBuffer::F8E4M3(b) => b
+                        .as_u8()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let use_fp8 = self.device.coopmat_fp8()
+                    && bsz == 1
+                    && m.is_multiple_of(16)
+                    && n.is_multiple_of(16)
+                    && k.is_multiple_of(32);
+                if use_fp8 {
+                    let params = candle_vulkan_kernels::Fp8GemmParams {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        rhs_transposed: rhs_transposed as u32,
+                        scale_a: 1.0,
+                        scale_b: 1.0,
+                    };
+                    let tile_cols = self.device.coopmat_tiles_per_workgroup();
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_gemm_fp8_coopmat(
+                            cbb,
+                            &kernels,
+                            candle_vulkan_kernels::Source::GemmFp8CoopMat,
+                            candle_vulkan_kernels::KernelName::GemmFp8CoopMat,
+                            &input,
+                            &rhs_buf,
+                            &out_buf,
+                            &params,
+                            m,
+                            n,
+                            tile_cols,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                    return Ok(out);
+                }
+                // Unaligned shapes: widen to f32 and use the f32 GEMM.
+                let lhs_f32 = self.to_dtype(lhs_l, DType::F32)?;
+                let rhs_f32 = rhs_ref.to_dtype(rhs_l, DType::F32)?;
+                let lhs_f32_l = crate::Layout::contiguous_with_offset(lhs_l.shape(), 0);
+                let rhs_f32_l = crate::Layout::contiguous_with_offset(rhs_l.shape(), 0);
+                return lhs_f32.matmul(&rhs_f32, bmnk, &lhs_f32_l, &rhs_f32_l);
+            }
             DType::F32 => {
                 let input: BufferView<f32> = match &self.buffer {
                     VulkanStorageBuffer::F32(b) => b

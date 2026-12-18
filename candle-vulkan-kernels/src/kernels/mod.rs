@@ -9,7 +9,12 @@ pub mod const_fill_bytes;
 pub mod const_set;
 pub mod conv_slang;
 pub mod copy2d_slang;
+pub mod dequant_slang;
 pub mod dispatch;
+pub mod dp4a_gemm_slang;
+pub mod dp4a_probe_slang;
+pub mod fused_moe_gemm_slang;
+pub mod fused_quant_gemm_slang;
 pub mod gather_idx_slang;
 pub mod gemm;
 pub mod index_add_slang;
@@ -43,8 +48,16 @@ pub use const_set::{
 };
 pub use conv_slang::call_conv_slang;
 pub use copy2d_slang::call_copy2d_slang;
+pub use dequant_slang::call_dequantize_slang;
+pub use dp4a_gemm_slang::call_fused_q8_0_gemm_dp4a;
+pub use dp4a_probe_slang::call_dp4a_probe_slang;
+pub use fused_moe_gemm_slang::call_fused_moe_gemm_slang;
+pub use fused_quant_gemm_slang::call_fused_quant_gemm_slang;
 pub use gather_idx_slang::call_gather_idx_slang;
-pub use gemm::{call_gemm_coopmat_f32_out, call_gemm_slang, call_gemm_wg_coopmat};
+pub use gemm::{
+    call_gemm_coopmat_f32_out, call_gemm_fp8_coopmat, call_gemm_quant_coopmat, call_gemm_slang,
+    call_gemm_wg_coopmat,
+};
 pub use index_add_slang::call_index_add_slang;
 pub use layer_norm_slang::call_layer_norm_slang;
 pub use pool2d_slang::call_pool2d_slang;

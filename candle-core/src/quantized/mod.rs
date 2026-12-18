@@ -8,10 +8,17 @@ use std::borrow::Cow;
 pub mod avx;
 mod dummy_cuda;
 mod dummy_metal;
+mod dummy_vulkan;
 pub mod ggml_file;
 pub mod gguf_file;
 pub mod imatrix_file;
 pub mod k_quants;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
+#[cfg(not(feature = "vulkan"))]
+mod vulkan {
+    pub use super::dummy_vulkan::*;
+}
 #[cfg(feature = "metal")]
 pub mod metal;
 pub mod repack;
@@ -80,12 +87,13 @@ impl Device {
                 let storage = metal::QMetalStorage::zeros(metal, elem_count, dtype)?;
                 Ok(QStorage::Metal(storage))
             }
+            Device::Vulkan(v) => {
+                let storage = vulkan::QVulkanStorage::zeros(v, elem_count, dtype)?;
+                Ok(QStorage::Vulkan(Box::new(storage)))
+            }
             Device::Cuda(cuda) => {
                 let storage = cuda::QCudaStorage::zeros(cuda, elem_count, dtype)?;
                 Ok(QStorage::Cuda(storage))
-            }
-            Device::Vulkan(_) => {
-                crate::bail!("quantized operations are not supported on the Vulkan backend yet")
             }
         }
     }
@@ -94,6 +102,13 @@ impl Device {
 pub enum QStorage {
     Cpu(Box<dyn QuantizedType>),
     Metal(metal::QMetalStorage),
+    // Boxed: `QVulkanStorage` is by far the largest variant of this enum
+    // (it embeds a `VulkanStorage` and a `VulkanDevice`). Storing it by
+    // value would grow `QStorage` — and every `Storage` / quantized tensor
+    // that embeds it — by the full size of the struct, and triggers
+    // `clippy::large_enum_variant`. The box keeps the enum pointer-sized
+    // at the cost of one allocation per quantized tensor.
+    Vulkan(Box<vulkan::QVulkanStorage>),
     Cuda(cuda::QCudaStorage),
 }
 
@@ -119,6 +134,23 @@ impl QStorage {
                 GgmlDType::Q8K => metal::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => metal::load_quantized(d, as_t_slice::<bf16>(data)),
             },
+            Device::Vulkan(v) => match dtype {
+                GgmlDType::F32 => vulkan::load_quantized(v, as_t_slice::<f32>(data)),
+                GgmlDType::F16 => vulkan::load_quantized(v, as_t_slice::<f16>(data)),
+                GgmlDType::BF16 => vulkan::load_quantized(v, as_t_slice::<bf16>(data)),
+                GgmlDType::Q4_0 => vulkan::load_quantized(v, as_t_slice::<BlockQ4_0>(data)),
+                GgmlDType::Q4_1 => vulkan::load_quantized(v, as_t_slice::<BlockQ4_1>(data)),
+                GgmlDType::Q5_0 => vulkan::load_quantized(v, as_t_slice::<BlockQ5_0>(data)),
+                GgmlDType::Q5_1 => vulkan::load_quantized(v, as_t_slice::<BlockQ5_1>(data)),
+                GgmlDType::Q8_0 => vulkan::load_quantized(v, as_t_slice::<BlockQ8_0>(data)),
+                GgmlDType::Q8_1 => vulkan::load_quantized(v, as_t_slice::<BlockQ8_1>(data)),
+                GgmlDType::Q2K => vulkan::load_quantized(v, as_t_slice::<BlockQ2K>(data)),
+                GgmlDType::Q3K => vulkan::load_quantized(v, as_t_slice::<BlockQ3K>(data)),
+                GgmlDType::Q4K => vulkan::load_quantized(v, as_t_slice::<BlockQ4K>(data)),
+                GgmlDType::Q5K => vulkan::load_quantized(v, as_t_slice::<BlockQ5K>(data)),
+                GgmlDType::Q6K => vulkan::load_quantized(v, as_t_slice::<BlockQ6K>(data)),
+                GgmlDType::Q8K => vulkan::load_quantized(v, as_t_slice::<BlockQ8K>(data)),
+            },
             Device::Cuda(d) => match dtype {
                 GgmlDType::F32 => cuda::load_quantized(d, as_t_slice::<f32>(data)),
                 GgmlDType::F16 => cuda::load_quantized(d, as_t_slice::<f16>(data)),
@@ -136,9 +168,6 @@ impl QStorage {
                 GgmlDType::Q8K => cuda::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
-            Device::Vulkan(_) => {
-                crate::bail!("quantized tensors are not supported on the Vulkan backend yet")
-            }
         }
     }
 
@@ -146,6 +175,7 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => storage.block_size(),
             QStorage::Metal(storage) => storage.dtype().block_size(),
+            QStorage::Vulkan(storage) => storage.dtype().block_size(),
             QStorage::Cuda(storage) => storage.dtype().block_size(),
         }
     }
@@ -154,6 +184,7 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => storage.dtype(),
             QStorage::Metal(storage) => storage.dtype(),
+            QStorage::Vulkan(storage) => storage.dtype(),
             QStorage::Cuda(storage) => storage.dtype(),
         }
     }
@@ -162,6 +193,7 @@ impl QStorage {
         match self {
             QStorage::Cpu(_storage) => Device::Cpu,
             QStorage::Metal(storage) => Device::Metal(storage.device().clone()),
+            QStorage::Vulkan(storage) => Device::Vulkan(storage.device().clone()),
             QStorage::Cuda(storage) => Device::Cuda(storage.device().clone()),
         }
     }
@@ -170,6 +202,7 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => storage.storage_size_in_bytes(),
             QStorage::Metal(storage) => storage.storage_size_in_bytes(),
+            QStorage::Vulkan(storage) => storage.storage_size_in_bytes(),
             QStorage::Cuda(storage) => storage.storage_size_in_bytes(),
         }
     }
@@ -181,6 +214,7 @@ impl QStorage {
             }
             (QStorage::Metal(storage), Storage::Metal(src)) => storage.quantize(src)?,
             (QStorage::Cuda(storage), Storage::Cuda(src)) => storage.quantize(src)?,
+            (QStorage::Vulkan(storage), Storage::Vulkan(src)) => storage.quantize(src)?,
             _ => crate::bail!("Invalid quantize storage locations do not match"),
         }
         Ok(())
@@ -202,6 +236,9 @@ impl QStorage {
             (QStorage::Cuda(storage), Storage::Cuda(src)) => {
                 storage.quantize_imatrix(src, imatrix_weights, n_per_row)?
             }
+            (QStorage::Vulkan(storage), Storage::Vulkan(src)) => {
+                storage.quantize_imatrix(src, imatrix_weights, n_per_row)?
+            }
             _ => crate::bail!("Invalid quantize storage locations do not match"),
         }
         Ok(())
@@ -214,6 +251,7 @@ impl QStorage {
             }
             (QStorage::Metal(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
             (QStorage::Cuda(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
+            (QStorage::Vulkan(storage), Storage::Cpu(src)) => storage.quantize_onto(src)?,
             _ => crate::bail!("Invalid quantize source storage locations: not on cpu"),
         }
         Ok(())
@@ -235,6 +273,9 @@ impl QStorage {
             (QStorage::Cuda(storage), Storage::Cpu(src)) => {
                 storage.quantize_imatrix_onto(src, imatrix_weights, n_per_row)?
             }
+            (QStorage::Vulkan(storage), Storage::Cpu(src)) => {
+                storage.quantize_imatrix_onto(src, imatrix_weights, n_per_row)?
+            }
             _ => crate::bail!("Invalid quantize storage locations do not match"),
         }
         Ok(())
@@ -244,6 +285,7 @@ impl QStorage {
         match self {
             QStorage::Cpu(storage) => Ok(Storage::Cpu(storage.dequantize(elem_count)?)),
             QStorage::Metal(storage) => Ok(Storage::Metal(storage.dequantize(elem_count)?)),
+            QStorage::Vulkan(storage) => Ok(Storage::Vulkan(storage.dequantize(elem_count)?)),
             QStorage::Cuda(storage) => Ok(Storage::Cuda(storage.dequantize(elem_count)?)),
         }
     }
@@ -258,6 +300,7 @@ impl QStorage {
             }
             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
+            QStorage::Vulkan(storage) => Ok(Cow::from(storage.data()?)),
         }
     }
 
@@ -267,6 +310,7 @@ impl QStorage {
             QStorage::Metal(_) | QStorage::Cpu(_) => {
                 crate::bail!("not implemented");
             }
+            QStorage::Vulkan(storage) => storage.device_ptr(),
         }
     }
 
@@ -283,6 +327,7 @@ impl QStorage {
             QStorage::Metal(_) | QStorage::Cpu(_) => {
                 crate::bail!("not implemented");
             }
+            QStorage::Vulkan(_) => crate::bail!("not implemented"),
         }
     }
 }
@@ -822,6 +867,12 @@ impl QTensor {
                 }
                 _ => unreachable!("ids were moved to the QTensor device"),
             },
+            QStorage::Vulkan(storage) => match &*ids.storage() {
+                Storage::Vulkan(ids_storage) => {
+                    Storage::Vulkan(storage.embedding(rows, hidden, ids_storage, ids.layout())?)
+                }
+                _ => unreachable!("ids were moved to the QTensor device"),
+            },
         };
         let none = crate::op::BackpropOp::none();
         Ok(crate::tensor::from_storage(storage, out_shape, none, false))
@@ -881,6 +932,7 @@ impl QTensor {
                 _ => crate::bail!("Metal indexed MoE requires Metal input and expert ids"),
             },
             QStorage::Cpu(_) => self.cpu_indexed_moe_forward(x, ids),
+            QStorage::Vulkan(_) => self.vulkan_moe_forward(x, ids),
             _ => {
                 crate::bail!("indexed_moe_forward is not implemented on this backend");
             }
@@ -1069,12 +1121,83 @@ impl QTensor {
         ))
     }
 
+    /// Vulkan routed quantized MoE projection: for the quantized dtypes
+    /// that have a fused on-the-fly dequant+GEMM kernel (Q2_K, Q4_K,
+    /// Q6_K, Q8_0), run the fused kernel (no f32 materialization of the
+    /// expert weights); otherwise fall back to the generic
+    /// dequant+gather+matmul path. `x` is `[tokens, slots, k]`, `ids` is
+    /// `[tokens, topk]` (u32), the weights are `[experts, n, k]`, and the
+    /// result is `[tokens, topk, n]`.
+    fn vulkan_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let (experts, out_dim, in_dim) = self.shape().dims3()?;
+        let (tokens, slots, x_k) = x.dims3()?;
+        let (id_tokens, topk) = ids.dims2()?;
+        if x_k != in_dim {
+            crate::bail!("indexed_moe_forward: input width {x_k} != weight in-dim {in_dim}");
+        }
+        if tokens != id_tokens {
+            crate::bail!("indexed_moe_forward: token mismatch ({tokens} vs {id_tokens})");
+        }
+        if slots != 1 && slots != topk {
+            crate::bail!("indexed_moe_forward: slots {slots} must be 1 or match topk {topk}");
+        }
+        if !x.is_contiguous() || !ids.is_contiguous() {
+            crate::bail!("indexed_moe_forward: input and ids must be contiguous");
+        }
+        let s = match &self.storage {
+            QStorage::Vulkan(s) => s,
+            _ => return self.generic_indexed_moe_forward(x, ids),
+        };
+        if !in_dim.is_multiple_of(s.dtype().block_size()) {
+            return self.generic_indexed_moe_forward(x, ids);
+        }
+        let num_routes = tokens * topk;
+        // The fused kernel reads the lhs as `(num_routes, k)`: broadcast the
+        // slots==1 case (one input shared by all routes of a token) to a
+        // per-route row.
+        let lhs_t = if slots == 1 {
+            x.broadcast_as((tokens, topk, in_dim))?.contiguous()?
+        } else {
+            x.contiguous()?
+        };
+        let lhs = if lhs_t.dtype() == DType::F32 {
+            lhs_t.to_owned()
+        } else {
+            lhs_t.to_dtype(DType::F32)?
+        };
+        let ids_t = if ids.dtype() == DType::U32 {
+            ids.to_owned()
+        } else {
+            ids.to_dtype(DType::U32)?
+        };
+        let out_storage = match (&*lhs.storage(), &*ids_t.storage()) {
+            (Storage::Vulkan(lhs_storage), Storage::Vulkan(ids_storage)) => s.fused_moe_gemm(
+                lhs_storage,
+                ids_storage,
+                experts,
+                out_dim,
+                in_dim,
+                num_routes,
+            )?,
+            _ => {
+                crate::bail!("vulkan indexed_moe_forward: lhs and ids must be on the Vulkan device")
+            }
+        };
+        Ok(crate::tensor::from_storage(
+            Storage::Vulkan(out_storage),
+            (tokens, topk, out_dim),
+            crate::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
     pub fn device_ptr(&self) -> Result<*const u8> {
         match &self.storage {
             QStorage::Cuda(storage) => storage.device_ptr(),
             QStorage::Metal(_) | QStorage::Cpu(_) => {
                 crate::bail!("not implemented");
             }
+            QStorage::Vulkan(storage) => storage.device_ptr(),
         }
     }
 
@@ -1479,7 +1602,9 @@ impl crate::CustomOp1 for QTensor {
         #[allow(clippy::infallible_destructuring_match)]
         let self_storage = match &self.storage {
             QStorage::Cpu(storage) => storage,
-            QStorage::Metal(_) | QStorage::Cuda(_) => crate::bail!("Invalid storage"),
+            QStorage::Metal(_) | QStorage::Cuda(_) | QStorage::Vulkan(_) => {
+                crate::bail!("Invalid storage")
+            }
         };
         match storage.dtype() {
             DType::F32 => {
@@ -1561,6 +1686,17 @@ impl crate::CustomOp1 for QTensor {
         let self_storage = match &self.storage {
             QStorage::Cuda(cuda) => cuda,
             _ => unreachable!("Cannot call cuda matmul on non cuda QTensor"),
+        };
+        self_storage.fwd(&self.shape, storage, layout)
+    }
+    fn vulkan_fwd(
+        &self,
+        storage: &crate::VulkanStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::VulkanStorage, Shape)> {
+        let self_storage = match &self.storage {
+            QStorage::Vulkan(vulkan) => vulkan,
+            _ => unreachable!("Cannot call vulkan matmul on non vulkan QTensor"),
         };
         self_storage.fwd(&self.shape, storage, layout)
     }

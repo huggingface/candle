@@ -3,7 +3,7 @@ use crate::err::VulkanKernelError;
 use crate::kernel::KernelName;
 use crate::kernel_ash::AshKernels;
 use crate::kernels::dispatch::{buf_info, descriptor_set};
-use crate::push_constants::GemmParams;
+use crate::push_constants::{Fp8GemmParams, GemmParams};
 use crate::runtime::BufferView;
 use crate::runtime::CommandRecorder;
 use crate::source::Source;
@@ -53,6 +53,78 @@ pub fn call_gemm_slang<T>(
         m.div_ceil(TILE) as u32,
         n.div_ceil(TILE).div_ceil(tile_cols_per_workgroup) as u32,
         batch as u32,
+    ]);
+    Ok(())
+}
+
+/// Records a Quantized weight cooperative-matrix GEMM. `lhs` is f16 activations,
+/// `rhs` is the raw GGUF quantized bytes, and `output`
+/// is f16. The decode happens in the kernel via a block-load decode
+/// function, so the weights are never materialized as f16/f32.
+#[allow(clippy::too_many_arguments)]
+pub fn call_gemm_quant_coopmat(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    source: Source,
+    name: KernelName,
+    lhs: &BufferView<half::f16>,
+    rhs: &BufferView<u8>,
+    output: &BufferView<half::f16>,
+    params: &GemmParams,
+    batch: usize,
+    m: usize,
+    n: usize,
+    tile_cols_per_workgroup: usize,
+) -> Result<(), VulkanKernelError> {
+    kernels.prime_coopmat_output(cbb, output)?;
+    let entry = kernels.load_entry(source, name)?;
+    let info0 = buf_info(lhs);
+    let info1 = buf_info(rhs);
+    let info2 = buf_info(output);
+    let writes = [(0, info0), (1, info1), (2, info2)];
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    cbb.dispatch([
+        m.div_ceil(TILE) as u32,
+        n.div_ceil(TILE).div_ceil(tile_cols_per_workgroup) as u32,
+        batch as u32,
+    ]);
+    Ok(())
+}
+
+/// Records an FP8 (E4M3) cooperative-matrix GEMM: `lhs` is `[m,k]` and
+/// `rhs` is `[n,k]` row-major, `output` is f32 `[m,n]`. The per-tensor
+/// scales are applied to the f32 accumulator in the kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn call_gemm_fp8_coopmat(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    source: Source,
+    name: KernelName,
+    lhs: &BufferView<u8>,
+    rhs: &BufferView<u8>,
+    output: &BufferView<f32>,
+    params: &Fp8GemmParams,
+    m: usize,
+    n: usize,
+    tile_cols_per_workgroup: usize,
+) -> Result<(), VulkanKernelError> {
+    kernels.prime_coopmat_output(cbb, output)?;
+    let entry = kernels.load_entry(source, name)?;
+    let info0 = buf_info(lhs);
+    let info1 = buf_info(rhs);
+    let info2 = buf_info(output);
+    let writes = [(0, info0), (1, info1), (2, info2)];
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    cbb.dispatch([
+        m.div_ceil(TILE) as u32,
+        n.div_ceil(TILE).div_ceil(tile_cols_per_workgroup) as u32,
+        1,
     ]);
     Ok(())
 }

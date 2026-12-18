@@ -602,6 +602,69 @@ const AFFINE_COOPMAT_BF16_SPV: &[u8] =
 const AFFINE_COOPMAT_BF16_CONV_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/affine_coopmat_bf16_conv.spv"));
 const QUANTIZE_LHS_I8_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quantize_lhs_i8.spv"));
+const GEMM_Q4_0_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q4_0_coopmat.spv"));
+const GEMM_Q8_0_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_0_coopmat.spv"));
+const GEMM_Q4_1_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q4_1_coopmat.spv"));
+const GEMM_Q5_0_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q5_0_coopmat.spv"));
+const GEMM_Q4K_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q4k_coopmat.spv"));
+const GEMM_Q5K_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q5k_coopmat.spv"));
+const GEMM_Q6K_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q6k_coopmat.spv"));
+const GEMM_FP8_COOPMAT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_fp8_coopmat.spv"));
+const FUSED_Q40_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4_0_gemm.spv"));
+const FUSED_Q4K_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4k_gemm.spv"));
+const FUSED_Q40_GEMM_M_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4_0_gemm_m.spv"));
+const FUSED_Q4K_GEMM_M_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4k_gemm_m.spv"));
+const FUSED_Q50_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5_0_gemm.spv"));
+const FUSED_Q51_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5_1_gemm.spv"));
+const FUSED_Q80_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_0_gemm.spv"));
+const FUSED_Q80_GEMM_DP4A_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_0_gemm_dp4a.spv"));
+const FUSED_Q81_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_1_gemm.spv"));
+const FUSED_Q5K_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5k_gemm.spv"));
+const FUSED_Q8K_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8k_gemm.spv"));
+const FUSED_Q5K_GEMM_M_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5k_gemm_m.spv"));
+const FUSED_Q8K_GEMM_M_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8k_gemm_m.spv"));
+const FUSED_Q6K_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q6k_gemm.spv"));
+const FUSED_Q6K_GEMM_M_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q6k_gemm_m.spv"));
+const FUSED_Q2K_MOE_GEMM_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q2k_moe_gemm.spv"));
+const FUSED_Q3K_MOE_GEMM_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q3k_moe_gemm.spv"));
+const FUSED_Q4K_MOE_GEMM_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4k_moe_gemm.spv"));
+const FUSED_Q6K_MOE_GEMM_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q6k_moe_gemm.spv"));
+const FUSED_Q80_MOE_GEMM_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_0_moe_gemm.spv"));
+const DP4A_PROBE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dp4a_probe.spv"));
+const DEQUANT_F32_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_f32.spv"));
+const DEQUANT_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_f16.spv"));
+const DEQUANT_BF16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_bf16.spv"));
+const DEQUANT_Q4_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q4_0.spv"));
+const DEQUANT_Q4_1_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q4_1.spv"));
+const DEQUANT_Q5_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q5_0.spv"));
+const DEQUANT_Q5_1_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q5_1.spv"));
+const DEQUANT_Q8_0_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q8_0.spv"));
+const DEQUANT_Q8_1_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q8_1.spv"));
+const DEQUANT_Q2K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q2k.spv"));
+const DEQUANT_Q3K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q3k.spv"));
+const DEQUANT_Q4K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q4k.spv"));
+const DEQUANT_Q5K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q5k.spv"));
+const DEQUANT_Q6K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q6k.spv"));
+const DEQUANT_Q8K_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q8k.spv"));
 const ROTARY_EMB_INT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rotary_emb_int.spv"));
 const ARGSORT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/argsort.spv"));
 const POOL2D_SLANG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pool2d.spv"));
@@ -815,6 +878,50 @@ pub enum Source {
     AffineCoopMatBf16,
     AffineCoopMatBf16Conv,
     QuantizeLhsI8,
+    Dp4aProbe,
+    GemmQ4_0CoopMat,
+    GemmQ4_1CoopMat,
+    GemmQ5_0CoopMat,
+    GemmQ8_0CoopMat,
+    GemmQ4kCoopMat,
+    GemmQ5kCoopMat,
+    GemmQ6kCoopMat,
+    GemmFp8CoopMat,
+    FusedQ40Gemm,
+    FusedQ4kGemm,
+    FusedQ40GemmM,
+    FusedQ4kGemmM,
+    FusedQ50Gemm,
+    FusedQ51Gemm,
+    FusedQ80Gemm,
+    FusedQ80GemmDp4a,
+    FusedQ81Gemm,
+    FusedQ5kGemm,
+    FusedQ8kGemm,
+    FusedQ5kGemmM,
+    FusedQ8kGemmM,
+    FusedQ6kGemm,
+    FusedQ6kGemmM,
+    FusedQ2kMoeGemm,
+    FusedQ3kMoeGemm,
+    FusedQ4kMoeGemm,
+    FusedQ6kMoeGemm,
+    FusedQ80MoeGemm,
+    DequantF32,
+    DequantF16,
+    DequantBf16,
+    DequantQ40,
+    DequantQ41,
+    DequantQ50,
+    DequantQ51,
+    DequantQ80,
+    DequantQ81,
+    DequantQ2K,
+    DequantQ3K,
+    DequantQ4K,
+    DequantQ5K,
+    DequantQ6K,
+    DequantQ8K,
     RotaryEmbInt,
     ArgsortSlang,
     Pool2dSlang,
@@ -1266,13 +1373,57 @@ impl Source {
             | KernelName::GemmCoopMatBf16Conv
             | KernelName::GemmCoopMatWgF16
             | KernelName::GemmCoopMatWgBf16
+            | KernelName::GemmQ4_0CoopMat
+            | KernelName::GemmQ4_1CoopMat
+            | KernelName::GemmQ5_0CoopMat
+            | KernelName::GemmQ8_0CoopMat
+            | KernelName::GemmQ4kCoopMat
+            | KernelName::GemmQ5kCoopMat
+            | KernelName::GemmQ6kCoopMat
             | KernelName::AffineCoopMatWgF16
             | KernelName::AffineCoopMatWgBf16
             | KernelName::AffineCoopMatF16
             | KernelName::AffineCoopMatF16Conv
             | KernelName::AffineCoopMatBf16
             | KernelName::AffineCoopMatBf16Conv => 56,
+            KernelName::GemmFp8CoopMat => 24,
             KernelName::QuantizeLhsI8F32 => 16,
+            KernelName::FusedQ40GemmF32
+            | KernelName::FusedQ4kGemmF32
+            | KernelName::FusedQ40GemmMF32
+            | KernelName::FusedQ4kGemmMF32
+            | KernelName::FusedQ50GemmF32
+            | KernelName::FusedQ51GemmF32
+            | KernelName::FusedQ80GemmF32
+            | KernelName::FusedQ81GemmF32
+            | KernelName::FusedQ5kGemmF32
+            | KernelName::FusedQ8kGemmF32
+            | KernelName::FusedQ5kGemmMF32
+            | KernelName::FusedQ8kGemmMF32
+            | KernelName::FusedQ6kGemmF32
+            | KernelName::FusedQ6kGemmMF32 => 24,
+            KernelName::FusedQ80GemmDp4aF32 => 24,
+            KernelName::FusedQ2kMoeGemmF32
+            | KernelName::FusedQ3kMoeGemmF32
+            | KernelName::FusedQ4kMoeGemmF32
+            | KernelName::FusedQ6kMoeGemmF32
+            | KernelName::FusedQ80MoeGemmF32 => 24,
+            KernelName::DequantF32
+            | KernelName::DequantF16
+            | KernelName::DequantBf16
+            | KernelName::DequantQ40
+            | KernelName::DequantQ41
+            | KernelName::DequantQ50
+            | KernelName::DequantQ51
+            | KernelName::DequantQ80
+            | KernelName::DequantQ81
+            | KernelName::DequantQ2K
+            | KernelName::DequantQ3K
+            | KernelName::DequantQ4K
+            | KernelName::DequantQ5K
+            | KernelName::DequantQ6K
+            | KernelName::DequantQ8K => 16,
+            KernelName::Dp4aProbe => 0,
             KernelName::RmsNorm
             | KernelName::AddRmsNorm
             | KernelName::PostRmsNormAdd
@@ -1503,6 +1654,50 @@ impl Source {
             Self::AffineCoopMatBf16 => AFFINE_COOPMAT_BF16_SPV,
             Self::AffineCoopMatBf16Conv => AFFINE_COOPMAT_BF16_CONV_SPV,
             Self::QuantizeLhsI8 => QUANTIZE_LHS_I8_SPV,
+            Self::Dp4aProbe => DP4A_PROBE_SPV,
+            Self::GemmQ4_0CoopMat => GEMM_Q4_0_COOPMAT_SPV,
+            Self::GemmQ4_1CoopMat => GEMM_Q4_1_COOPMAT_SPV,
+            Self::GemmQ5_0CoopMat => GEMM_Q5_0_COOPMAT_SPV,
+            Self::GemmQ8_0CoopMat => GEMM_Q8_0_COOPMAT_SPV,
+            Self::GemmQ4kCoopMat => GEMM_Q4K_COOPMAT_SPV,
+            Self::GemmQ5kCoopMat => GEMM_Q5K_COOPMAT_SPV,
+            Self::GemmQ6kCoopMat => GEMM_Q6K_COOPMAT_SPV,
+            Self::GemmFp8CoopMat => GEMM_FP8_COOPMAT_SPV,
+            Self::FusedQ40Gemm => FUSED_Q40_GEMM_SPV,
+            Self::FusedQ4kGemm => FUSED_Q4K_GEMM_SPV,
+            Self::FusedQ40GemmM => FUSED_Q40_GEMM_M_SPV,
+            Self::FusedQ4kGemmM => FUSED_Q4K_GEMM_M_SPV,
+            Self::FusedQ50Gemm => FUSED_Q50_GEMM_SPV,
+            Self::FusedQ51Gemm => FUSED_Q51_GEMM_SPV,
+            Self::FusedQ80Gemm => FUSED_Q80_GEMM_SPV,
+            Self::FusedQ80GemmDp4a => FUSED_Q80_GEMM_DP4A_SPV,
+            Self::FusedQ81Gemm => FUSED_Q81_GEMM_SPV,
+            Self::FusedQ5kGemm => FUSED_Q5K_GEMM_SPV,
+            Self::FusedQ8kGemm => FUSED_Q8K_GEMM_SPV,
+            Self::FusedQ5kGemmM => FUSED_Q5K_GEMM_M_SPV,
+            Self::FusedQ8kGemmM => FUSED_Q8K_GEMM_M_SPV,
+            Self::FusedQ6kGemm => FUSED_Q6K_GEMM_SPV,
+            Self::FusedQ6kGemmM => FUSED_Q6K_GEMM_M_SPV,
+            Self::FusedQ2kMoeGemm => FUSED_Q2K_MOE_GEMM_SPV,
+            Self::FusedQ3kMoeGemm => FUSED_Q3K_MOE_GEMM_SPV,
+            Self::FusedQ4kMoeGemm => FUSED_Q4K_MOE_GEMM_SPV,
+            Self::FusedQ6kMoeGemm => FUSED_Q6K_MOE_GEMM_SPV,
+            Self::FusedQ80MoeGemm => FUSED_Q80_MOE_GEMM_SPV,
+            Self::DequantF32 => DEQUANT_F32_SPV,
+            Self::DequantF16 => DEQUANT_F16_SPV,
+            Self::DequantBf16 => DEQUANT_BF16_SPV,
+            Self::DequantQ40 => DEQUANT_Q4_0_SPV,
+            Self::DequantQ41 => DEQUANT_Q4_1_SPV,
+            Self::DequantQ50 => DEQUANT_Q5_0_SPV,
+            Self::DequantQ51 => DEQUANT_Q5_1_SPV,
+            Self::DequantQ80 => DEQUANT_Q8_0_SPV,
+            Self::DequantQ81 => DEQUANT_Q8_1_SPV,
+            Self::DequantQ2K => DEQUANT_Q2K_SPV,
+            Self::DequantQ3K => DEQUANT_Q3K_SPV,
+            Self::DequantQ4K => DEQUANT_Q4K_SPV,
+            Self::DequantQ5K => DEQUANT_Q5K_SPV,
+            Self::DequantQ6K => DEQUANT_Q6K_SPV,
+            Self::DequantQ8K => DEQUANT_Q8K_SPV,
             Self::RotaryEmbInt => ROTARY_EMB_INT_SPV,
             Self::ArgsortSlang => ARGSORT_SPV,
             Self::Pool2dSlang => POOL2D_SLANG_SPV,
@@ -1792,6 +1987,50 @@ impl AsRef<str> for Source {
             Self::AffineCoopMatBf16 => "affine_coopmat_bf16",
             Self::AffineCoopMatBf16Conv => "affine_coopmat_bf16_conv",
             Self::QuantizeLhsI8 => "quantize_lhs_i8",
+            Self::Dp4aProbe => "dp4a_probe",
+            Self::GemmQ4_0CoopMat => "gemm_q4_0_coopmat",
+            Self::GemmQ4_1CoopMat => "gemm_q4_1_coopmat",
+            Self::GemmQ5_0CoopMat => "gemm_q5_0_coopmat",
+            Self::GemmQ8_0CoopMat => "gemm_q8_0_coopmat",
+            Self::GemmQ4kCoopMat => "gemm_q4k_coopmat",
+            Self::GemmQ5kCoopMat => "gemm_q5k_coopmat",
+            Self::GemmQ6kCoopMat => "gemm_q6k_coopmat",
+            Self::GemmFp8CoopMat => "gemm_fp8_coopmat",
+            Self::FusedQ40Gemm => "fused_q4_0_gemm",
+            Self::FusedQ4kGemm => "fused_q4k_gemm",
+            Self::FusedQ40GemmM => "fused_q4_0_gemm_m",
+            Self::FusedQ4kGemmM => "fused_q4k_gemm_m",
+            Self::FusedQ50Gemm => "fused_q5_0_gemm",
+            Self::FusedQ51Gemm => "fused_q5_1_gemm",
+            Self::FusedQ80Gemm => "fused_q8_0_gemm",
+            Self::FusedQ80GemmDp4a => "fused_q8_0_gemm_dp4a",
+            Self::FusedQ81Gemm => "fused_q8_1_gemm",
+            Self::FusedQ5kGemm => "fused_q5k_gemm",
+            Self::FusedQ8kGemm => "fused_q8k_gemm",
+            Self::FusedQ5kGemmM => "fused_q5k_gemm_m",
+            Self::FusedQ8kGemmM => "fused_q8k_gemm_m",
+            Self::FusedQ6kGemm => "fused_q6k_gemm",
+            Self::FusedQ6kGemmM => "fused_q6k_gemm_m",
+            Self::FusedQ2kMoeGemm => "fused_q2k_moe_gemm",
+            Self::FusedQ3kMoeGemm => "fused_q3k_moe_gemm",
+            Self::FusedQ4kMoeGemm => "fused_q4k_moe_gemm",
+            Self::FusedQ6kMoeGemm => "fused_q6k_moe_gemm",
+            Self::FusedQ80MoeGemm => "fused_q8_0_moe_gemm",
+            Self::DequantF32 => "dequant_f32",
+            Self::DequantF16 => "dequant_f16",
+            Self::DequantBf16 => "dequant_bf16",
+            Self::DequantQ40 => "dequant_q4_0",
+            Self::DequantQ41 => "dequant_q4_1",
+            Self::DequantQ50 => "dequant_q5_0",
+            Self::DequantQ51 => "dequant_q5_1",
+            Self::DequantQ80 => "dequant_q8_0",
+            Self::DequantQ81 => "dequant_q8_1",
+            Self::DequantQ2K => "dequant_q2k",
+            Self::DequantQ3K => "dequant_q3k",
+            Self::DequantQ4K => "dequant_q4k",
+            Self::DequantQ5K => "dequant_q5k",
+            Self::DequantQ6K => "dequant_q6k",
+            Self::DequantQ8K => "dequant_q8k",
             Self::RotaryEmbInt => "rotary_emb_int",
             Self::ArgsortSlang => "argsort",
             Self::Pool2dSlang => "pool2d",
