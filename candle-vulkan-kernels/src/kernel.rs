@@ -441,6 +441,50 @@ pub enum KernelName {
     AffineCoopMatBf16,
     AffineCoopMatBf16Conv,
     QuantizeLhsI8F32,
+    Dp4aProbe,
+    GemmQ4_0CoopMat,
+    GemmQ4_1CoopMat,
+    GemmQ5_0CoopMat,
+    GemmQ8_0CoopMat,
+    GemmQ4kCoopMat,
+    GemmQ5kCoopMat,
+    GemmQ6kCoopMat,
+    GemmFp8CoopMat,
+    FusedQ40GemmF32,
+    FusedQ4kGemmF32,
+    FusedQ40GemmMF32,
+    FusedQ4kGemmMF32,
+    FusedQ50GemmF32,
+    FusedQ51GemmF32,
+    FusedQ80GemmF32,
+    FusedQ80GemmDp4aF32,
+    FusedQ81GemmF32,
+    FusedQ5kGemmF32,
+    FusedQ8kGemmF32,
+    FusedQ5kGemmMF32,
+    FusedQ6kGemmF32,
+    FusedQ6kGemmMF32,
+    FusedQ8kGemmMF32,
+    FusedQ2kMoeGemmF32,
+    FusedQ3kMoeGemmF32,
+    FusedQ4kMoeGemmF32,
+    FusedQ6kMoeGemmF32,
+    FusedQ80MoeGemmF32,
+    DequantF32,
+    DequantF16,
+    DequantBf16,
+    DequantQ40,
+    DequantQ41,
+    DequantQ50,
+    DequantQ51,
+    DequantQ80,
+    DequantQ81,
+    DequantQ2K,
+    DequantQ3K,
+    DequantQ4K,
+    DequantQ5K,
+    DequantQ6K,
+    DequantQ8K,
     RotaryEmbInt,
     AvgPool2dF32,
     MaxPool2dF32,
@@ -920,6 +964,50 @@ impl AsRef<str> for KernelName {
             | Self::AffineCoopMatBf16
             | Self::AffineCoopMatBf16Conv
             | Self::QuantizeLhsI8F32
+            | Self::Dp4aProbe
+            | Self::GemmQ4_0CoopMat
+            | Self::GemmQ4_1CoopMat
+            | Self::GemmQ5_0CoopMat
+            | Self::GemmQ8_0CoopMat
+            | Self::GemmQ4kCoopMat
+            | Self::GemmQ5kCoopMat
+            | Self::GemmQ6kCoopMat
+            | Self::GemmFp8CoopMat
+            | Self::FusedQ40GemmF32
+            | Self::FusedQ4kGemmF32
+            | Self::FusedQ40GemmMF32
+            | Self::FusedQ4kGemmMF32
+            | Self::FusedQ50GemmF32
+            | Self::FusedQ51GemmF32
+            | Self::FusedQ80GemmF32
+            | Self::FusedQ80GemmDp4aF32
+            | Self::FusedQ81GemmF32
+            | Self::FusedQ5kGemmF32
+            | Self::FusedQ8kGemmF32
+            | Self::FusedQ5kGemmMF32
+            | Self::FusedQ6kGemmF32
+            | Self::FusedQ6kGemmMF32
+            | Self::FusedQ8kGemmMF32
+            | Self::FusedQ2kMoeGemmF32
+            | Self::FusedQ3kMoeGemmF32
+            | Self::FusedQ4kMoeGemmF32
+            | Self::FusedQ6kMoeGemmF32
+            | Self::FusedQ80MoeGemmF32
+            | Self::DequantF32
+            | Self::DequantF16
+            | Self::DequantBf16
+            | Self::DequantQ40
+            | Self::DequantQ41
+            | Self::DequantQ50
+            | Self::DequantQ51
+            | Self::DequantQ80
+            | Self::DequantQ81
+            | Self::DequantQ2K
+            | Self::DequantQ3K
+            | Self::DequantQ4K
+            | Self::DequantQ5K
+            | Self::DequantQ6K
+            | Self::DequantQ8K
             | Self::RotaryEmbInt
             | Self::RmsNorm
             | Self::AddRmsNorm
@@ -1382,7 +1470,15 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         | KernelName::GemmCoopMatF16Conv
         | KernelName::GemmCoopMatBf16Conv
         | KernelName::GemmCoopMatWgF16
-        | KernelName::GemmCoopMatWgBf16 => 3,
+        | KernelName::GemmCoopMatWgBf16
+        | KernelName::GemmQ4_0CoopMat
+        | KernelName::GemmQ4_1CoopMat
+        | KernelName::GemmQ5_0CoopMat
+        | KernelName::GemmQ8_0CoopMat
+        | KernelName::GemmQ4kCoopMat
+        | KernelName::GemmQ5kCoopMat
+        | KernelName::GemmQ6kCoopMat
+        | KernelName::GemmFp8CoopMat => 3,
         KernelName::AffineCoopMatWgF16
         | KernelName::AffineCoopMatWgBf16
         | KernelName::AffineCoopMatF16
@@ -1390,6 +1486,42 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         | KernelName::AffineCoopMatBf16
         | KernelName::AffineCoopMatBf16Conv => 4,
         KernelName::QuantizeLhsI8F32 => 3,
+        KernelName::FusedQ40GemmF32
+        | KernelName::FusedQ4kGemmF32
+        | KernelName::FusedQ40GemmMF32
+        | KernelName::FusedQ4kGemmMF32
+        | KernelName::FusedQ50GemmF32
+        | KernelName::FusedQ51GemmF32
+        | KernelName::FusedQ80GemmF32
+        | KernelName::FusedQ81GemmF32
+        | KernelName::FusedQ5kGemmF32
+        | KernelName::FusedQ8kGemmF32
+        | KernelName::FusedQ5kGemmMF32
+        | KernelName::FusedQ6kGemmF32
+        | KernelName::FusedQ6kGemmMF32
+        | KernelName::FusedQ8kGemmMF32 => 3,
+        KernelName::FusedQ80GemmDp4aF32 => 4,
+        KernelName::FusedQ2kMoeGemmF32
+        | KernelName::FusedQ3kMoeGemmF32
+        | KernelName::FusedQ4kMoeGemmF32
+        | KernelName::FusedQ6kMoeGemmF32
+        | KernelName::FusedQ80MoeGemmF32 => 4,
+        KernelName::DequantF32
+        | KernelName::DequantF16
+        | KernelName::DequantBf16
+        | KernelName::DequantQ40
+        | KernelName::DequantQ41
+        | KernelName::DequantQ50
+        | KernelName::DequantQ51
+        | KernelName::DequantQ80
+        | KernelName::DequantQ81
+        | KernelName::DequantQ2K
+        | KernelName::DequantQ3K
+        | KernelName::DequantQ4K
+        | KernelName::DequantQ5K
+        | KernelName::DequantQ6K
+        | KernelName::DequantQ8K => 2,
+        KernelName::Dp4aProbe => 3,
         KernelName::UpsampleBilinear2dF16
         | KernelName::UpsampleBilinear2dF32
         | KernelName::UpsampleBilinear2dF64

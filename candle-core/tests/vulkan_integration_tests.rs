@@ -3031,3 +3031,504 @@ fn test_vulkan_fused_rms_norm_kernels() {
         }
     }
 }
+
+/// Dequantize test: for each `GgmlDType`, quantize a deterministic f32 tensor
+/// on the CPU, dequantize on the CPU (the reference), then load the same raw
+/// quantized bytes onto the Vulkan device and dequantize there. The two
+/// dequantizations must agree. This validates all 15 Slang dequantize kernels.
+#[test]
+fn test_vulkan_dequantize_all_dtypes() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(vk_dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu_dev = candle_core::Device::Cpu;
+    let dtypes: [candle_core::quantized::GgmlDType; 15] = [
+        candle_core::quantized::GgmlDType::F32,
+        candle_core::quantized::GgmlDType::F16,
+        candle_core::quantized::GgmlDType::BF16,
+        candle_core::quantized::GgmlDType::Q4_0,
+        candle_core::quantized::GgmlDType::Q4_1,
+        candle_core::quantized::GgmlDType::Q5_0,
+        candle_core::quantized::GgmlDType::Q5_1,
+        candle_core::quantized::GgmlDType::Q8_0,
+        candle_core::quantized::GgmlDType::Q8_1,
+        candle_core::quantized::GgmlDType::Q2K,
+        candle_core::quantized::GgmlDType::Q3K,
+        candle_core::quantized::GgmlDType::Q4K,
+        candle_core::quantized::GgmlDType::Q5K,
+        candle_core::quantized::GgmlDType::Q6K,
+        candle_core::quantized::GgmlDType::Q8K,
+    ];
+    for dtype in dtypes {
+        let tol = match dtype {
+            candle_core::quantized::GgmlDType::F32
+            | candle_core::quantized::GgmlDType::F16
+            | candle_core::quantized::GgmlDType::BF16 => 0.0,
+            _ => 1e-3,
+        };
+        let block = dtype.block_size();
+        let n_blocks = 4usize;
+        let elem_count = n_blocks * block;
+        let base: Vec<f32> = (0..elem_count).map(|i| (i as f32) * 0.13 - 3.0).collect();
+        let src = candle_core::Tensor::new(base.as_slice(), &cpu_dev).unwrap();
+        let cpu_q = candle_core::quantized::QTensor::quantize(&src, dtype).unwrap();
+        let ref_vals: Vec<f32> = cpu_q
+            .dequantize(&cpu_dev)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let bytes = cpu_q.data().unwrap();
+        let vk_storage =
+            candle_core::quantized::QStorage::from_data(bytes, &vk_dev, dtype).unwrap();
+        let vk_q = candle_core::quantized::QTensor::new(vk_storage, elem_count).unwrap();
+        let vk_vals: Vec<f32> = vk_q
+            .dequantize(&vk_dev)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(vk_vals.len(), ref_vals.len(), "{dtype:?} length mismatch");
+        let max_diff = vk_vals
+            .iter()
+            .zip(ref_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= tol,
+            "{dtype:?}: Vulkan dequantize max diff {max_diff} exceeds tolerance {tol}"
+        );
+        tracing::debug!("Vulkan device {gpu_id} dequantize {dtype:?} OK (max_diff={max_diff})");
+    }
+}
+
+/// Quantized matmul (fwd) test: for each `GgmlDType`, quantize a `(n, k)`
+/// weight matrix on the CPU, run the quantized matmul `x @ w^T` on Vulkan, and
+/// compare against the CPU reference computed with the dequantized weights.
+/// This validates `QVulkanStorage::fwd` for all 15 dtypes.
+#[test]
+fn test_vulkan_quantized_matmul() {
+    use candle_core::Module;
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(vk_dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu_dev = candle_core::Device::Cpu;
+    let dtypes: [candle_core::quantized::GgmlDType; 15] = [
+        candle_core::quantized::GgmlDType::F32,
+        candle_core::quantized::GgmlDType::F16,
+        candle_core::quantized::GgmlDType::BF16,
+        candle_core::quantized::GgmlDType::Q4_0,
+        candle_core::quantized::GgmlDType::Q4_1,
+        candle_core::quantized::GgmlDType::Q5_0,
+        candle_core::quantized::GgmlDType::Q5_1,
+        candle_core::quantized::GgmlDType::Q8_0,
+        candle_core::quantized::GgmlDType::Q8_1,
+        candle_core::quantized::GgmlDType::Q2K,
+        candle_core::quantized::GgmlDType::Q3K,
+        candle_core::quantized::GgmlDType::Q4K,
+        candle_core::quantized::GgmlDType::Q5K,
+        candle_core::quantized::GgmlDType::Q6K,
+        candle_core::quantized::GgmlDType::Q8K,
+    ];
+    // (k, n) shapes: (256, 64) is a single quantized block per column;
+    // k=1024 spans four blocks per column (multi-block indexing); n=1000 is
+    // not a multiple of the 32-wide tile. m=1 exercises the fused
+    // dequant+GEMM path (decode) for Q4_0 and Q4_K; m=4 exercises the
+    // materialize-then-GEMM path.
+    for &(k, n) in &[
+        (256usize, 64usize),
+        (1024usize, 64usize),
+        (1024usize, 1024usize),
+        (1024usize, 1000usize),
+    ] {
+        for m in [1usize, 4, 16, 17] {
+            for dtype in dtypes {
+                let w_vals: Vec<f32> = (0..n * k).map(|i| (i as f32) * 0.11 - 2.0).collect();
+                let w_cpu = candle_core::Tensor::new(w_vals.as_slice(), &cpu_dev)
+                    .unwrap()
+                    .reshape((n, k))
+                    .unwrap();
+                let x_vals: Vec<f32> = (0..m * k).map(|i| (i as f32) * 0.17 - 1.0).collect();
+                let x_cpu = candle_core::Tensor::new(x_vals.as_slice(), &cpu_dev)
+                    .unwrap()
+                    .reshape((m, k))
+                    .unwrap();
+                let w_q_cpu = candle_core::quantized::QTensor::quantize(&w_cpu, dtype).unwrap();
+                let w_deq_cpu = w_q_cpu.dequantize(&cpu_dev).unwrap();
+                let ref_t = x_cpu.matmul(&w_deq_cpu.t().unwrap()).unwrap();
+                let ref_vals: Vec<f32> = ref_t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                let bytes = w_q_cpu.data().unwrap();
+                let w_q_storage =
+                    candle_core::quantized::QStorage::from_data(bytes, &vk_dev, dtype).unwrap();
+                let w_q_vk = candle_core::quantized::QTensor::new(w_q_storage, (n, k)).unwrap();
+                let qm = candle_core::quantized::QMatMul::from_qtensor(w_q_vk).unwrap();
+                let x_vk = candle_core::Tensor::new(x_vals.as_slice(), &vk_dev)
+                    .unwrap()
+                    .reshape((m, k))
+                    .unwrap();
+                let out = qm.forward(&x_vk).unwrap();
+                let out_vals: Vec<f32> = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                assert_eq!(
+                    out_vals.len(),
+                    ref_vals.len(),
+                    "{dtype:?} matmul length mismatch"
+                );
+                let max_err = out_vals
+                    .iter()
+                    .zip(ref_vals.iter())
+                    .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err <= 1e-3,
+                    "{dtype:?} m={m} k={k} n={n}: Vulkan quantized matmul max_err {max_err} exceeds 1e-3"
+                );
+                tracing::debug!(
+                    "Vulkan device {gpu_id} quantized matmul {dtype:?} m={m} k={k} n={n} OK (max_err={max_err})"
+                );
+            }
+        }
+    }
+}
+
+/// Fused routed-MoE quantized GEMM: for each fused-MoE dtype, quantize a few
+/// distinct (n, k) expert weight matrices, route (num_routes,) inputs to them,
+/// run `QVulkanStorage::fused_moe_gemm`, and compare against the CPU reference
+/// computed with the dequantized expert weights.
+#[test]
+fn test_vulkan_moe_gemm() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(vk_dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let vk_device = match &vk_dev {
+        candle_core::Device::Vulkan(v) => v.clone(),
+        _ => unreachable!(),
+    };
+    let cpu_dev = candle_core::Device::Cpu;
+    let experts = 3usize;
+    let n = 64usize;
+    let k = 512usize; // multiple of the 256/32 block sizes across the dtypes
+    let num_routes = 5usize;
+    let dtypes = [
+        candle_core::quantized::GgmlDType::Q2K,
+        candle_core::quantized::GgmlDType::Q3K,
+        candle_core::quantized::GgmlDType::Q4K,
+        candle_core::quantized::GgmlDType::Q6K,
+        candle_core::quantized::GgmlDType::Q8_0,
+    ];
+    for dtype in dtypes {
+        // Distinct (n, k) f32 weights per expert; quantize each on the CPU and
+        // concatenate the quantized bytes into the (experts, n, k) storage.
+        let mut expert_deq: Vec<Vec<f32>> = Vec::new();
+        let mut all_bytes: Vec<u8> = Vec::new();
+        for e in 0..experts {
+            let w: Vec<f32> = (0..n * k)
+                .map(|i| i as f32 * 0.11 + e as f32 * 1.7 - 5.0)
+                .collect();
+            let w_t = candle_core::Tensor::new(w.as_slice(), &cpu_dev)
+                .unwrap()
+                .reshape((n, k))
+                .unwrap();
+            let q = candle_core::quantized::QTensor::quantize(&w_t, dtype).unwrap();
+            expert_deq.push(
+                q.dequantize(&cpu_dev)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap(),
+            );
+            all_bytes.extend_from_slice(&q.data().unwrap());
+        }
+        let lhs_vals: Vec<f32> = (0..num_routes * k).map(|i| i as f32 * 0.17 - 1.0).collect();
+        let ids_vals: Vec<u32> = (0..num_routes)
+            .map(|r| (r as u32 * 7919) % experts as u32)
+            .collect();
+        let q_storage = candle_core::quantized::QStorage::from_data(
+            std::borrow::Cow::Owned(all_bytes),
+            &vk_dev,
+            dtype,
+        )
+        .unwrap();
+        let candle_core::quantized::QStorage::Vulkan(moe) = q_storage else {
+            panic!("expected Vulkan quantized storage");
+        };
+        let lhs = vk_device.storage_from_slice(&lhs_vals).unwrap();
+        let ids = vk_device.storage_from_slice(&ids_vals).unwrap();
+        let out = moe
+            .fused_moe_gemm(&lhs, &ids, experts, n, k, num_routes)
+            .unwrap();
+        let out_vals = match out.to_cpu_storage().unwrap() {
+            candle_core::CpuStorage::F32(v) => v,
+            _ => panic!("fused moe gemm output must be f32"),
+        };
+        // CPU reference: out[r, j] = sum_i lhs[r, i] * W[ids[r], j, i].
+        let mut ref_vals = vec![0.0f32; num_routes * n];
+        for r in 0..num_routes {
+            let e = ids_vals[r] as usize;
+            let w = &expert_deq[e];
+            for j in 0..n {
+                let mut acc = 0.0;
+                for i in 0..k {
+                    acc += lhs_vals[r * k + i] * w[j * k + i];
+                }
+                ref_vals[r * n + j] = acc;
+            }
+        }
+        assert_eq!(out_vals.len(), ref_vals.len(), "{dtype:?} length mismatch");
+        let max_err = out_vals
+            .iter()
+            .zip(ref_vals.iter())
+            .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 1e-3,
+            "{dtype:?}: Vulkan fused MoE GEMM max_err {max_err} exceeds 1e-3"
+        );
+        tracing::debug!("Vulkan device {gpu_id} fused MoE GEMM {dtype:?} OK (max_err={max_err})");
+    }
+}
+
+/// Quantized embedding test: for each `GgmlDType`, quantize a `(rows, hidden)`
+/// weight matrix on the CPU, gather rows on Vulkan via `QMatMul::embedding`,
+/// and compare against the CPU reference (dequantized weights, index_select).
+/// Covers both the multi-id (whole-matrix dequant + gather) and the single-id
+/// (row-only dequant, decode) paths. Validates `QVulkanStorage::embedding` for
+/// all 15 dtypes.
+#[test]
+fn test_vulkan_quantized_embedding() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(vk_dev) = candle_core::Device::new_vulkan(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu_dev = candle_core::Device::Cpu;
+    let dtypes: [candle_core::quantized::GgmlDType; 15] = [
+        candle_core::quantized::GgmlDType::F32,
+        candle_core::quantized::GgmlDType::F16,
+        candle_core::quantized::GgmlDType::BF16,
+        candle_core::quantized::GgmlDType::Q4_0,
+        candle_core::quantized::GgmlDType::Q4_1,
+        candle_core::quantized::GgmlDType::Q5_0,
+        candle_core::quantized::GgmlDType::Q5_1,
+        candle_core::quantized::GgmlDType::Q8_0,
+        candle_core::quantized::GgmlDType::Q8_1,
+        candle_core::quantized::GgmlDType::Q2K,
+        candle_core::quantized::GgmlDType::Q3K,
+        candle_core::quantized::GgmlDType::Q4K,
+        candle_core::quantized::GgmlDType::Q5K,
+        candle_core::quantized::GgmlDType::Q6K,
+        candle_core::quantized::GgmlDType::Q8K,
+    ];
+    let rows = 16usize;
+    let hidden = 256usize;
+    // Multi-id (prefill) exercises the whole-matrix dequant + gather path;
+    // single-id (decode) exercises the row-only dequant fast path.
+    let id_sets: [Vec<u32>; 4] = [vec![5, 11, 2, 15], vec![9], vec![0], vec![15]];
+    for dtype in dtypes {
+        let w_vals: Vec<f32> = (0..rows * hidden)
+            .map(|i| (i as f32) * 0.07 - 2.0)
+            .collect();
+        let w_cpu = candle_core::Tensor::new(w_vals.as_slice(), &cpu_dev)
+            .unwrap()
+            .reshape((rows, hidden))
+            .unwrap();
+        let w_q_cpu = candle_core::quantized::QTensor::quantize(&w_cpu, dtype).unwrap();
+        let w_deq_cpu = w_q_cpu.dequantize(&cpu_dev).unwrap();
+        let bytes = w_q_cpu.data().unwrap();
+        let w_q_storage =
+            candle_core::quantized::QStorage::from_data(bytes, &vk_dev, dtype).unwrap();
+        let w_q_vk = candle_core::quantized::QTensor::new(w_q_storage, (rows, hidden)).unwrap();
+        let qm = candle_core::quantized::QMatMul::from_qtensor(w_q_vk).unwrap();
+        for ids in &id_sets {
+            let ids_cpu = candle_core::Tensor::new(&ids[..], &cpu_dev).unwrap();
+            let ref_t = w_deq_cpu.index_select(&ids_cpu, 0).unwrap();
+            let ref_vals: Vec<f32> = ref_t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let ids_vk = candle_core::Tensor::new(&ids[..], &vk_dev).unwrap();
+            let out = qm.embedding(&ids_vk).unwrap();
+            let out_vals: Vec<f32> = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(
+                out_vals.len(),
+                ref_vals.len(),
+                "{dtype:?} embedding length mismatch"
+            );
+            let max_err = out_vals
+                .iter()
+                .zip(ref_vals.iter())
+                .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= 1e-5,
+                "{dtype:?}: Vulkan quantized embedding max_err {max_err} exceeds 1e-5"
+            );
+            tracing::debug!(
+                "Vulkan device {gpu_id} quantized embedding {dtype:?} ids={ids:?} OK (max_err={max_err})"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_vulkan_dp4a_probe() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    // 256 packed u32: a[i] packs four i8 = i, b[i] packs i8 = (1,2,3,4).
+    // dot4add_u8packed(a[i], b[i], 0) = i*1 + i*2 + i*3 + i*4 = 10*i. This
+    // proves the VK_KHR_shader_integer_dot_product path (OpUDot,
+    // PackedVectorFormat4x8Bit) actually compiles and runs on the device.
+    let a_data: Vec<u32> = (0..256u32)
+        .map(|i| i | (i << 8) | (i << 16) | (i << 24))
+        .collect();
+    let b_data: Vec<u32> = vec![1u32 | (2u32 << 8) | (3u32 << 16) | (4u32 << 24); 256];
+    let a_storage = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::U32(a_data))
+        .unwrap();
+    let b_storage = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::U32(b_data))
+        .unwrap();
+    let out_storage = device
+        .zeros_impl(&candle_core::Shape::from(256), candle_core::DType::U32)
+        .unwrap();
+    let a_buf = match a_storage.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::U32(b) => b.clone(),
+        _ => panic!("expected U32 storage"),
+    };
+    let b_buf = match b_storage.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::U32(b) => b.clone(),
+        _ => panic!("expected U32 storage"),
+    };
+    let out_buf = match out_storage.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::U32(b) => b.clone(),
+        _ => panic!("expected U32 storage"),
+    };
+    let kernels = device.kernels();
+    device
+        .execute(move |cbb| {
+            candle_vulkan_kernels::call_dp4a_probe_slang(cbb, &kernels, &a_buf, &b_buf, &out_buf)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    let cpu = out_storage.to_cpu_storage().unwrap();
+    let got = cpu.as_slice::<u32>().unwrap().to_vec();
+    let expected: Vec<u32> = (0..256u32).map(|i| i * 10u32).collect();
+    assert_eq!(got, expected, "dp4a probe result mismatch");
+}
+
+#[test]
+fn test_vulkan_dp4a_q8_0_gemm() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let cpu = candle_core::Device::Cpu;
+    // Single-row lhs (decode), k = 64 (two Q8_0 blocks), n = 32 columns.
+    let k = 64usize;
+    let n = 32usize;
+    let lhs: Vec<f32> = (0..k).map(|i| (i % 17) as f32 - 8.0).collect();
+    let w: Vec<f32> = (0..n * k)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+        .collect();
+    // CPU reference: lhs @ dequant(Q8_0(W)).
+    let lhs_cpu = candle_core::Tensor::new(lhs.as_slice(), &cpu)
+        .unwrap()
+        .reshape((1, k))
+        .unwrap();
+    let w_cpu = candle_core::Tensor::new(w.as_slice(), &cpu)
+        .unwrap()
+        .reshape((n, k))
+        .unwrap();
+    let w_q =
+        candle_core::quantized::QTensor::quantize(&w_cpu, candle_core::quantized::GgmlDType::Q8_0)
+            .unwrap();
+    let w_deq = w_q.dequantize(&cpu).unwrap();
+    let ref_t = lhs_cpu.matmul(&w_deq.t().unwrap()).unwrap();
+    let ref_vals: Vec<f32> = ref_t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let w_bytes = w_q.data().unwrap().to_vec();
+    // DP4A path: quantize the lhs to i8, then the integer-dot GEMM.
+    let lhs_s = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(lhs))
+        .unwrap();
+    let lhsq_s = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::U8(vec![0u8; k]))
+        .unwrap();
+    let scale_s = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(vec![0.0f32]))
+        .unwrap();
+    let w_s = device.upload_u8(&w_bytes).unwrap();
+    let out_s = device
+        .storage_from_cpu_storage(&candle_core::CpuStorage::F32(vec![0.0f32; n]))
+        .unwrap();
+    let lhs_b = match lhs_s.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
+        _ => panic!("expected F32"),
+    };
+    let lhsq_b = match lhsq_s.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::U8(b) => b.clone(),
+        _ => panic!("expected U8"),
+    };
+    let scale_b = match scale_s.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
+        _ => panic!("expected F32"),
+    };
+    let out_b = match out_s.buffer() {
+        candle_core::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
+        _ => panic!("expected F32"),
+    };
+    let kernels = device.kernels();
+    let qparams = candle_vulkan_kernels::UnaryParams {
+        count: k as u64,
+        extra: 0.0,
+    };
+    let gparams = candle_vulkan_kernels::push_constants::FusedQuantGemmParams {
+        m: 1,
+        n: n as u64,
+        k: k as u64,
+    };
+    device
+        .execute(move |cbb| {
+            candle_vulkan_kernels::call_quantize_lhs_i8(
+                cbb, &kernels, &lhs_b, &lhsq_b, &scale_b, &qparams,
+            )
+            .map_err(|e| e.to_string())?;
+            candle_vulkan_kernels::call_fused_q8_0_gemm_dp4a(
+                cbb, &kernels, &lhsq_b, &w_s, &scale_b, &out_b, &gparams, n,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .unwrap();
+    let got_cpu = out_s.to_cpu_storage().unwrap();
+    let got = got_cpu.as_slice::<f32>().unwrap();
+    // The activation is quantized to i8, which adds a ~0.4% relative error
+    // on top of the Q8_0 weight quantization; compare loosely.
+    let bads: Vec<(usize, f32, f32)> = got
+        .iter()
+        .zip(ref_vals.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| (*a - *b).abs() > 0.03 * (1.0 + b.abs()))
+        .map(|(i, (a, b))| (i, *a, *b))
+        .collect();
+    assert!(
+        bads.is_empty(),
+        "dp4a q8_0 gemm: {} mismatches, first: {:?}",
+        bads.len(),
+        &bads[..bads.len().min(8)]
+    );
+}

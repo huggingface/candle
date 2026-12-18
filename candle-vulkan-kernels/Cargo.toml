@@ -16,6 +16,7 @@ default = []
 [dependencies]
 thiserror = "2"
 bytemuck = "1"
+half = "2.5.0"
 ash = { workspace = true }
 gpu-allocator = { workspace = true }
 parking_lot = "0.12"

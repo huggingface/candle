@@ -48,13 +48,51 @@ fn run_bench(c: &mut Criterion, device: &Device, dtype: GgmlDType) {
     group.finish();
 }
 
+fn run_prefill_bench(
+    c: &mut Criterion,
+    device: &Device,
+    dtype: GgmlDType,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let lhs = (0..(m * k))
+        .map(|v| v as f32 / (m * k) as f32)
+        .collect::<Vec<_>>();
+    let rhs = (0..(k * n))
+        .map(|v| v as f32 / (n * k) as f32)
+        .collect::<Vec<_>>();
+
+    let lhs = Tensor::from_slice(&lhs, (m, k), device)
+        .unwrap()
+        .to_dtype(candle_core::DType::F16)
+        .unwrap();
+    let rhs = Tensor::from_slice(&rhs, (k, n), device).unwrap();
+
+    let qtensor = quantized::QTensor::quantize(&rhs.t().unwrap(), dtype).unwrap();
+    let matmul = quantized::QMatMul::from_qtensor(qtensor).unwrap();
+
+    let flops = m * n * k;
+
+    let mut group = c.benchmark_group(device.bench_name(format!("qmatmul_prefill_{dtype:?}_m{m}")));
+    group.sample_size(30);
+    group.throughput(Throughput::Bytes(flops as u64));
+    group.bench_function("iter", move |b| {
+        b.iter_custom(|iters| {
+            let start = Instant::now();
+            for _i in 0..iters {
+                run(black_box(&matmul), black_box(&lhs));
+            }
+            device.sync().unwrap();
+            start.elapsed()
+        })
+    });
+    group.finish();
+}
+
 fn criterion_benchmark(c: &mut Criterion) {
     let handler = BenchDeviceHandler::new().unwrap();
-    for device in handler.devices {
-        if device.is_vulkan() {
-            // Quantized matmul kernels on Vulkan are added in V3.
-            continue;
-        }
+    for device in &handler.devices {
         for dtype in [
             GgmlDType::F32,
             GgmlDType::F16,
@@ -69,7 +107,21 @@ fn criterion_benchmark(c: &mut Criterion) {
             GgmlDType::Q5K,
             GgmlDType::Q6K,
         ] {
-            run_bench(c, &device, dtype);
+            run_bench(c, device, dtype);
+        }
+        if matches!(device, Device::Vulkan(_)) {
+            // Prefill (m > 1) F16-activation quantized matmuls: these select
+            // the cooperative-matrix block-load kernels on NVIDIA devices.
+            for (dtype, m) in [
+                (GgmlDType::Q4_0, 128),
+                (GgmlDType::Q8_0, 128),
+                (GgmlDType::Q4K, 128),
+                (GgmlDType::Q4K, 17),
+                (GgmlDType::Q5K, 128),
+                (GgmlDType::Q6K, 128),
+            ] {
+                run_prefill_bench(c, device, dtype, m, 1024, 1024);
+            }
         }
     }
 }
