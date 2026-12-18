@@ -56,8 +56,10 @@ enabled with the `vulkan` feature of `candle-core`.
 The Vulkan runtime and the core/basic operations (transfer, fill, copy, dtype
 conversion, affine, unary, binary, comparison, where, reduce, gather,
 index-add and scatter) live in `candle-vulkan-kernels` and the
-`vulkan` feature. Dense kernels, quantized kernels, and model fast paths are
-added in follow-up PRs.
+`vulkan` feature. Dense operations (convolution, pooling, upsampling, tiled
+and cooperative-matrix GEMM with fused bias epilogues, sorting/argsort, fused
+norms, softmax, sigmoid and rotary embeddings) are also implemented.
+Quantized kernels and model fast paths are added in follow-up PRs.
 
 ### Enabling the feature
 
@@ -427,8 +429,7 @@ CANDLE_BACKEND=vulkan cargo run --release --features vulkan \
 
 Use `CANDLE_BACKEND=cpu` to run the same example on the CPU backend for
 comparison. Quantized and model examples run on the Vulkan backend once the
-dense, quantized, and model fast-path kernels from the follow-up PRs are
-present.
+quantized and model fast-path kernels from the follow-up PRs are present.
 
 ### Development container
 

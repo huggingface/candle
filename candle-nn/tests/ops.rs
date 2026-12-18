@@ -366,21 +366,52 @@ fn sigmoid(device: &Device) -> Result<()> {
     Ok(())
 }
 
-test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
-test_device!(rope, rope_cpu, rope_gpu, rope_metal);
-test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
-test_device!(softmax, softmax_cpu, softmax_gpu, softmax_metal);
-test_device!(rms_norm, rms_norm_cpu, rms_norm_gpu, rms_norm_metal);
-test_device!(rms_norml, rms_norml_cpu, rms_norml_gpu, rms_norml_metal);
+test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal, ropei_vulkan);
+test_device!(rope, rope_cpu, rope_gpu, rope_metal, rope_vulkan);
+test_device!(
+    rope_thd,
+    rope_thd_cpu,
+    rope_thd_gpu,
+    rope_thd_metal,
+    rope_thd_vulkan
+);
+test_device!(
+    softmax,
+    softmax_cpu,
+    softmax_gpu,
+    softmax_metal,
+    softmax_vulkan
+);
+test_device!(
+    rms_norm,
+    rms_norm_cpu,
+    rms_norm_gpu,
+    rms_norm_metal,
+    rms_norm_vulkan
+);
+test_device!(
+    rms_norml,
+    rms_norml_cpu,
+    rms_norml_gpu,
+    rms_norml_metal,
+    rms_norml_vulkan
+);
 test_device!(
     rms_norm_large_magnitude,
     rms_norm_large_magnitude_cpu,
     rms_norm_large_magnitude_gpu,
-    rms_norm_large_magnitude_metal
+    rms_norm_large_magnitude_metal,
+    rms_norm_large_magnitude_vulkan
 );
-test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
-test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
-test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
+test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal, ln_vulkan);
+test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal, lnl_vulkan);
+test_device!(
+    sigmoid,
+    sigmoid_cpu,
+    sigmoid_gpu,
+    sigmoid_metal,
+    sigmoid_vulkan
+);
 
 fn assert_tensor_close(a: &Tensor, b: &Tensor, tol: f32) -> Result<()> {
     let a = a
@@ -426,7 +457,8 @@ test_device!(
     fused_add_rms_norm,
     fused_add_rms_norm_cpu,
     fused_add_rms_norm_gpu,
-    fused_add_rms_norm_metal
+    fused_add_rms_norm_metal,
+    fused_add_rms_norm_vulkan
 );
 
 fn fused_post_norm_add(device: &Device) -> Result<()> {
@@ -452,7 +484,8 @@ test_device!(
     fused_post_norm_add,
     fused_post_norm_add_cpu,
     fused_post_norm_add_gpu,
-    fused_post_norm_add_metal
+    fused_post_norm_add_metal,
+    fused_post_norm_add_vulkan
 );
 
 fn naive_gqa(
@@ -570,5 +603,6 @@ test_device!(
     linear_fused_biases,
     linear_fused_biases_cpu,
     linear_fused_biases_gpu,
-    linear_fused_biases_metal
+    linear_fused_biases_metal,
+    linear_fused_biases_vulkan
 );

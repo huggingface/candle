@@ -54,6 +54,7 @@ fn require_f64(device: &VulkanDevice, op: &str) -> Result<()> {
         ))
     }
 }
+
 /// Uploads `bytes` (`n` elements of `dtype`) to a new device storage via a
 /// host-visible staging buffer and a deferred device copy.
 fn upload_bytes(
@@ -674,6 +675,195 @@ impl VulkanStorage {
         Self::copy_to_host(device, vram)
     }
 
+    /// Shared avg/max 2D pool setup (NCHW, F32, contiguous).
+    fn pool2d(
+        &self,
+        l: &Layout,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
+        name: candle_vulkan_kernels::KernelName,
+        op: &'static str,
+    ) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) {
+            return Err(Error::Vulkan(
+                format!("{op}: only F32 supported on the Vulkan backend").into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, op)?;
+        }
+        let dims = l.dims();
+        if dims.len() != 4 {
+            return Err(Error::Vulkan(
+                format!("{op}: only 4D NCHW layouts supported on the Vulkan backend").into(),
+            ));
+        }
+        let (b_sz, c, h, w) = (dims[0], dims[1], dims[2], dims[3]);
+        let (k_h, k_w) = kernel_size;
+        let (s_h, s_w) = stride;
+        if k_h == 0 || k_w == 0 || s_h == 0 || s_w == 0 {
+            return Err(Error::Vulkan(format!("{op}: zero kernel/stride").into()));
+        }
+        if h < k_h || w < k_w {
+            return Err(Error::Vulkan(
+                format!("{op}: input smaller than the kernel").into(),
+            ));
+        }
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("{op}: non-contiguous layouts not supported on the Vulkan backend")
+                        .into(),
+                ))
+            }
+        };
+        if len != b_sz * c * h * w {
+            return Err(Error::Vulkan(format!("{op}: size mismatch").into()));
+        }
+        let h_out = (h - k_h) / s_h + 1;
+        let w_out = (w - k_w) / s_w + 1;
+        let planes = b_sz * c;
+        let total = planes * h_out * w_out;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params = candle_vulkan_kernels::push_constants::Pool2dParams {
+            planes: planes as u64,
+            h: h as u64,
+            w: w as u64,
+            k_h: k_h as u64,
+            k_w: k_w as u64,
+            s_h: s_h as u64,
+            s_w: s_w as u64,
+            h_out: h_out as u64,
+            w_out: w_out as u64,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let src_buf: BufferView<f32> = match &self.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_pool2d_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::Pool2dSlang,
+                        name,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let name16 = match name {
+                    candle_vulkan_kernels::KernelName::AvgPool2dF32 => {
+                        candle_vulkan_kernels::KernelName::AvgPool2dF16
+                    }
+                    _ => candle_vulkan_kernels::KernelName::MaxPool2dF16,
+                };
+                let src_buf: BufferView<half::f16> = match &self.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_pool2d_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::Pool2dF16,
+                        name16,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let name64 = match name {
+                    candle_vulkan_kernels::KernelName::AvgPool2dF32 => {
+                        candle_vulkan_kernels::KernelName::AvgPool2dF64
+                    }
+                    _ => candle_vulkan_kernels::KernelName::MaxPool2dF64,
+                };
+                let src_buf: BufferView<f64> = match &self.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_pool2d_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::Pool2dF64,
+                        name64,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
     /// GPU scatter-set: `dst[left, idx, right] = src[left, i, right]`.
     fn scatter_set_impl(
         &mut self,
@@ -930,6 +1120,7 @@ impl VulkanStorage {
         Ok(())
     }
 }
+
 impl Drop for VulkanStorage {
     fn drop(&mut self) {
         // Return eligible buffers to the pool so the next op's same-size
@@ -7479,6 +7670,1593 @@ impl BackendStorage for VulkanStorage {
         Ok(out)
     }
 
+    fn conv1d(
+        &self,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConv1D,
+    ) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) || self.dtype != kernel.dtype
+        {
+            return Err(Error::Vulkan(
+                "conv1d: unsupported or mismatched dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "conv1d")?;
+        }
+        // Materialize non-contiguous inputs and kernels first.
+        let in_mat = if matches!(l.strided_blocks(), crate::StridedBlocks::SingleBlock { .. }) {
+            None
+        } else {
+            let elem_count = l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, self.dtype)?;
+            self.copy_strided_src(&mut mat, 0, l)?;
+            Some(mat)
+        };
+        let kernel_mat = if matches!(
+            kernel_l.strided_blocks(),
+            crate::StridedBlocks::SingleBlock { .. }
+        ) {
+            None
+        } else {
+            let elem_count = kernel_l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, kernel.dtype)?;
+            kernel.copy_strided_src(&mut mat, 0, kernel_l)?;
+            Some(mat)
+        };
+        let self_ref: &VulkanStorage = in_mat.as_ref().unwrap_or(self);
+        let kernel_ref: &VulkanStorage = kernel_mat.as_ref().unwrap_or(kernel);
+        let in_l = if in_mat.is_some() {
+            crate::Layout::contiguous_with_offset(l.shape(), 0)
+        } else {
+            l.clone()
+        };
+        let kernel_l = if kernel_mat.is_some() {
+            crate::Layout::contiguous_with_offset(kernel_l.shape(), 0)
+        } else {
+            kernel_l.clone()
+        };
+        let (in_start, in_len) = match in_l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "conv1d: non-contiguous inputs not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let (w_start, w_len) = match kernel_l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "conv1d: non-contiguous kernels not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        if in_len != params.b_size * params.c_in * params.l_in
+            || w_len != params.c_out * params.c_in * params.k_size
+        {
+            return Err(Error::Vulkan(
+                "conv1d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let l_out = params.l_out();
+        let total = params.b_size * params.c_out * l_out;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params_sub = candle_vulkan_kernels::push_constants::ConvParams {
+            b: params.b_size as u64,
+            c_in: params.c_in as u64,
+            c_out: params.c_out as u64,
+            k1: params.k_size as u64,
+            k2: 0,
+            i1: params.l_in as u64,
+            i2: 0,
+            o1: l_out as u64,
+            o2: 0,
+            padding: params.padding as u64,
+            stride: params.stride as u64,
+            dilation: params.dilation as u64,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvSlang,
+                        candle_vulkan_kernels::KernelName::Conv1dF32,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF16,
+                        candle_vulkan_kernels::KernelName::Conv1dF16,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF64,
+                        candle_vulkan_kernels::KernelName::Conv1dF64,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn conv_transpose1d(
+        &self,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConvTranspose1D,
+    ) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) || self.dtype != kernel.dtype
+        {
+            return Err(Error::Vulkan(
+                "conv_transpose1d: unsupported or mismatched dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "conv_transpose1d")?;
+        }
+        // Materialize non-contiguous inputs and kernels first.
+        let in_mat = if matches!(l.strided_blocks(), crate::StridedBlocks::SingleBlock { .. }) {
+            None
+        } else {
+            let elem_count = l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, self.dtype)?;
+            self.copy_strided_src(&mut mat, 0, l)?;
+            Some(mat)
+        };
+        let kernel_mat = if matches!(
+            kernel_l.strided_blocks(),
+            crate::StridedBlocks::SingleBlock { .. }
+        ) {
+            None
+        } else {
+            let elem_count = kernel_l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, kernel.dtype)?;
+            kernel.copy_strided_src(&mut mat, 0, kernel_l)?;
+            Some(mat)
+        };
+        let self_ref: &VulkanStorage = in_mat.as_ref().unwrap_or(self);
+        let kernel_ref: &VulkanStorage = kernel_mat.as_ref().unwrap_or(kernel);
+        let in_l = if in_mat.is_some() {
+            crate::Layout::contiguous_with_offset(l.shape(), 0)
+        } else {
+            l.clone()
+        };
+        let kernel_l = if kernel_mat.is_some() {
+            crate::Layout::contiguous_with_offset(kernel_l.shape(), 0)
+        } else {
+            kernel_l.clone()
+        };
+        let (in_start, in_len) =
+            match in_l.strided_blocks() {
+                crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+                _ => return Err(Error::Vulkan(
+                    "conv_transpose1d: non-contiguous inputs not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                )),
+            };
+        let (w_start, w_len) =
+            match kernel_l.strided_blocks() {
+                crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+                _ => return Err(Error::Vulkan(
+                    "conv_transpose1d: non-contiguous kernels not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                )),
+            };
+        if in_len != params.b_size * params.c_in * params.l_in
+            || w_len != params.c_in * params.c_out * params.k_size
+        {
+            return Err(Error::Vulkan(
+                "conv_transpose1d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let l_out = params.l_out();
+        let total = params.b_size * params.c_out * l_out;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params_sub = candle_vulkan_kernels::push_constants::ConvParams {
+            b: params.b_size as u64,
+            c_in: params.c_in as u64,
+            c_out: params.c_out as u64,
+            k1: params.k_size as u64,
+            k2: 0,
+            i1: params.l_in as u64,
+            i2: 0,
+            o1: l_out as u64,
+            o2: 0,
+            padding: params.padding as u64,
+            stride: params.stride as u64,
+            dilation: params.dilation as u64,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvSlang,
+                        candle_vulkan_kernels::KernelName::ConvTranspose1dF32,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF16,
+                        candle_vulkan_kernels::KernelName::ConvTranspose1dF16,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF64,
+                        candle_vulkan_kernels::KernelName::ConvTranspose1dF64,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn conv2d(
+        &self,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConv2D,
+    ) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) || self.dtype != kernel.dtype
+        {
+            return Err(Error::Vulkan(
+                "conv2d: unsupported or mismatched dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "conv2d")?;
+        }
+        // Materialize non-contiguous inputs and kernels first.
+        let in_mat = if matches!(l.strided_blocks(), crate::StridedBlocks::SingleBlock { .. }) {
+            None
+        } else {
+            let elem_count = l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, self.dtype)?;
+            self.copy_strided_src(&mut mat, 0, l)?;
+            Some(mat)
+        };
+        let kernel_mat = if matches!(
+            kernel_l.strided_blocks(),
+            crate::StridedBlocks::SingleBlock { .. }
+        ) {
+            None
+        } else {
+            let elem_count = kernel_l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, kernel.dtype)?;
+            kernel.copy_strided_src(&mut mat, 0, kernel_l)?;
+            Some(mat)
+        };
+        let self_ref: &VulkanStorage = in_mat.as_ref().unwrap_or(self);
+        let kernel_ref: &VulkanStorage = kernel_mat.as_ref().unwrap_or(kernel);
+        let in_l = if in_mat.is_some() {
+            crate::Layout::contiguous_with_offset(l.shape(), 0)
+        } else {
+            l.clone()
+        };
+        let kernel_l = if kernel_mat.is_some() {
+            crate::Layout::contiguous_with_offset(kernel_l.shape(), 0)
+        } else {
+            kernel_l.clone()
+        };
+        let (in_start, in_len) = match in_l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "conv2d: non-contiguous inputs not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let (w_start, w_len) = match kernel_l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "conv2d: non-contiguous kernels not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        if in_len != params.b_size * params.c_in * params.i_h * params.i_w
+            || w_len != params.c_out * params.c_in * params.k_h * params.k_w
+        {
+            return Err(Error::Vulkan(
+                "conv2d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (o_h, o_w) = (params.out_h(), params.out_w());
+        let total = params.b_size * params.c_out * o_h * o_w;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params_sub = candle_vulkan_kernels::push_constants::ConvParams {
+            b: params.b_size as u64,
+            c_in: params.c_in as u64,
+            c_out: params.c_out as u64,
+            k1: params.k_h as u64,
+            k2: params.k_w as u64,
+            i1: params.i_h as u64,
+            i2: params.i_w as u64,
+            o1: o_h as u64,
+            o2: o_w as u64,
+            padding: params.padding as u64,
+            stride: params.stride as u64,
+            dilation: params.dilation as u64,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvSlang,
+                        candle_vulkan_kernels::KernelName::Conv2dF32,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF16,
+                        candle_vulkan_kernels::KernelName::Conv2dF16,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF64,
+                        candle_vulkan_kernels::KernelName::Conv2dF64,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn conv_transpose2d(
+        &self,
+        l: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &crate::conv::ParamsConvTranspose2D,
+    ) -> Result<Self> {
+        if !matches!(
+            self.dtype,
+            DType::F32 | DType::F16 | DType::F64 | DType::BF16
+        ) || self.dtype != kernel.dtype
+        {
+            return Err(Error::Vulkan(
+                "conv_transpose2d: unsupported or mismatched dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "conv_transpose2d")?;
+        }
+        // Materialize non-contiguous inputs and kernels first.
+        let in_mat = if matches!(l.strided_blocks(), crate::StridedBlocks::SingleBlock { .. }) {
+            None
+        } else {
+            let elem_count = l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, self.dtype)?;
+            self.copy_strided_src(&mut mat, 0, l)?;
+            Some(mat)
+        };
+        let kernel_mat = if matches!(
+            kernel_l.strided_blocks(),
+            crate::StridedBlocks::SingleBlock { .. }
+        ) {
+            None
+        } else {
+            let elem_count = kernel_l.shape().elem_count();
+            let mut mat = VulkanStorage::new(&self.device, elem_count, kernel.dtype)?;
+            kernel.copy_strided_src(&mut mat, 0, kernel_l)?;
+            Some(mat)
+        };
+        let self_ref: &VulkanStorage = in_mat.as_ref().unwrap_or(self);
+        let kernel_ref: &VulkanStorage = kernel_mat.as_ref().unwrap_or(kernel);
+        let in_l = if in_mat.is_some() {
+            crate::Layout::contiguous_with_offset(l.shape(), 0)
+        } else {
+            l.clone()
+        };
+        let kernel_l = if kernel_mat.is_some() {
+            crate::Layout::contiguous_with_offset(kernel_l.shape(), 0)
+        } else {
+            kernel_l.clone()
+        };
+        let (in_start, in_len) =
+            match in_l.strided_blocks() {
+                crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+                _ => return Err(Error::Vulkan(
+                    "conv_transpose2d: non-contiguous inputs not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                )),
+            };
+        let (w_start, w_len) =
+            match kernel_l.strided_blocks() {
+                crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+                _ => return Err(Error::Vulkan(
+                    "conv_transpose2d: non-contiguous kernels not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                )),
+            };
+        if in_len != params.b_size * params.c_in * params.i_h * params.i_w
+            || w_len != params.c_in * params.c_out * params.k_h * params.k_w
+        {
+            return Err(Error::Vulkan(
+                "conv_transpose2d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (o_h, o_w) = (params.out_h(), params.out_w());
+        let total = params.b_size * params.c_out * o_h * o_w;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params_sub = candle_vulkan_kernels::push_constants::ConvParams {
+            b: params.b_size as u64,
+            c_in: params.c_in as u64,
+            c_out: params.c_out as u64,
+            k1: params.k_h as u64,
+            k2: params.k_w as u64,
+            i1: params.i_h as u64,
+            i2: params.i_w as u64,
+            o1: o_h as u64,
+            o2: o_w as u64,
+            padding: params.padding as u64,
+            stride: params.stride as u64,
+            dilation: params.dilation as u64,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let in_buf: BufferView<f32> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f32> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvSlang,
+                        candle_vulkan_kernels::KernelName::ConvTranspose2dF32,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let in_buf: BufferView<half::f16> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<half::f16> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF16,
+                        candle_vulkan_kernels::KernelName::ConvTranspose2dF16,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let in_buf: BufferView<f64> = match &self_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<f64> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvF64,
+                        candle_vulkan_kernels::KernelName::ConvTranspose2dF64,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::BF16 => {
+                let in_buf: BufferView<half::bf16> = match &self_ref.buffer {
+                    VulkanStorageBuffer::BF16(b) => {
+                        b.clone().slice(in_start as u64..(in_start + in_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let w_buf: BufferView<half::bf16> = match &kernel_ref.buffer {
+                    VulkanStorageBuffer::BF16(b) => {
+                        b.clone().slice(w_start as u64..(w_start + w_len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::bf16> = match &out.buffer {
+                    VulkanStorageBuffer::BF16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_conv_slang::<half::bf16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::ConvBf16,
+                        candle_vulkan_kernels::KernelName::ConvTranspose2dBf16,
+                        &in_buf,
+                        &w_buf,
+                        &out_buf,
+                        &params_sub,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn avg_pool2d(
+        &self,
+        l: &Layout,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
+    ) -> Result<Self> {
+        self.pool2d(
+            l,
+            kernel_size,
+            stride,
+            candle_vulkan_kernels::KernelName::AvgPool2dF32,
+            "avg_pool2d",
+        )
+    }
+
+    fn max_pool2d(
+        &self,
+        l: &Layout,
+        kernel_size: (usize, usize),
+        stride: (usize, usize),
+    ) -> Result<Self> {
+        self.pool2d(
+            l,
+            kernel_size,
+            stride,
+            candle_vulkan_kernels::KernelName::MaxPool2dF32,
+            "max_pool2d",
+        )
+    }
+
+    fn upsample_nearest1d(&self, l: &Layout, dst_sz: usize) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) {
+            return Err(Error::Vulkan(
+                "upsample_nearest1d: unsupported dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "upsample_nearest1d")?;
+        }
+        let dims = l.dims();
+        if dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "upsample_nearest1d: only 3D (b, c, sz) layouts supported on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (b_sz, c, src_sz) = (dims[0], dims[1], dims[2]);
+        if src_sz == 0 {
+            return Err(Error::Vulkan(
+                "upsample_nearest1d: empty source".to_string().into(),
+            ));
+        }
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => return Err(Error::Vulkan(
+                "upsample_nearest1d: non-contiguous layouts not supported on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            )),
+        };
+        if len != b_sz * c * src_sz {
+            return Err(Error::Vulkan(
+                "upsample_nearest1d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let planes = b_sz * c;
+        let total = planes * dst_sz;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params = candle_vulkan_kernels::UpsampleParams {
+            planes: planes as u64,
+            d0: src_sz as u64,
+            d1: dst_sz as u64,
+            d2: 0,
+            d3: 0,
+            scale_h: 0.0,
+            scale_w: 0.0,
+            align: 0,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let src_buf: BufferView<f32> = match &self.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleSlang,
+                        candle_vulkan_kernels::KernelName::UpsampleNearest1dF32,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleF16,
+                        candle_vulkan_kernels::KernelName::UpsampleNearest1dF16,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let src_buf: BufferView<f64> = match &self.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleF64,
+                        candle_vulkan_kernels::KernelName::UpsampleNearest1dF64,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn upsample_nearest2d(&self, l: &Layout, dst_h: usize, dst_w: usize) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) {
+            return Err(Error::Vulkan(
+                "upsample_nearest2d: unsupported dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "upsample_nearest2d")?;
+        }
+        let dims = l.dims();
+        if dims.len() != 4 {
+            return Err(Error::Vulkan(
+                "upsample_nearest2d: only 4D NCHW layouts supported on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (b_sz, c, src_h, src_w) = (dims[0], dims[1], dims[2], dims[3]);
+        if src_h == 0 || src_w == 0 {
+            return Err(Error::Vulkan(
+                "upsample_nearest2d: empty source".to_string().into(),
+            ));
+        }
+        if !matches!(l.strided_blocks(), crate::StridedBlocks::SingleBlock { .. }) {
+            let elem_count = l.shape().elem_count();
+            let mut materialized = VulkanStorage::new(&self.device, elem_count, self.dtype)?;
+            self.copy_strided_src(&mut materialized, 0, l)?;
+            let mat_l = crate::Layout::contiguous_with_offset(l.shape(), 0);
+            return materialized.upsample_nearest2d(&mat_l, dst_h, dst_w);
+        }
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => unreachable!(),
+        };
+        if len != b_sz * c * src_h * src_w {
+            return Err(Error::Vulkan(
+                "upsample_nearest2d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let planes = b_sz * c;
+        let total = planes * dst_h * dst_w;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params = candle_vulkan_kernels::UpsampleParams {
+            planes: planes as u64,
+            d0: src_h as u64,
+            d1: src_w as u64,
+            d2: dst_h as u64,
+            d3: dst_w as u64,
+            scale_h: 0.0,
+            scale_w: 0.0,
+            align: 0,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let src_buf: BufferView<f32> = match &self.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleSlang,
+                        candle_vulkan_kernels::KernelName::UpsampleNearest2dF32,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleF16,
+                        candle_vulkan_kernels::KernelName::UpsampleNearest2dF16,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let src_buf: BufferView<f64> = match &self.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleF64,
+                        candle_vulkan_kernels::KernelName::UpsampleNearest2dF64,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn upsample_bilinear2d(
+        &self,
+        l: &Layout,
+        target_h: usize,
+        target_w: usize,
+        align_corners: bool,
+        scale_h_factor: Option<f64>,
+        scale_w_factor: Option<f64>,
+    ) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::F64) {
+            return Err(Error::Vulkan(
+                "upsample_bilinear2d: unsupported dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "upsample_bilinear2d")?;
+        }
+        let dims = l.dims();
+        if dims.len() != 4 {
+            return Err(Error::Vulkan(
+                "upsample_bilinear2d: only 4D NCHW layouts supported on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (b_sz, c, src_h, src_w) = (dims[0], dims[1], dims[2], dims[3]);
+        if src_h == 0 || src_w == 0 {
+            return Err(Error::Vulkan(
+                "upsample_bilinear2d: empty source".to_string().into(),
+            ));
+        }
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => return Err(Error::Vulkan(
+                "upsample_bilinear2d: non-contiguous layouts not supported on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            )),
+        };
+        if len != b_sz * c * src_h * src_w {
+            return Err(Error::Vulkan(
+                "upsample_bilinear2d: size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        // Same scale computation as the CPU backend.
+        let scale_h = if align_corners {
+            if target_h > 1 {
+                (src_h - 1) as f64 / (target_h - 1) as f64
+            } else {
+                0.0
+            }
+        } else if let Some(f) = scale_h_factor {
+            1.0 / f
+        } else {
+            src_h as f64 / target_h as f64
+        };
+        let scale_w = if align_corners {
+            if target_w > 1 {
+                (src_w - 1) as f64 / (target_w - 1) as f64
+            } else {
+                0.0
+            }
+        } else if let Some(f) = scale_w_factor {
+            1.0 / f
+        } else {
+            src_w as f64 / target_w as f64
+        };
+        let planes = b_sz * c;
+        let total = planes * target_h * target_w;
+        let out = VulkanStorage::new(&self.device, total, self.dtype)?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let kernels = self.device.kernels();
+        let params = candle_vulkan_kernels::UpsampleParams {
+            planes: planes as u64,
+            d0: src_h as u64,
+            d1: src_w as u64,
+            d2: target_h as u64,
+            d3: target_w as u64,
+            scale_h: scale_h as f32,
+            scale_w: scale_w as f32,
+            align: align_corners as u64,
+        };
+        match self.dtype {
+            DType::F32 => {
+                let src_buf: BufferView<f32> = match &self.buffer {
+                    VulkanStorageBuffer::F32(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<f32>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleSlang,
+                        candle_vulkan_kernels::KernelName::UpsampleBilinear2dF32,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let src_buf: BufferView<half::f16> = match &self.buffer {
+                    VulkanStorageBuffer::F16(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<half::f16>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleF16,
+                        candle_vulkan_kernels::KernelName::UpsampleBilinear2dF16,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F64 => {
+                let src_buf: BufferView<f64> = match &self.buffer {
+                    VulkanStorageBuffer::F64(b) => {
+                        b.clone().slice(start as u64..(start + len) as u64)
+                    }
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_upsample_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::UpsampleF64,
+                        candle_vulkan_kernels::KernelName::UpsampleBilinear2dF64,
+                        &src_buf,
+                        &out_buf,
+                        &params,
+                        total,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
     fn gather(&self, l: &Layout, ids: &Self, ids_l: &Layout, dim: usize) -> Result<Self> {
         if self.dtype == DType::F64 {
             require_f64(&self.device, "gather")?;
@@ -8492,6 +10270,527 @@ impl BackendStorage for VulkanStorage {
         let i_c = Layout::contiguous_with_offset(ids_l.dims().to_vec(), ids_start);
         let out = v1_cpu.index_add(&l_c, &ids_cpu, &i_c, &src_cpu, &s_c, dim)?;
         self.device.storage_from_cpu_storage(&out)
+    }
+
+    fn matmul(
+        &self,
+        rhs: &Self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+    ) -> Result<Self> {
+        if self.dtype == DType::F8E4M3 || rhs.dtype == DType::F8E4M3 {
+            return Err(unsupported("matmul with F8E4M3"));
+        }
+        if !matches!(
+            self.dtype,
+            DType::F32 | DType::F16 | DType::F64 | DType::BF16
+        ) || !matches!(
+            rhs.dtype,
+            DType::F32 | DType::F16 | DType::F64 | DType::BF16
+        ) {
+            return Err(Error::Vulkan(
+                "matmul: unsupported or mismatched dtype on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype == DType::F64 || rhs.dtype == DType::F64 {
+            require_f64(&self.device, "matmul")?;
+        }
+        // Convert rhs to match self.dtype if needed. A converted rhs is
+        // a fresh contiguous (b,k,n) buffer: to_dtype materializes
+        // non-contiguous layouts, so it is always in the standard layout.
+        let rhs_converted;
+        let rhs_ref: &VulkanStorage;
+        let rhs_converted_flag: bool;
+        if self.dtype == rhs.dtype {
+            rhs_ref = rhs;
+            rhs_converted_flag = false;
+        } else {
+            rhs_converted = rhs.to_dtype(rhs_l, self.dtype)?;
+            rhs_ref = &rhs_converted;
+            rhs_converted_flag = true;
+        };
+        let (bsz, m, n, k) = bmnk;
+        if m == 0 || n == 0 || k == 0 || bsz == 0 {
+            return VulkanStorage::new(&self.device, 0, self.dtype);
+        }
+        if !matches!(
+            lhs_l.strided_blocks(),
+            crate::StridedBlocks::SingleBlock { .. }
+        ) {
+            let lhs_elem = lhs_l.shape().elem_count();
+            let mut lhs_mat = VulkanStorage::new(&self.device, lhs_elem, self.dtype)?;
+            self.copy_strided_src(&mut lhs_mat, 0, lhs_l)?;
+            let lhs_mat_l = crate::Layout::contiguous_with_offset(lhs_l.shape(), 0);
+            return lhs_mat.matmul(rhs, bmnk, &lhs_mat_l, rhs_l);
+        }
+        let (lhs_start, lhs_len) = match lhs_l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "matmul: non-contiguous lhs not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        if lhs_len != bsz * m * k {
+            return Err(Error::Vulkan(
+                "matmul: lhs size mismatch on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let rank = rhs_l.dims().len();
+        if rank < 2 {
+            return Err(Error::Vulkan(
+                "matmul: rank < 2 not supported on the Vulkan backend"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let rs = rhs_l.stride();
+        // Accept a contiguous (b,k,n) rhs or a contiguous (b,n,k) rhs viewed
+        // as (b,k,n) (the transposed case). Anything else is rejected.
+        let standard =
+            rs[rank - 1] == 1 && rs[rank - 2] == n && (rank == 2 || rs[rank - 3] == k * n);
+        let transposed =
+            rs[rank - 2] == 1 && rs[rank - 1] == k && (rank == 2 || rs[rank - 3] == n * k);
+        if !rhs_converted_flag && !standard && !transposed {
+            let rhs_elem = rhs_l.shape().elem_count();
+            let mut rhs_mat = VulkanStorage::new(&self.device, rhs_elem, rhs.dtype)?;
+            rhs.copy_strided_src(&mut rhs_mat, 0, rhs_l)?;
+            let rhs_mat_l = crate::Layout::contiguous_with_offset(rhs_l.shape(), 0);
+            return self.matmul(&rhs_mat, bmnk, lhs_l, &rhs_mat_l);
+        }
+        let rhs_transposed = !rhs_converted_flag && transposed && !standard;
+        let rhs_start = if rhs_converted_flag {
+            0
+        } else {
+            rhs_l.start_offset()
+        };
+        let rhs_len = bsz * n * k;
+        let out = VulkanStorage::new(&self.device, bsz * m * n, self.dtype)?;
+        let kernels = self.device.kernels();
+        match self.dtype {
+            DType::F32 => {
+                let input: BufferView<f32> = match &self.buffer {
+                    VulkanStorageBuffer::F32(b) => b
+                        .clone()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<f32> = match &rhs_ref.buffer {
+                    VulkanStorageBuffer::F32(b) => b
+                        .clone()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f32> = match &out.buffer {
+                    VulkanStorageBuffer::F32(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                // The f32 matmul uses the classic tiled kernel (the
+                // cooperative-matrix path is 16-bit only: on RDNA-class
+                // GPUs f32 matrix shapes are emulated and some drivers
+                // crash while building the pipeline for them).
+                let (source, name) = (
+                    candle_vulkan_kernels::Source::Gemm,
+                    candle_vulkan_kernels::KernelName::GemmF32,
+                );
+                let params = self.gemm_params(bsz, m, n, k, rhs_transposed);
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_gemm_slang::<f32>(
+                        cbb, &kernels, source, name, &input, &rhs_buf, &out_buf, &params, bsz, m,
+                        n, 1,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F16 => {
+                let input: BufferView<half::f16> = match &self.buffer {
+                    VulkanStorageBuffer::F16(b) => b
+                        .clone()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<half::f16> = match &rhs_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => b
+                        .clone()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+
+                // Cooperative-matrix GEMM when the device supports it
+                // and m, k and n are multiples of 16: the cooperative-
+                // matrix load/store stride must be a multiple of the
+                // 16-element tile row (32 bytes for the 16-bit types),
+                // and the lhs rows must not run past the end of the lhs
+                // allocation (cooperativeMatrixRobustBufferAccess is not
+                // exposed by RADV). Otherwise the classic tiled kernel.
+                // Below ~2 GFLOP the cooperative-matrix dispatch overhead
+                // outweighs its throughput advantage, so keep the classic
+                // tiled kernel for small matmuls.
+                let use_coopmat = self.device.coopmat_gemm_available(DType::F16)
+                    && m % 16 == 0
+                    && k % 16 == 0
+                    && n % 16 == 0
+                    && m >= 128
+                    && bsz.saturating_mul(m).saturating_mul(n).saturating_mul(k) >= 1_000_000_000;
+                let params = self.gemm_params(bsz, m, n, k, rhs_transposed);
+                let use_wg = use_coopmat
+                    && self.device.coopmat_workgroup_scope()
+                    && self.device.coopmat_conversions()
+                    && m >= 256
+                    && n >= 1024
+                    && k >= 1024
+                    && m.saturating_mul(n) >= 1_000_000
+                    && m.is_multiple_of(32)
+                    && n.is_multiple_of(32);
+                if use_wg {
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_gemm_wg_coopmat::<half::f16>(
+                            cbb,
+                            &kernels,
+                            candle_vulkan_kernels::Source::GemmCoopMatWgF16,
+                            candle_vulkan_kernels::KernelName::GemmCoopMatWgF16,
+                            &input,
+                            &rhs_buf,
+                            &out_buf,
+                            &params,
+                            bsz,
+                            m,
+                            n,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                } else if use_coopmat {
+                    if self.device.coopmat_conversions() {
+                        // Convert the f32 accumulator to f16 in registers
+                        // and store the f16 tile directly.
+                        let tile_cols = self.device.coopmat_tiles_per_workgroup();
+                        self.device.execute(move |cbb| {
+                            candle_vulkan_kernels::call_gemm_slang::<half::f16>(
+                                cbb,
+                                &kernels,
+                                candle_vulkan_kernels::Source::GemmCoopMatF16Conv,
+                                candle_vulkan_kernels::KernelName::GemmCoopMatF16Conv,
+                                &input,
+                                &rhs_buf,
+                                &out_buf,
+                                &params,
+                                bsz,
+                                m,
+                                n,
+                                tile_cols,
+                            )
+                            .map_err(|e| e.to_string())
+                        })?;
+                    } else {
+                        // Cooperative matrix with an f32 accumulator: accumulate
+                        // in f32 (no per-slab f16 rounding) into an f32 scratch,
+                        // then narrow back to the f16 output tensor.
+                        let out_f32 = self.device.new_f32_buffer(bsz * m * n)?;
+                        let (gemm_out, input, rhs_buf) =
+                            (out_f32.clone(), input.clone(), rhs_buf.clone());
+                        let kernels2 = self.device.kernels();
+                        let tile_cols = self.device.coopmat_tiles_per_workgroup();
+                        self.device.execute(move |cbb| {
+                            candle_vulkan_kernels::call_gemm_coopmat_f32_out::<half::f16>(
+                                cbb,
+                                &kernels2,
+                                candle_vulkan_kernels::Source::GemmCoopMatF16,
+                                candle_vulkan_kernels::KernelName::GemmCoopMatF16,
+                                &input,
+                                &rhs_buf,
+                                &gemm_out,
+                                &params,
+                                bsz,
+                                m,
+                                n,
+                                tile_cols,
+                            )
+                            .map_err(|e| e.to_string())
+                        })?;
+                        self.dispatch_to_dtype::<f32, half::f16>(
+                            &out_f32,
+                            &out_buf,
+                            candle_vulkan_kernels::Source::ToDtypeF32F16,
+                            candle_vulkan_kernels::KernelName::ToDtypeF32F16,
+                            bsz * m * n,
+                        )?;
+                    }
+                } else {
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_gemm_slang::<half::f16>(
+                            cbb,
+                            &kernels,
+                            candle_vulkan_kernels::Source::GemmF16,
+                            candle_vulkan_kernels::KernelName::GemmF16,
+                            &input,
+                            &rhs_buf,
+                            &out_buf,
+                            &params,
+                            bsz,
+                            m,
+                            n,
+                            1,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                }
+            }
+            DType::F64 => {
+                let input: BufferView<f64> = match &self.buffer {
+                    VulkanStorageBuffer::F64(b) => b
+                        .clone()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<f64> = match &rhs_ref.buffer {
+                    VulkanStorageBuffer::F64(b) => b
+                        .clone()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<f64> = match &out.buffer {
+                    VulkanStorageBuffer::F64(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let params = self.gemm_params(bsz, m, n, k, rhs_transposed);
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_gemm_slang::<f64>(
+                        cbb,
+                        &kernels,
+                        candle_vulkan_kernels::Source::GemmF64,
+                        candle_vulkan_kernels::KernelName::GemmF64,
+                        &input,
+                        &rhs_buf,
+                        &out_buf,
+                        &params,
+                        bsz,
+                        m,
+                        n,
+                        1,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::BF16 => {
+                let input: BufferView<half::bf16> = match &self.buffer {
+                    VulkanStorageBuffer::BF16(b) => b
+                        .clone()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<half::bf16> = match &rhs_ref.buffer {
+                    VulkanStorageBuffer::BF16(b) => b
+                        .clone()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::bf16> = match &out.buffer {
+                    VulkanStorageBuffer::BF16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                // BF16 with a short K reduction is faster through the f32
+                // fallback (the f32 GEMM is efficient for these shapes), and
+                // tiny matmuls do not amortize the coopmat dispatch overhead.
+                let use_coopmat = self.device.coopmat_gemm_available(DType::BF16)
+                    && m % 16 == 0
+                    && k % 16 == 0
+                    && n % 16 == 0
+                    && m >= 128
+                    && k >= 64
+                    && bsz.saturating_mul(m).saturating_mul(n).saturating_mul(k) >= 100_000_000;
+                let params = self.gemm_params(bsz, m, n, k, rhs_transposed);
+                let use_wg = use_coopmat
+                    && self.device.coopmat_workgroup_scope()
+                    && self.device.coopmat_conversions()
+                    && m >= 256
+                    && n >= 1024
+                    && k >= 1024
+                    && m.saturating_mul(n) >= 1_000_000
+                    && m.is_multiple_of(32)
+                    && n.is_multiple_of(32);
+                if use_wg {
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_gemm_wg_coopmat::<half::bf16>(
+                            cbb,
+                            &kernels,
+                            candle_vulkan_kernels::Source::GemmCoopMatWgBf16,
+                            candle_vulkan_kernels::KernelName::GemmCoopMatWgBf16,
+                            &input,
+                            &rhs_buf,
+                            &out_buf,
+                            &params,
+                            bsz,
+                            m,
+                            n,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                } else if use_coopmat {
+                    let (source, name) = if self.device.coopmat_conversions() {
+                        (
+                            candle_vulkan_kernels::Source::GemmCoopMatBf16Conv,
+                            candle_vulkan_kernels::KernelName::GemmCoopMatBf16Conv,
+                        )
+                    } else {
+                        (
+                            candle_vulkan_kernels::Source::GemmCoopMatBf16,
+                            candle_vulkan_kernels::KernelName::GemmCoopMatBf16,
+                        )
+                    };
+                    let tile_cols = self.device.coopmat_tiles_per_workgroup();
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_gemm_slang::<half::bf16>(
+                            cbb, &kernels, source, name, &input, &rhs_buf, &out_buf, &params, bsz,
+                            m, n, tile_cols,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                } else {
+                    // No native bf16 cooperative-matrix support (or unaligned
+                    // strides): widen to f32, run the f32 GEMM (f32
+                    // accumulation), and narrow the result back to bf16.
+                    // Widening through f16 instead would lose bf16's
+                    // exponent range (f16 saturates at 65504 and underflows
+                    // below ~6e-5) and accumulate the reduction in the
+                    // narrow f16 type. to_dtype materializes non-contiguous
+                    // layouts, so the widened tensors are contiguous at
+                    // offset 0.
+                    let lhs_f32 = self.to_dtype(lhs_l, DType::F32)?;
+                    let rhs_f32 = rhs_ref.to_dtype(rhs_l, DType::F32)?;
+                    let lhs_f32_l = crate::Layout::contiguous_with_offset(lhs_l.shape(), 0);
+                    let rhs_f32_l = crate::Layout::contiguous_with_offset(rhs_l.shape(), 0);
+                    let out_f32 = lhs_f32.matmul(&rhs_f32, bmnk, &lhs_f32_l, &rhs_f32_l)?;
+                    let out_f32_l = crate::Layout::contiguous_with_offset(&[bsz, m, n], 0);
+                    return out_f32.to_dtype(&out_f32_l, DType::BF16);
+                }
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    format!("dtype checked above (dtype={:?})", self.dtype)
+                        .to_string()
+                        .into(),
+                ))
+            }
+        }
+        Ok(out)
+    }
+
+    fn affine_matmul(
+        &self,
+        rhs: &Self,
+        bias: &Self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+        bias_l: &Layout,
+    ) -> Result<Self> {
+        if self.dtype == DType::F64 {
+            require_f64(&self.device, "affine_matmul")?;
+        }
+        let (bsz, m, n, k) = bmnk;
+        // Fused cooperative-matrix affine (one dispatch instead of
+        // matmul + add) when the device supports it and m, k and n are
+        // multiples of 16 (the cooperative-matrix load/store constraints,
+        // see matmul); anything else falls back to the unfused matmul +
+        // add.
+        let fused_affine_shape = match self.dtype {
+            // F16 matmul has a fast classic path for small/medium
+            // matrices; the fused affine kernel only pays off once the
+            // cooperative-matrix GEMM itself is used.
+            DType::F16 => {
+                m >= 256
+                    && n >= 1024
+                    && k >= 1024
+                    && bsz.saturating_mul(m).saturating_mul(n).saturating_mul(k) >= 400_000_000
+            }
+            // BF16 matmul falls back to f32, so the fused BF16 affine
+            // kernel wins even for small matrices.
+            DType::BF16 => true,
+            _ => false,
+        };
+        if matches!(self.dtype, DType::F16 | DType::BF16)
+            && self.dtype == rhs.dtype
+            && m % 16 == 0
+            && k % 16 == 0
+            && n % 16 == 0
+            && fused_affine_shape
+            && self.device.coopmat_affine_available(self.dtype)
+        {
+            if let Some(out) = self.affine_coopmat(rhs, bias, bmnk, lhs_l, rhs_l, bias_l)? {
+                return Ok(out);
+            }
+        }
+        let out = self.matmul(rhs, bmnk, lhs_l, rhs_l)?;
+        let out_l = if bsz == 1 {
+            crate::Layout::contiguous_with_offset(&[m, n], 0)
+        } else {
+            crate::Layout::contiguous_with_offset(&[bsz, m, n], 0)
+        };
+        // The bias layout must be broadcast to the output shape before
+        // the storage-level binary op (the tensor-level broadcast ops do
+        // this; a raw (n,) layout would be sliced with the output's
+        // element count and run past the bias buffer).
+        let bias_l = bias_l.broadcast_as(out_l.shape())?;
+        out.binary_impl::<crate::op::Add>(bias, &out_l, &bias_l)
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
@@ -9984,83 +12283,1051 @@ impl BackendStorage for VulkanStorage {
         }
         Ok(())
     }
-    // V2/V3/V4 operations are not implemented in the V1 runtime core.
-    fn conv1d(
+}
+
+impl VulkanStorage {
+    /// The 7-element params for the GEMM and affine cooperative-matrix
+    /// kernels, pushed through the pipeline's push constant block.
+    fn gemm_params(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConv1D,
-    ) -> Result<Self> {
-        Err(unsupported("conv1d"))
+        bsz: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        rhs_transposed: bool,
+    ) -> candle_vulkan_kernels::push_constants::GemmParams {
+        candle_vulkan_kernels::push_constants::GemmParams {
+            batch: bsz as u64,
+            m: m as u64,
+            n: n as u64,
+            k: k as u64,
+            rhs_transposed: rhs_transposed as u64,
+            // Dedicated copies of k and n for the cooperative-matrix
+            // Stride operand: RADV miscompiles the cooperative-matrix
+            // load/store when the stride is the same SSA value as the
+            // one feeding the k loop condition.
+            sk: k as u64,
+            sn: n as u64,
+        }
     }
-    fn conv_transpose1d(
+
+    /// The fused cooperative-matrix affine dispatch:
+    /// `out[b, m, n] = lhs[b, m, k] @ rhs[b, k, n] + bias[n]`.
+    /// Returns `None` (and the caller falls back to the unfused
+    /// matmul + add) when the layouts are not the ones the kernel
+    /// handles directly: a single contiguous lhs block, a standard or
+    /// transposed rhs (as in `matmul`), and a contiguous rank-1 bias.
+    fn affine_coopmat(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConvTranspose1D,
-    ) -> Result<Self> {
-        Err(unsupported("conv_transpose1d"))
+        rhs: &Self,
+        bias: &Self,
+        bmnk: (usize, usize, usize, usize),
+        lhs_l: &Layout,
+        rhs_l: &Layout,
+        bias_l: &Layout,
+    ) -> Result<Option<Self>> {
+        let (bsz, m, n, k) = bmnk;
+        if m == 0 || n == 0 || k == 0 || bsz == 0 {
+            return Ok(None);
+        }
+        let (lhs_start, lhs_len) = match lhs_l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } if len == bsz * m * k => {
+                (start_offset, len)
+            }
+            _ => return Ok(None),
+        };
+        let rank = rhs_l.dims().len();
+        if rank < 2 {
+            return Ok(None);
+        }
+        let rs = rhs_l.stride();
+        let standard =
+            rs[rank - 1] == 1 && rs[rank - 2] == n && (rank == 2 || rs[rank - 3] == k * n);
+        let transposed =
+            rs[rank - 2] == 1 && rs[rank - 1] == k && (rank == 2 || rs[rank - 3] == n * k);
+        if !standard && !transposed {
+            return Ok(None);
+        }
+        let rhs_transposed = transposed && !standard;
+        let rhs_start = rhs_l.start_offset();
+        let rhs_len = bsz * n * k;
+        let bias_dims = bias_l.shape().dims();
+        if bias_dims.len() != 1 || bias_dims[0] != n || bias_l.stride()[0] != 1 {
+            return Ok(None);
+        }
+        let bias_len = n;
+        let bias_converted;
+        let bias_start;
+        let bias_ref: &Self = if self.dtype == bias.dtype {
+            bias_start = bias_l.start_offset();
+            bias
+        } else {
+            // The converted bias is a fresh contiguous buffer of exactly `n`
+            // elements at offset 0, so the original view offset must not be
+            // applied to it.
+            bias_converted = bias.to_dtype(bias_l, self.dtype)?;
+            bias_start = 0;
+            &bias_converted
+        };
+        let out = VulkanStorage::new(&self.device, bsz * m * n, self.dtype)?;
+        let kernels = self.device.kernels();
+        let wg_shape = m.saturating_mul(n) >= 1_000_000;
+        let use_wg = self.device.coopmat_workgroup_scope()
+            && self.device.coopmat_conversions()
+            && self.device.coopmat_per_element()
+            && m >= 256
+            && n >= 1024
+            && k >= 1024
+            && wg_shape
+            && m.is_multiple_of(32)
+            && n.is_multiple_of(32);
+        match self.dtype {
+            DType::F16 => {
+                let input: BufferView<half::f16> = match &self.buffer {
+                    VulkanStorageBuffer::F16(b) => b
+                        .clone()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<half::f16> = match &rhs.buffer {
+                    VulkanStorageBuffer::F16(b) => b
+                        .clone()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let bias_buf: BufferView<half::f16> = match &bias_ref.buffer {
+                    VulkanStorageBuffer::F16(b) => b
+                        .clone()
+                        .slice(bias_start as u64..(bias_start + bias_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::f16> = match &out.buffer {
+                    VulkanStorageBuffer::F16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let params = self.gemm_params(bsz, m, n, k, rhs_transposed);
+                if use_wg {
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_affine_wg_coopmat_slang::<half::f16>(
+                            cbb,
+                            &kernels,
+                            candle_vulkan_kernels::Source::AffineCoopMatWgF16,
+                            candle_vulkan_kernels::KernelName::AffineCoopMatWgF16,
+                            &input,
+                            &rhs_buf,
+                            &bias_buf,
+                            &out_buf,
+                            &params,
+                            bsz,
+                            m,
+                            n,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                } else {
+                    let tile_cols = self.device.coopmat_tiles_per_workgroup();
+                    let (source, name) =
+                        if self.device.coopmat_conversions() && self.device.coopmat_per_element() {
+                            (
+                                candle_vulkan_kernels::Source::AffineCoopMatF16Conv,
+                                candle_vulkan_kernels::KernelName::AffineCoopMatF16Conv,
+                            )
+                        } else {
+                            (
+                                candle_vulkan_kernels::Source::AffineCoopMatF16,
+                                candle_vulkan_kernels::KernelName::AffineCoopMatF16,
+                            )
+                        };
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_affine_coopmat_slang::<half::f16>(
+                            cbb, &kernels, source, name, &input, &rhs_buf, &bias_buf, &out_buf,
+                            &params, bsz, m, n, tile_cols,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                }
+            }
+            DType::BF16 => {
+                let input: BufferView<half::bf16> = match &self.buffer {
+                    VulkanStorageBuffer::BF16(b) => b
+                        .clone()
+                        .slice(lhs_start as u64..(lhs_start + lhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let rhs_buf: BufferView<half::bf16> = match &rhs.buffer {
+                    VulkanStorageBuffer::BF16(b) => b
+                        .clone()
+                        .slice(rhs_start as u64..(rhs_start + rhs_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let bias_buf: BufferView<half::bf16> = match &bias_ref.buffer {
+                    VulkanStorageBuffer::BF16(b) => b
+                        .clone()
+                        .slice(bias_start as u64..(bias_start + bias_len) as u64),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let out_buf: BufferView<half::bf16> = match &out.buffer {
+                    VulkanStorageBuffer::BF16(b) => b.clone(),
+                    _ => {
+                        return Err(Error::Vulkan(
+                            "unexpected state on the Vulkan backend".to_string().into(),
+                        ))
+                    }
+                };
+                let params = self.gemm_params(bsz, m, n, k, rhs_transposed);
+                if use_wg {
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_affine_wg_coopmat_slang::<half::bf16>(
+                            cbb,
+                            &kernels,
+                            candle_vulkan_kernels::Source::AffineCoopMatWgBf16,
+                            candle_vulkan_kernels::KernelName::AffineCoopMatWgBf16,
+                            &input,
+                            &rhs_buf,
+                            &bias_buf,
+                            &out_buf,
+                            &params,
+                            bsz,
+                            m,
+                            n,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                } else {
+                    let tile_cols = self.device.coopmat_tiles_per_workgroup();
+                    let (source, name) =
+                        if self.device.coopmat_conversions() && self.device.coopmat_per_element() {
+                            (
+                                candle_vulkan_kernels::Source::AffineCoopMatBf16Conv,
+                                candle_vulkan_kernels::KernelName::AffineCoopMatBf16Conv,
+                            )
+                        } else {
+                            (
+                                candle_vulkan_kernels::Source::AffineCoopMatBf16,
+                                candle_vulkan_kernels::KernelName::AffineCoopMatBf16,
+                            )
+                        };
+                    self.device.execute(move |cbb| {
+                        candle_vulkan_kernels::call_affine_coopmat_slang::<half::bf16>(
+                            cbb, &kernels, source, name, &input, &rhs_buf, &bias_buf, &out_buf,
+                            &params, bsz, m, n, tile_cols,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                }
+            }
+            _ => {
+                return Err(Error::Vulkan(
+                    "dtype checked above (dtype={:?})".to_string().into(),
+                ))
+            }
+        }
+        Ok(Some(out))
     }
-    fn conv2d(
+}
+
+// ============================================================================
+// High-level ops (RMSNorm, softmax, rotary-embedding) for the Vulkan backend.
+// Operands are viewed as f32 (converted if needed), a dedicated Slang kernel
+// is dispatched, and the result is converted back to the original dtype.
+// ============================================================================
+impl VulkanStorage {
+    /// Return a contiguous f32 view of `s` (a no-op if `s` is already f32).
+    /// The returned `Option` keeps the conversion buffer alive when a
+    /// conversion was performed.
+    fn f32_view(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConv2D,
-    ) -> Result<Self> {
-        Err(unsupported("conv2d"))
+        s: &VulkanStorage,
+        l: &Layout,
+    ) -> Result<(BufferView<f32>, Option<VulkanStorage>)> {
+        if s.dtype == DType::F32 {
+            let (start, len) = match l.strided_blocks() {
+                crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+                _ => {
+                    return Err(Error::Vulkan(
+                        "vulkan op: non-contiguous layout not supported"
+                            .to_string()
+                            .into(),
+                    ))
+                }
+            };
+            let buf = match &s.buffer {
+                VulkanStorageBuffer::F32(b) => b.clone().slice(start as u64..(start + len) as u64),
+                _ => return Err(Error::Vulkan("dtype is F32".to_string().into())),
+            };
+            return Ok((buf, None));
+        }
+        let f32 = s.to_dtype(l, DType::F32)?;
+        let buf = match &f32.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => return Err(Error::Vulkan("converted to F32".to_string().into())),
+        };
+        Ok((buf, Some(f32)))
     }
-    fn conv_transpose2d(
+    /// Last-axis argsort: returns the `u32` indices that stably sort
+    /// each row in ascending (`asc`) or descending order. NaN values
+    /// sort last in both directions, matching the CPU reference in
+    /// `sort.rs`.
+    pub fn argsort(&self, l: &Layout, asc: bool) -> Result<Self> {
+        if !matches!(self.dtype, DType::F32) {
+            return Err(Error::Vulkan(
+                format!(
+                    "argsort: only f32 is supported on the Vulkan backend (dtype={:?})",
+                    self.dtype
+                )
+                .into(),
+            ));
+        }
+        let dims = l.shape().dims();
+        let ndim = dims.len();
+        let cols = dims[ndim - 1];
+        let rows: usize = dims[..ndim - 1].iter().product();
+        let (start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "argsort: non-contiguous layouts not supported on the Vulkan backend"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let input: BufferView<f32> = match &self.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone().slice(start as u64..(start + len) as u64),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let out = VulkanStorage::new(&self.device, rows * cols, DType::U32)?;
+        if rows == 0 || cols == 0 {
+            return Ok(out);
+        }
+        let out_u32 = match &out.buffer {
+            VulkanStorageBuffer::U32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let kernels = self.device.kernels();
+        let params = candle_vulkan_kernels::push_constants::ArgsortParams {
+            rows: rows as u64,
+            cols: cols as u64,
+        };
+        let name = if asc {
+            candle_vulkan_kernels::KernelName::ArgsortAscF32
+        } else {
+            candle_vulkan_kernels::KernelName::ArgsortDescF32
+        };
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_argsort_slang(
+                cbb,
+                &kernels,
+                candle_vulkan_kernels::Source::ArgsortSlang,
+                name,
+                &input,
+                &out_u32,
+                &params,
+                rows,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        Ok(out)
+    }
+
+    /// RMSNorm over the last dim: `out[i][j] = x[i][j] / m[i] * alpha[j]`
+    /// with `m[i] = sqrt(sum_j(x[i][j]^2) / n + eps)`.
+    pub fn rms_norm(
         &self,
-        _l: &Layout,
-        _kernel: &Self,
-        _kernel_l: &Layout,
-        _params: &crate::conv::ParamsConvTranspose2D,
+        l: &Layout,
+        alpha: &VulkanStorage,
+        alpha_l: &Layout,
+        eps: f64,
     ) -> Result<Self> {
-        Err(unsupported("conv_transpose2d"))
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() < 2 {
+            return Err(Error::Vulkan(
+                "rms_norm: needs >= 2 dims".to_string().into(),
+            ));
+        }
+        let n = *dims
+            .last()
+            .ok_or_else(|| Error::Vulkan("empty dims".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        if n_rows == 0 || n == 0 {
+            return self.device.zeros_impl(l.shape(), self.dtype);
+        }
+        if l.shape().elem_count() != n_rows * n {
+            return Err(Error::Vulkan(
+                "rms_norm: layout length mismatch".to_string().into(),
+            ));
+        }
+        let out_dtype = self.dtype;
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let (alpha_buf, keep_alpha) = self.f32_view(alpha, alpha_l)?;
+        let out = VulkanStorage::new(&self.device, n_rows * n, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let params = candle_vulkan_kernels::NormParams {
+            n_rows: n_rows as u64,
+            n: n as u64,
+            eps: eps as f32,
+        };
+        let kernels = self.device.kernels();
+        let (input, alpha_buf, out_buf) = (input, alpha_buf, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_rms_norm_slang(
+                cbb,
+                &kernels,
+                Source::RmsNorm,
+                KernelName::RmsNorm,
+                &input,
+                &alpha_buf,
+                &out_buf,
+                &params,
+                n_rows,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_in, keep_alpha));
+        if out_dtype == DType::F32 {
+            return Ok(out);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out.to_dtype(&out_l, out_dtype)
     }
-    fn avg_pool2d(
+
+    /// Fused add + RMSNorm over the last dim. `self` is the residual `x`
+    /// `(n_rows, n)` f32, `h` is the add operand `(n_rows, n)` f32, and
+    /// `alpha` is the RMSNorm weight `(n,)` f32. Returns `(residual, norm)`
+    /// where `residual = x + h` and `norm[i][j] = residual[i][j] / m[i] *
+    /// alpha[j]` with `m[i] = sqrt(sum_j(residual[i][j]^2) / n + eps)`.
+    /// This fuses the residual add and the following RMSNorm into a single
+    /// dispatch.
+    pub fn fused_add_rms_norm(
         &self,
-        _l: &Layout,
-        _kernel_size: (usize, usize),
-        _stride: (usize, usize),
-    ) -> Result<Self> {
-        Err(unsupported("avg_pool2d"))
+        l: &Layout,
+        h: &VulkanStorage,
+        h_l: &Layout,
+        alpha: &VulkanStorage,
+        alpha_l: &Layout,
+        eps: f64,
+    ) -> Result<(Self, Self)> {
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() < 2 {
+            return Err(Error::Vulkan(
+                "fused_add_rms_norm: needs >= 2 dims".to_string().into(),
+            ));
+        }
+        let n = *dims
+            .last()
+            .ok_or_else(|| Error::Vulkan("empty dims".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        if n_rows == 0 || n == 0 {
+            return Err(Error::Vulkan(
+                "fused_add_rms_norm: empty tensor".to_string().into(),
+            ));
+        }
+        if l.shape().elem_count() != n_rows * n {
+            return Err(Error::Vulkan(
+                "fused_add_rms_norm: layout length mismatch"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (x, keep_x) = self.f32_view(self, l)?;
+        let (h_buf, keep_h) = self.f32_view(h, h_l)?;
+        let (alpha_buf, keep_alpha) = self.f32_view(alpha, alpha_l)?;
+        let residual = VulkanStorage::new(&self.device, n_rows * n, DType::F32)?;
+        let norm = VulkanStorage::new(&self.device, n_rows * n, DType::F32)?;
+        let residual_buf = match &residual.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let norm_buf = match &norm.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let params = candle_vulkan_kernels::NormParams {
+            n_rows: n_rows as u64,
+            n: n as u64,
+            eps: eps as f32,
+        };
+        let kernels = self.device.kernels();
+        let (x, h_buf, alpha_buf, residual_buf, norm_buf) =
+            (x, h_buf, alpha_buf, residual_buf, norm_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_add_rms_norm_slang(
+                cbb,
+                &kernels,
+                Source::AddRmsNorm,
+                KernelName::AddRmsNorm,
+                &x,
+                &h_buf,
+                &alpha_buf,
+                &residual_buf,
+                &norm_buf,
+                &params,
+                n_rows,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_x, keep_h, keep_alpha));
+        Ok((residual, norm))
     }
-    fn max_pool2d(
+
+    /// Fused RMSNorm + residual add over the last dim:
+    /// `out[i][j] = x[i][j] + h[i][j] / m[i] * alpha[j]` with
+    /// `m[i] = sqrt(sum_j(h[i][j]^2) / n + eps)`.
+    pub fn fused_post_norm_add(
         &self,
-        _l: &Layout,
-        _kernel_size: (usize, usize),
-        _stride: (usize, usize),
+        l: &Layout,
+        h: &VulkanStorage,
+        h_l: &Layout,
+        alpha: &VulkanStorage,
+        alpha_l: &Layout,
+        eps: f64,
     ) -> Result<Self> {
-        Err(unsupported("max_pool2d"))
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() < 2 {
+            return Err(Error::Vulkan(
+                "fused_post_norm_add: needs >= 2 dims".to_string().into(),
+            ));
+        }
+        let n = *dims
+            .last()
+            .ok_or_else(|| Error::Vulkan("fused_post_norm_add: empty tensor".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        if n_rows == 0 || n == 0 {
+            return Err(Error::Vulkan(
+                "fused_post_norm_add: empty tensor".to_string().into(),
+            ));
+        }
+        if l.shape().elem_count() != n_rows * n {
+            return Err(Error::Vulkan(
+                "fused_post_norm_add: layout length mismatch"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (x, keep_x) = self.f32_view(self, l)?;
+        let (h_buf, keep_h) = self.f32_view(h, h_l)?;
+        let (alpha_buf, keep_alpha) = self.f32_view(alpha, alpha_l)?;
+        let out = VulkanStorage::new(&self.device, n_rows * n, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let params = candle_vulkan_kernels::push_constants::NormParams {
+            n_rows: n_rows as u64,
+            n: n as u64,
+            eps: eps as f32,
+        };
+        let kernels = self.device.kernels();
+        let (x, h_buf, alpha_buf, out_buf) = (x, h_buf, alpha_buf, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_post_rms_norm_add_slang(
+                cbb,
+                &kernels,
+                Source::PostRmsNormAdd,
+                KernelName::PostRmsNormAdd,
+                &x,
+                &h_buf,
+                &alpha_buf,
+                &out_buf,
+                &params,
+                n_rows,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_x, keep_h, keep_alpha));
+        Ok(out)
     }
-    fn upsample_nearest1d(&self, _l: &Layout, _dst_sz: usize) -> Result<Self> {
-        Err(unsupported("upsample_nearest1d"))
-    }
-    fn upsample_nearest2d(&self, _l: &Layout, _dst_h: usize, _dst_w: usize) -> Result<Self> {
-        Err(unsupported("upsample_nearest2d"))
-    }
-    fn upsample_bilinear2d(
+
+    pub fn rope_int(
         &self,
-        _l: &Layout,
-        _dst_h: usize,
-        _dst_w: usize,
-        _align_corners: bool,
-        _scale_h: Option<f64>,
-        _scale_w: Option<f64>,
+        l: &Layout,
+        cos: &VulkanStorage,
+        cos_l: &Layout,
+        sin: &VulkanStorage,
+        sin_l: &Layout,
     ) -> Result<Self> {
-        Err(unsupported("upsample_bilinear2d"))
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() != 4 {
+            return Err(Error::Vulkan(
+                "rope_int: needs 4 dims (b, h, t, d)".to_string().into(),
+            ));
+        }
+        let (b, h, t, d) = (dims[0], dims[1], dims[2], dims[3]);
+        if d < 2 || d % 2 != 0 {
+            return Err(Error::Vulkan(
+                "rope_int: head dim must be even and >= 2"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let n_el = b * h * t * d;
+        if n_el == 0 {
+            return self.device.zeros_impl(l.shape(), self.dtype);
+        }
+        let out_dtype = self.dtype;
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let (cos_buf, keep_cos) = self.f32_view(cos, cos_l)?;
+        let (sin_buf, keep_sin) = self.f32_view(sin, sin_l)?;
+        let out = VulkanStorage::new(&self.device, n_el, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let unbatched = if cos_l.dims().len() == 3 {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let params = candle_vulkan_kernels::push_constants::RotaryEmbIntParams {
+            b: b as u64,
+            h: h as u64,
+            t: t as u64,
+            d: d as u64,
+            unbatched: unbatched as u64,
+        };
+        let kernels = self.device.kernels();
+        let (input, cos_buf, sin_buf, out_buf) = (input, cos_buf, sin_buf, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_rotary_emb_int_slang(
+                cbb,
+                &kernels,
+                Source::RotaryEmbInt,
+                KernelName::RotaryEmbInt,
+                &input,
+                &out_buf,
+                &cos_buf,
+                &sin_buf,
+                &params,
+                n_el,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_in, keep_cos, keep_sin));
+        if out_dtype == DType::F32 {
+            return Ok(out);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out.to_dtype(&out_l, out_dtype)
     }
-    fn matmul(
+
+    /// LayerNorm over the last dim:
+    /// `out[i][j] = (x[i][j] - mean[i]) * inv_std[i] * alpha[j] + beta[j]`
+    /// where `mean[i] = sum_j(x[i][j]) / n`, `var[i] = sum_j(x[i][j]^2) / n - mean[i]^2`,
+    /// `inv_std[i] = 1 / sqrt(var[i] + eps)`.
+    pub fn layer_norm(
         &self,
-        _rhs: &Self,
-        _bmnk: (usize, usize, usize, usize),
-        _lhs_l: &Layout,
-        _rhs_l: &Layout,
+        l: &Layout,
+        alpha: &VulkanStorage,
+        alpha_l: &Layout,
+        beta: &VulkanStorage,
+        beta_l: &Layout,
+        eps: f64,
     ) -> Result<Self> {
-        Err(unsupported("matmul"))
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() < 2 {
+            return Err(Error::Vulkan(
+                "layer_norm: needs >= 2 dims".to_string().into(),
+            ));
+        }
+        let n = *dims
+            .last()
+            .ok_or_else(|| Error::Vulkan("empty dims".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        if n_rows == 0 || n == 0 {
+            return self.device.zeros_impl(l.shape(), self.dtype);
+        }
+        if l.shape().elem_count() != n_rows * n {
+            return Err(Error::Vulkan(
+                "layer_norm: layout length mismatch".to_string().into(),
+            ));
+        }
+        let out_dtype = self.dtype;
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let (alpha_buf, keep_alpha) = self.f32_view(alpha, alpha_l)?;
+        let (beta_buf, keep_beta) = self.f32_view(beta, beta_l)?;
+        let out = VulkanStorage::new(&self.device, n_rows * n, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let params = candle_vulkan_kernels::NormParams {
+            n_rows: n_rows as u64,
+            n: n as u64,
+            eps: eps as f32,
+        };
+        let kernels = self.device.kernels();
+        let (input, alpha_buf, beta_buf, out_buf) = (input, alpha_buf, beta_buf, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_layer_norm_slang(
+                cbb,
+                &kernels,
+                Source::LayerNorm,
+                KernelName::LayerNorm,
+                &input,
+                &alpha_buf,
+                &beta_buf,
+                &out_buf,
+                &params,
+                n_rows,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_in, keep_alpha, keep_beta));
+        if out_dtype == DType::F32 {
+            return Ok(out);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out.to_dtype(&out_l, out_dtype)
+    }
+
+    /// Sigmoid: `out[i] = 1 / (1 + exp(-x[i]))`
+    pub fn sigmoid(&self, l: &Layout) -> Result<Self> {
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dtype = self.dtype;
+        if dtype != DType::F32 && dtype != DType::F16 && dtype != DType::BF16 && dtype != DType::F64
+        {
+            return Err(Error::Vulkan(
+                format!("sigmoid: dtype {:?} not supported", dtype).into(),
+            ));
+        }
+        if !matches!(l.strided_blocks(), crate::StridedBlocks::SingleBlock { .. }) {
+            let elem_count = l.shape().elem_count();
+            let mut materialized = VulkanStorage::new(&self.device, elem_count, self.dtype)?;
+            self.copy_strided_src(&mut materialized, 0, l)?;
+            let mat_layout = crate::Layout::contiguous_with_offset(l.shape(), 0);
+            return materialized.sigmoid(&mat_layout);
+        }
+        let (_start, len) = match l.strided_blocks() {
+            crate::StridedBlocks::SingleBlock { start_offset, len } => (start_offset, len),
+            _ => {
+                return Err(Error::Vulkan(
+                    "sigmoid: non-contiguous layout not supported"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        if len == 0 {
+            return VulkanStorage::new(&self.device, 0, dtype);
+        }
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let out_dtype = dtype;
+        let out_f32 = VulkanStorage::new(&self.device, len, DType::F32)?;
+        let out_buf = match &out_f32.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => return Err(Error::Vulkan("unexpected state".to_string().into())),
+        };
+        let params = candle_vulkan_kernels::push_constants::SigmoidParams { count: len as u64 };
+        let kernels = self.device.kernels();
+        let (input, out_buf) = (input, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_sigmoid_slang(
+                cbb,
+                &kernels,
+                Source::Sigmoid,
+                KernelName::Sigmoid,
+                &input,
+                &out_buf,
+                &params,
+                len,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop(keep_in);
+        if out_dtype == DType::F32 {
+            return Ok(out_f32);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out_f32.to_dtype(&out_l, out_dtype)
+    }
+
+    /// Softmax over the last dim.
+    pub fn softmax_last_dim(&self, l: &Layout) -> Result<Self> {
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.is_empty() {
+            return Err(Error::Vulkan("softmax: needs >= 1 dim".to_string().into()));
+        }
+        let n = *dims
+            .last()
+            .ok_or_else(|| Error::Vulkan("empty dims".to_string().into()))?;
+        let n_rows: usize = dims[..dims.len() - 1].iter().product();
+        if n_rows == 0 || n == 0 {
+            return self.device.zeros_impl(l.shape(), self.dtype);
+        }
+        if l.shape().elem_count() != n_rows * n {
+            return Err(Error::Vulkan(
+                "softmax: layout length mismatch".to_string().into(),
+            ));
+        }
+        let out_dtype = self.dtype;
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let out = VulkanStorage::new(&self.device, n_rows * n, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let params = candle_vulkan_kernels::push_constants::SoftmaxParams {
+            n_rows: n_rows as u64,
+            n: n as u64,
+        };
+        let kernels = self.device.kernels();
+        let (input, out_buf) = (input, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_softmax_slang(
+                cbb,
+                &kernels,
+                Source::Softmax,
+                KernelName::Softmax,
+                &input,
+                &out_buf,
+                &params,
+                n_rows,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop(keep_in);
+        if out_dtype == DType::F32 {
+            return Ok(out);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out.to_dtype(&out_l, out_dtype)
+    }
+
+    /// Rotary embedding (contiguous, non-interleaved, 2D cos/sin).
+    /// `self` is `(b, h, t, d)`; `cos`/`sin` are `(t, d/2)` or `(b, t, d/2)`.
+    pub fn rope(
+        &self,
+        l: &Layout,
+        cos: &VulkanStorage,
+        cos_l: &Layout,
+        sin: &VulkanStorage,
+        sin_l: &Layout,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() != 4 {
+            return Err(Error::Vulkan(
+                "rope: needs 4 dims (b, h, t, d)".to_string().into(),
+            ));
+        }
+        let (b, h, t, d) = (dims[0], dims[1], dims[2], dims[3]);
+        let half = d / 2;
+        if d < 2 || d % 2 != 0 {
+            return Err(Error::Vulkan(
+                "rope: head dim must be even and >= 2".to_string().into(),
+            ));
+        }
+        let n_el = b * h * t * d;
+        if n_el == 0 {
+            return self.device.zeros_impl(l.shape(), self.dtype);
+        }
+        if l.shape().elem_count() != n_el {
+            return Err(Error::Vulkan(
+                "rope: layout length mismatch".to_string().into(),
+            ));
+        }
+        let out_dtype = self.dtype;
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let (cos_buf, keep_cos) = self.f32_view(cos, cos_l)?;
+        let (sin_buf, keep_sin) = self.f32_view(sin, sin_l)?;
+        let out = VulkanStorage::new(&self.device, n_el, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let n_threads = b * h * t * half;
+        let batched = cos_l.dims().len() == 3;
+        let params = candle_vulkan_kernels::push_constants::RopeParams {
+            bh: (b * h) as u64,
+            t: t as u64,
+            d: d as u64,
+            h: h as u64,
+            cs_stride: if batched { (t * half) as u64 } else { 0 },
+        };
+        let name = if batched {
+            KernelName::RopeBatched
+        } else {
+            KernelName::Rope
+        };
+        let kernels = self.device.kernels();
+        let (input, cos_buf, sin_buf, out_buf) = (input, cos_buf, sin_buf, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_rope_slang(
+                cbb,
+                &kernels,
+                Source::Rope,
+                name,
+                &input,
+                &cos_buf,
+                &sin_buf,
+                &out_buf,
+                &params,
+                n_threads,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_in, keep_cos, keep_sin));
+        if out_dtype == DType::F32 {
+            return Ok(out);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out.to_dtype(&out_l, out_dtype)
+    }
+
+    /// T/H/D-contiguous rotary embedding: `self` is `(b, t, h, d)`;
+    /// `cos`/`sin` are `(t, d/2)` or `(b, t, d/2)`.
+    pub fn rope_thd(
+        &self,
+        l: &Layout,
+        cos: &VulkanStorage,
+        cos_l: &Layout,
+        sin: &VulkanStorage,
+        sin_l: &Layout,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::{KernelName, Source};
+        let dims = l.dims().to_vec();
+        if dims.len() != 4 {
+            return Err(Error::Vulkan(
+                "rope_thd: needs 4 dims (b, t, h, d)".to_string().into(),
+            ));
+        }
+        let (b, t, h, d) = (dims[0], dims[1], dims[2], dims[3]);
+        let half = d / 2;
+        if half == 0 {
+            return Err(Error::Vulkan(
+                "rope_thd: head dim must be >= 2".to_string().into(),
+            ));
+        }
+        let n_el = b * t * h * d;
+        if n_el == 0 {
+            return self.device.zeros_impl(l.shape(), self.dtype);
+        }
+        if l.shape().elem_count() != n_el {
+            return Err(Error::Vulkan(
+                "rope_thd: layout length mismatch".to_string().into(),
+            ));
+        }
+        let out_dtype = self.dtype;
+        let (input, keep_in) = self.f32_view(self, l)?;
+        let (cos_buf, keep_cos) = self.f32_view(cos, cos_l)?;
+        let (sin_buf, keep_sin) = self.f32_view(sin, sin_l)?;
+        let out = VulkanStorage::new(&self.device, n_el, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let n_threads = b * t * h * half;
+        let batched = cos_l.dims().len() == 3;
+        let params = candle_vulkan_kernels::push_constants::RopeParams {
+            bh: b as u64,
+            t: t as u64,
+            d: d as u64,
+            h: h as u64,
+            cs_stride: if batched { (t * half) as u64 } else { 0 },
+        };
+        let kernels = self.device.kernels();
+        let (input, cos_buf, sin_buf, out_buf) = (input, cos_buf, sin_buf, out_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_rope_slang(
+                cbb,
+                &kernels,
+                Source::Rope,
+                KernelName::RopeThd,
+                &input,
+                &cos_buf,
+                &sin_buf,
+                &out_buf,
+                &params,
+                n_threads,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_in, keep_cos, keep_sin));
+        if out_dtype == DType::F32 {
+            return Ok(out);
+        }
+        let out_l = Layout::contiguous(l.shape());
+        out.to_dtype(&out_l, out_dtype)
     }
 }

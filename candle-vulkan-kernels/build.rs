@@ -33,8 +33,32 @@ fn main() {
             .file_stem()
             .expect("slang shader without file stem")
             .to_string_lossy();
+        if WG_SHADERS.iter().any(|s| *s == &*name) {
+            let wg_out = Path::new(&out_dir).join(format!("{name}.spv"));
+            let wg_flags: Vec<&str> = vec!["-capability", "spirv_1_6"];
+            compile_slang(&path, &wg_out, None, &[], &wg_flags);
+            println!("cargo:rerun-if-changed={}", path.display());
+            continue;
+        }
         let out_path = Path::new(&out_dir).join(format!("{name}.spv"));
-        compile_slang(&path, &out_path, None, &[], &[]);
+        let mut extra_flags: Vec<&str> = coopmat_flags(&name).to_vec();
+        extra_flags.extend_from_slice(precise_fp_flags(&name));
+        compile_slang(&path, &out_path, None, &[], &extra_flags);
+        if let Some(conv_name) = coopmat_convert_name(&name) {
+            let conv_out = Path::new(&out_dir).join(format!("{conv_name}.spv"));
+            let mut conv_flags: Vec<&str> = vec![
+                "-capability",
+                "spirv_1_6",
+                "-capability",
+                "spvCooperativeMatrixConversionsNV",
+                "-capability",
+                "spvCooperativeMatrixTensorAddressingNV",
+                "-capability",
+                "spvTensorAddressingNV",
+            ];
+            conv_flags.extend_from_slice(precise_fp_flags(&name));
+            compile_slang(&path, &conv_out, None, &["COOPMAT_CONVERT=1"], &conv_flags);
+        }
         println!("cargo:rerun-if-changed={}", path.display());
         // Native-variant pass: recompile the bf16/f8e4m3 kernels with
         // `-DBF16_NATIVE=1` and/or `-DFP8_NATIVE=1` so they use the
@@ -84,6 +108,7 @@ const NATIVE_BF16_SHADERS: &[&str] = &[
     "binary_bf16",
     "cmp_bf16",
     "const_set_bf16",
+    "conv_bf16",
     "copy2d_bf16",
     "gather_idx_bf16",
     "reduce_bf16",
@@ -105,6 +130,76 @@ const NATIVE_BF16_SHADERS: &[&str] = &[
     "to_dtype_i64_bf16",
     "to_dtype_u32_bf16",
     "to_dtype_u8_bf16",
+];
+
+/// Shaders that use the SPIR-V cooperative-matrix load/store ops
+/// (`linalg.CoopMat`): compiled with `-capability spirv_1_4` so the
+/// buffer pointers land in the `StorageBuffer` storage class. Below
+/// SPIR-V 1.4, Slang emits them in the legacy `Uniform` class, which
+/// `OpCooperativeMatrixLoadKHR`/`StoreKHR` reject (the spec restricts
+/// those ops to the Workgroup, StorageBuffer and PhysicalStorageBuffer
+/// classes) and drivers mislower.
+const COOPMAT_SHADERS: &[&str] = &[
+    "gemm_coopmat_f16",
+    "gemm_coopmat_bf16",
+    "affine_coopmat_f16",
+    "affine_coopmat_bf16",
+];
+
+/// Shaders whose bit-for-bit behavior matters: compiled with
+/// `-fp-mode precise` so slang does not contract `mul + add` pairs into
+/// FMA instructions. The default FP mode permits FMA contraction on the
+/// SPIR-V target, which changes the result of the fused norm kernels
+/// (e.g. `rms_norm` vs the `rms_norm_slow` reference: the fused kernel
+/// sums `v * v` in one loop, while the reference squares with the unary
+/// kernel and adds with the reduce kernel, each a separately rounded
+/// operation).
+const PRECISE_FP_SHADERS: &[&str] = &["rms_norm"];
+
+fn precise_fp_flags(name: &str) -> &'static [&'static str] {
+    if PRECISE_FP_SHADERS.contains(&name) {
+        &["-fp-mode", "precise"]
+    } else {
+        &[]
+    }
+}
+
+fn coopmat_flags(name: &str) -> &'static [&'static str] {
+    if COOPMAT_SHADERS.contains(&name) {
+        &["-capability", "spirv_1_4"]
+    } else {
+        &[]
+    }
+}
+
+/// Shaders that get a `_conv` variant compiled with
+/// `-DCOOPMAT_CONVERT=1` and the `spvCooperativeMatrixConversionsNV`
+/// capability. The variant converts the f32 accumulator to the output
+/// element type in registers, avoiding an f32 scratch buffer and a
+/// separate conversion dispatch. It is selected at runtime only on
+/// devices that support `VK_NV_cooperative_matrix2` conversions.
+const COOPMAT_CONVERT_SHADERS: &[(&str, &str)] = &[
+    ("gemm_coopmat_f16", "gemm_coopmat_f16_conv"),
+    ("gemm_coopmat_bf16", "gemm_coopmat_bf16_conv"),
+    ("affine_coopmat_f16", "affine_coopmat_f16_conv"),
+    ("affine_coopmat_bf16", "affine_coopmat_bf16_conv"),
+];
+
+fn coopmat_convert_name(name: &str) -> Option<&'static str> {
+    COOPMAT_CONVERT_SHADERS
+        .iter()
+        .find(|(src, _)| *src == name)
+        .map(|(_, dst)| *dst)
+}
+
+/// Workgroup-scope cooperative-matrix GEMM shaders. They use
+/// `MemoryScope.Workgroup` tiles and Slang emits the workgroup-scope and
+/// conversion capabilities from the shader itself.
+const WG_SHADERS: &[&str] = &[
+    "gemm_coopmat_wg_f16",
+    "gemm_coopmat_wg_bf16",
+    "affine_coopmat_wg_f16",
+    "affine_coopmat_wg_bf16",
 ];
 
 /// Shaders that get the native-`FloatE4M3` variant (see the loop above):
