@@ -2285,3 +2285,89 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+fn affine_matmul(device: &Device) -> Result<()> {
+    let lhs = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], device)?;
+    let rhs = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.]], device)?;
+    let bias = Tensor::new(&[0.5f32, -1.], device)?;
+    let expected = lhs.matmul(&rhs)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+
+    let lhs = Tensor::new(
+        &[[[1f32, 2., 3.], [4., 5., 6.]], [[1., 0., 1.], [2., 1., 0.]]],
+        device,
+    )?;
+    let rhs = Tensor::new(&[[1f32, 2.], [3., 4.], [5., 6.]], device)?;
+    let expected = lhs.matmul(&rhs.broadcast_left(2)?)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+
+    let rhs = Tensor::new(
+        &[
+            [[1f32, 2.], [3., 4.], [5., 6.]],
+            [[1., 0.], [0., 1.], [1., 1.]],
+        ],
+        device,
+    )?;
+    let expected = lhs.matmul(&rhs)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+
+    // k = 0: the product is zero and only the bias contributes.
+    let lhs = Tensor::zeros((2, 0), DType::F32, device)?;
+    let rhs = Tensor::zeros((0, 3), DType::F32, device)?;
+    let bias = Tensor::new(&[1f32, 2., 3.], device)?;
+    let expected = Tensor::zeros((2, 3), DType::F32, device)?.broadcast_add(&bias)?;
+    let actual = lhs.affine_matmul(&rhs, &bias)?;
+    assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+    Ok(())
+}
+
+test_device!(
+    affine_matmul,
+    affine_matmul_cpu,
+    affine_matmul_gpu,
+    affine_matmul_metal
+);
+
+fn kv_cache_append_rows(device: &Device) -> Result<()> {
+    let k = Tensor::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let v = Tensor::new(&[[5f32, 6.], [7., 8.]], device)?;
+    let dst_k = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    let dst_v = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    k.kv_cache_append_rows(&v, &dst_k, &dst_v, 1)?;
+    let expected_k = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    let expected_v = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    expected_k.slice_set(&k.unsqueeze(1)?, 1, 1)?;
+    expected_v.slice_set(&v.unsqueeze(1)?, 1, 1)?;
+    assert_eq!(dst_k.to_vec3::<f32>()?, expected_k.to_vec3::<f32>()?);
+    assert_eq!(dst_v.to_vec3::<f32>()?, expected_v.to_vec3::<f32>()?);
+
+    // The source rows may be non-contiguous views.
+    let k_full = Tensor::new(&[[1f32, 2., 9.], [3., 4., 9.]], device)?;
+    let v_full = Tensor::new(&[[5f32, 6., 9.], [7., 8., 9.]], device)?;
+    let k = k_full.narrow(1, 0, 2)?;
+    let v = v_full.narrow(1, 0, 2)?;
+    let dst_k = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    let dst_v = Tensor::zeros((2, 4, 2), DType::F32, device)?;
+    k.kv_cache_append_rows(&v, &dst_k, &dst_v, 2)?;
+    let expected_k = k.unsqueeze(1)?.contiguous()?.to_vec3::<f32>()?;
+    let expected_v = v.unsqueeze(1)?.contiguous()?.to_vec3::<f32>()?;
+    assert_eq!(
+        dst_k.narrow(1, 2, 1)?.contiguous()?.to_vec3::<f32>()?,
+        expected_k
+    );
+    assert_eq!(
+        dst_v.narrow(1, 2, 1)?.contiguous()?.to_vec3::<f32>()?,
+        expected_v
+    );
+    Ok(())
+}
+
+test_device!(
+    kv_cache_append_rows,
+    kv_cache_append_rows_cpu,
+    kv_cache_append_rows_gpu,
+    kv_cache_append_rows_metal
+);
