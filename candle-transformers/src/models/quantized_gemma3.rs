@@ -329,6 +329,28 @@ impl LayerWeights {
         // per-token cat or reallocation.
         let (k, v) = self.kv_cache.append(&k, &v)?;
 
+        // Single-query decode on Vulkan: fused GQA-native attention (one
+        // kernel pair; no repeat_kv, no matmul chain).
+        if b_sz == 1
+            && seq_len == 1
+            && mask.is_none()
+            && q.dtype() == DType::F32
+            && matches!(q.device(), Device::Vulkan(_))
+        {
+            let q2 = q.contiguous()?.reshape((self.n_head, self.head_dim))?;
+            // squeeze(0) keeps the pre-allocated cache's row stride
+            // (MAX_KV_CACHE_LEN * head_dim) as a pure view; the kernel
+            // consumes it via its kv_stride parameter. A reshape would
+            // materialize the whole (kv_len, n_kv_head, head_dim) matrix
+            // every token (O(n^2) copy traffic).
+            let k2 = k.squeeze(0)?;
+            let v2 = v.squeeze(0)?;
+            let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+            let ctx = q2.fused_decode_attention(&k2, &v2, scale, self.n_kv_head)?;
+            let ctx = ctx.reshape((b_sz, seq_len, self.q_dim))?;
+            return self.attention_wo.forward(&ctx);
+        }
+
         // Prefill path: repeat KV for GQA, then the matmul chain. The
         // cache may have a different dtype than the activations; convert
         // the views back if needed.
@@ -603,9 +625,14 @@ impl ModelWeights {
                     head_count_kv,
                     MAX_KV_CACHE_LEN,
                     key_length,
-                    // Keep the cache in f32; the model's attention path
-                    // converts to the activation dtype when needed.
-                    DType::F32,
+                    // f16 on Vulkan: halves the per-token KV read
+                    // bandwidth of the fused decode (the kernel loads
+                    // f16, accumulates in f32).
+                    if device.is_vulkan() {
+                        DType::F16
+                    } else {
+                        DType::F32
+                    },
                     device,
                 )?,
                 raw_cache: (device.is_cpu()).then(|| {

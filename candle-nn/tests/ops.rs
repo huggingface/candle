@@ -550,7 +550,8 @@ test_device!(
     fused_decode_attention,
     fused_decode_attention_cpu,
     fused_decode_attention_gpu,
-    fused_decode_attention_metal
+    fused_decode_attention_metal,
+    fused_decode_attention_vulkan
 );
 
 fn linear_fused_biases(device: &Device) -> Result<()> {

@@ -1,4 +1,4 @@
-//! Integration tests for the Vulkan runtime and V1-V2 kernels.
+//! Integration tests for the Vulkan runtime and V1-V4 kernels.
 //!
 //! Device selection: `CANDLE_VULKAN_TEST_GPU=<n>` (defaults to physical
 //! device 0). Never target a `PHYSICAL_DEVICE_TYPE_CPU` (llvmpipe) device.
@@ -2621,6 +2621,148 @@ fn test_vulkan_fused_add_rms_norm() {
     );
 }
 
+/// Fused single-query decode attention: Q f32, K/V f16 caches with
+/// contiguous rows, GQA grouping and optional pre-allocated cache stride.
+#[test]
+fn test_vulkan_fused_decode_attention() {
+    (*INIT);
+    let gpu_id = *GPU_ID;
+    let Some(device) = VulkanDevice::new(gpu_id).ok() else {
+        eprintln!("skipping: no Vulkan device available");
+        return;
+    };
+    let dev = candle_core::Device::Vulkan(device);
+    // Small case: not a multiple of the 32-wide workgroup; the kv_len is
+    // not a multiple of the 128-position chunk either.
+    check_fused_decode_attention(&dev, 4, 2, 16, 33, 0.5, None);
+    // Large case: kv_len above the old 4096 kernel cap (two-kernel
+    // flash-decode removes the cap), not a multiple of 128 or 32, and
+    // enough chunks (40) to exercise the combine pass.
+    check_fused_decode_attention(&dev, 4, 2, 16, 5000, 0.5, None);
+    // Pre-allocated cache: the rows are strided by max_kv * head_dim
+    // (larger than kv_len * head_dim), the layout the GPU KV cache
+    // produces; the kernel must index with kv_stride, not kv_len * D.
+    check_fused_decode_attention(&dev, 4, 2, 16, 33, 0.5, Some(64));
+    check_fused_decode_attention(&dev, 4, 2, 16, 5000, 0.5, Some(8192));
+    // Multi-query attention: a single KV head shared by every head.
+    check_fused_decode_attention(&dev, 4, 1, 16, 33, 0.5, None);
+    // Non-divisible GQA: num_heads / num_kv_heads is not an integer, so the
+    // `h * num_kv_heads / num_heads` grouping is uneven (heads 6/4 -> [0,0,1,2,2,3]).
+    check_fused_decode_attention(&dev, 6, 4, 16, 33, 0.5, None);
+    // Edge cases: empty and single-position caches (num_chunks 0 and 1).
+    check_fused_decode_attention(&dev, 4, 2, 16, 0, 0.5, None);
+    check_fused_decode_attention(&dev, 4, 2, 16, 1, 0.5, None);
+}
+fn check_fused_decode_attention(
+    dev: &candle_core::Device,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    scale: f32,
+    max_kv: Option<usize>,
+) {
+    // Deterministic pseudo-random data in [-1, 1] (keeps exp() bounded).
+    fn prng(i: usize) -> f32 {
+        let x =
+            (i as u64).wrapping_mul(2654435761u64).wrapping_shr(11) as f32 / (1u64 << 21) as f32;
+        x * 2.0 - 1.0
+    }
+    let q_data: Vec<f32> = (0..num_heads * head_dim).map(|i| prng(i + 1)).collect();
+    let k_data: Vec<f32> = (0..num_kv_heads * kv_len * head_dim)
+        .map(|i| prng(i + 1000))
+        .collect();
+    let v_data: Vec<f32> = (0..num_kv_heads * kv_len * head_dim)
+        .map(|i| prng(i + 2000))
+        .collect();
+    let q = candle_core::Tensor::from_vec(q_data.clone(), (num_heads, head_dim), dev).unwrap();
+    // The Vulkan decode cache is f16: the kernel loads K/V as f16 and
+    // accumulates in f32. The tensors are f16, and the reference below
+    // uses the same f16-rounded values.
+    let k_data_f16: Vec<half::f16> = k_data.iter().map(|&x| half::f16::from_f32(x)).collect();
+    let v_data_f16: Vec<half::f16> = v_data.iter().map(|&x| half::f16::from_f32(x)).collect();
+    let k_ref: Vec<f32> = k_data_f16.iter().map(|&x| x.to_f32()).collect();
+    let v_ref: Vec<f32> = v_data_f16.iter().map(|&x| x.to_f32()).collect();
+    // With a pre-allocated cache the k/v rows are strided: allocate
+    // (num_kv_heads, max_kv, head_dim) and take a narrow view of the
+    // first kv_len rows (the tail padding must never be read).
+    let (k, v) = match max_kv {
+        None => {
+            let k = candle_core::Tensor::from_vec(
+                k_data_f16.clone(),
+                (num_kv_heads, kv_len, head_dim),
+                dev,
+            )
+            .unwrap();
+            let v = candle_core::Tensor::from_vec(
+                v_data_f16.clone(),
+                (num_kv_heads, kv_len, head_dim),
+                dev,
+            )
+            .unwrap();
+            (k, v)
+        }
+        Some(max_kv) => {
+            let mut k_full = k_data_f16.clone();
+            let mut v_full = v_data_f16.clone();
+            k_full.resize(num_kv_heads * max_kv * head_dim, half::f16::from_f32(0.0));
+            v_full.resize(num_kv_heads * max_kv * head_dim, half::f16::from_f32(0.0));
+            let k = candle_core::Tensor::from_vec(k_full, (num_kv_heads, max_kv, head_dim), dev)
+                .unwrap()
+                .narrow(1, 0, kv_len)
+                .unwrap();
+            let v = candle_core::Tensor::from_vec(v_full, (num_kv_heads, max_kv, head_dim), dev)
+                .unwrap()
+                .narrow(1, 0, kv_len)
+                .unwrap();
+            (k, v)
+        }
+    };
+    let out = q
+        .fused_decode_attention(&k, &v, scale, num_kv_heads)
+        .unwrap();
+    let out_cpu = out
+        .to_device(&candle_core::Device::Cpu)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    // Decomposed f32 reference with the same GQA block grouping.
+    let mut ref_out = vec![0.0f32; num_heads * head_dim];
+    for h in 0..num_heads {
+        let g = h * num_kv_heads / num_heads;
+        let mut scores = vec![0.0f32; kv_len];
+        for j in 0..kv_len {
+            let mut s = 0.0f32;
+            for d in 0..head_dim {
+                s += q_data[h * head_dim + d] * k_ref[g * kv_len * head_dim + j * head_dim + d];
+            }
+            scores[j] = s * scale;
+        }
+        let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+        let sum = exps.iter().sum::<f32>();
+        let probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
+        for d in 0..head_dim {
+            let mut acc = 0.0f32;
+            for j in 0..kv_len {
+                acc += probs[j] * v_ref[g * kv_len * head_dim + j * head_dim + d];
+            }
+            ref_out[h * head_dim + d] = acc;
+        }
+    }
+    let max_err = out_cpu
+        .iter()
+        .flatten()
+        .zip(ref_out.iter())
+        .map(|(a, b)| (*a - *b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-4,
+        "fused_decode_attention (kv_len {kv_len}) max abs error {max_err} (expected < 1e-4)"
+    );
+    tracing::debug!("Vulkan fused decode attention (kv_len {kv_len}) matches the f32 reference (max err {max_err})");
+}
+
 /// 16x16 f16 matmul (single tile, single K slab): the smallest shape
 ///
 /// that reaches the cooperative-matrix GEMM path (or its probe-driven
@@ -2953,7 +3095,7 @@ fn test_vulkan_argsort() {
 
 /// Direct storage-method coverage for the fused norm kernels
 /// (`fused_add_rms_norm`, `fused_post_norm_add`); the Tensor-level fused
-/// methods are wired to these in a later PR.
+/// methods dispatch to these on f32 Vulkan tensors.
 #[test]
 fn test_vulkan_fused_rms_norm_kernels() {
     (*INIT);
@@ -3029,6 +3171,90 @@ fn test_vulkan_fused_rms_norm_kernels() {
                 got_out[row + j]
             );
         }
+    }
+}
+
+/// Fused KV cache row append: f32 activation rows written into row `row`
+/// of pre-allocated f16 caches, including a strided (pre-allocated) view.
+#[test]
+fn test_vulkan_kv_cache_append_rows() {
+    (*INIT);
+    let Some(dev) = device() else { return };
+    let cpu = Device::Cpu;
+    let (heads, max_len, dim) = (2usize, 5usize, 8usize);
+    let k_data: Vec<f32> = (0..heads * dim).map(|i| i as f32 * 0.125 - 1.0).collect();
+    let v_data: Vec<f32> = (0..heads * dim).map(|i| 1.0 - i as f32 * 0.0625).collect();
+    let k = Tensor::from_vec(k_data.clone(), (heads, dim), &dev).unwrap();
+    let v = Tensor::from_vec(v_data.clone(), (heads, dim), &dev).unwrap();
+    let dst_k = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+    let dst_v = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+    let row = 2usize;
+    k.kv_cache_append_rows(&v, &dst_k, &dst_v, row).unwrap();
+    let got_k = dst_k
+        .to_device(&cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+    let got_v = dst_v
+        .to_device(&cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+    for head in 0..heads {
+        for r in 0..max_len {
+            for col in 0..dim {
+                let (exp_k, exp_v) = if r == row {
+                    (
+                        half::f16::from_f32(k_data[head * dim + col]).to_f32(),
+                        half::f16::from_f32(v_data[head * dim + col]).to_f32(),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                assert_eq!(
+                    got_k[head][r][col], exp_k,
+                    "k head {head} row {r} col {col}"
+                );
+                assert_eq!(
+                    got_v[head][r][col], exp_v,
+                    "v head {head} row {r} col {col}"
+                );
+            }
+        }
+    }
+    // Strided view: narrow the row dim while keeping the full head stride.
+    let view_k = dst_k.narrow(1, 0, 3).unwrap();
+    let view_v = dst_v.narrow(1, 0, 3).unwrap();
+    let k2 = Tensor::from_vec(vec![2.5f32; heads * dim], (heads, dim), &dev).unwrap();
+    let v2 = Tensor::from_vec(vec![-1.5f32; heads * dim], (heads, dim), &dev).unwrap();
+    k2.kv_cache_append_rows(&v2, &view_k, &view_v, 1).unwrap();
+    let got_k2 = dst_k
+        .to_device(&cpu)
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
+    for head in 0..heads {
+        assert_eq!(
+            got_k2[head][1],
+            vec![half::f16::from_f32(2.5).to_f32(); dim],
+            "strided k head {head}"
+        );
+        // The narrow view keeps the full head stride: head 1's row 1 lands
+        // at offset max_len * dim + dim, not 3 * dim + dim.
+        assert_eq!(
+            got_k2[head][row],
+            k_data[head * dim..(head + 1) * dim]
+                .iter()
+                .map(|&x| half::f16::from_f32(x).to_f32())
+                .collect::<Vec<_>>(),
+            "row {row} must be preserved for head {head}"
+        );
     }
 }
 

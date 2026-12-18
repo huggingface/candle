@@ -32,8 +32,13 @@ dtypes (`dequant_f32/f16/bf16`, `dequant_q4_0/q4_1/q5_0/q5_1/q8_0/q8_1`,
 (`fused_q8_0_gemm_dp4a`, `dp4a_probe`), FP8 (`gemm_fp8_coopmat`), and
 cooperative-matrix block-load prefill GEMM for Q4_0/Q4_1/Q5_0/Q8_0 and
 Q4_K/Q5_K/Q6_K (`gemm_q*_coopmat`) with arbitrary-`m` padding/truncation.
-Model fast paths (decode attention, KV-row copy, fused model dispatch) are
-added in a later PR.
+
+V4 adds the model fast paths: two-pass flash-decode single-query attention
+(`decode_attention`, with entry points `main` and
+`decode_attention_combine`) and fused KV-row append (`kv_row_copy`). The V2
+fused norms back the fused `Tensor` add/post-norm methods on f32 Vulkan
+tensors, and the quantized examples select the Vulkan backend through
+`CANDLE_BACKEND=vulkan`.
 
 The cooperative-matrix and workgroup-scope GEMM/affine shaders are compiled
 with the SPIR-V 1.4/1.6 cooperative-matrix capabilities (`COOPMAT_SHADERS`,
@@ -59,7 +64,7 @@ shared code in with `import`:
   family (`common_affine`, `common_argsort`, `common_binary`, `common_cmp`,
   `common_const_fill_bytes`, `common_const_set`, `common_conv`,
   `common_copy2d`, `common_dequant`, `common_fused_gemm`, `common_gather_idx`,
-  `common_gemm`, `common_index_add`, `common_moe_gemm`,
+  `common_gemm`, `common_index_add`, `common_kv_row_copy`, `common_moe_gemm`,
   `common_norm`, `common_pool2d`, `common_reduce`, `common_rope`,
   `common_rotary_emb_int`, `common_scatter`, `common_sigmoid`, `common_softmax`,
   `common_unary`, `common_upsample`, `common_where`, `common_zero_fill`).

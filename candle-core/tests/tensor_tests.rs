@@ -2463,5 +2463,6 @@ test_device!(
     kv_cache_append_rows,
     kv_cache_append_rows_cpu,
     kv_cache_append_rows_gpu,
-    kv_cache_append_rows_metal
+    kv_cache_append_rows_metal,
+    kv_cache_append_rows_vulkan
 );
