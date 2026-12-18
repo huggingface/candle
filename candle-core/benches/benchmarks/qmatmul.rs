@@ -51,6 +51,10 @@ fn run_bench(c: &mut Criterion, device: &Device, dtype: GgmlDType) {
 fn criterion_benchmark(c: &mut Criterion) {
     let handler = BenchDeviceHandler::new().unwrap();
     for device in handler.devices {
+        if device.is_vulkan() {
+            // Quantized matmul kernels on Vulkan are added in V3.
+            continue;
+        }
         for dtype in [
             GgmlDType::F32,
             GgmlDType::F16,

@@ -40,6 +40,12 @@ impl BenchDevice for Device {
                 #[cfg(not(feature = "metal"))]
                 panic!("Metal device without metal feature enabled: {device:?}")
             }
+            Device::Vulkan(device) => {
+                #[cfg(feature = "vulkan")]
+                return device.synchronize();
+                #[cfg(not(feature = "vulkan"))]
+                panic!("Vulkan device without vulkan feature enabled: {device:?}")
+            }
         }
     }
 
@@ -57,6 +63,7 @@ impl BenchDevice for Device {
             }
             Device::Cuda(_) => format!("cuda_{}", name.into()),
             Device::Metal(_) => format!("metal_{}", name.into()),
+            Device::Vulkan(_) => format!("vulkan_{}", name.into()),
         }
     }
 }
@@ -72,6 +79,11 @@ impl BenchDeviceHandler {
             devices.push(Device::new_metal(0)?);
         } else if cfg!(feature = "cuda") {
             devices.push(Device::new_cuda(0)?);
+        } else if cfg!(feature = "vulkan") {
+            let gpu_id: usize = std::env::var("CANDLE_VULKAN_TEST_GPU")
+                .map(|value| value.parse().unwrap())
+                .unwrap_or_default();
+            devices.push(Device::new_vulkan(gpu_id)?);
         } else {
             devices.push(Device::Cpu);
         }

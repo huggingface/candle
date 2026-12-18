@@ -56,7 +56,8 @@ impl Tensor {
                     | Op::Scatter(t1, t2, t3, _)
                     | Op::ScatterAdd(t1, t2, t3, _)
                     | Op::CustomOp3(t1, t2, t3, _)
-                    | Op::WhereCond(t1, t2, t3) => {
+                    | Op::WhereCond(t1, t2, t3)
+                    | Op::AffineMatmul(t1, t2, t3) => {
                         let (tg, nodes) = walk(t1, nodes, already_seen);
                         track_grad |= tg;
                         let (tg, nodes) = walk(t2, nodes, already_seen);
@@ -467,6 +468,41 @@ impl Tensor {
                         let rhs_grad = lhs.t()?.matmul(&grad)?;
                         let rhs_sum_grad = grads.or_insert(rhs)?;
                         *rhs_sum_grad = rhs_sum_grad.add(&rhs_grad)?;
+                    }
+                    Op::AffineMatmul(lhs, rhs, bias) => {
+                        // y = lhs @ rhs + bias. The matmul gradients need
+                        // to account for the rank-2 rhs being broadcast over
+                        // the leading batch dimension of a rank-3 lhs.
+                        let (lhs_grad, rhs_grad) = match (lhs.rank(), rhs.rank()) {
+                            (2, 2) => (grad.matmul(&rhs.t()?)?, lhs.t()?.matmul(&grad)?),
+                            (3, 2) => {
+                                let rhs_t = rhs.t()?.broadcast_left(lhs.dims()[0])?;
+                                let lhs_grad = grad.matmul(&rhs_t)?;
+                                let rhs_grad = lhs.t()?.matmul(&grad)?.sum(0)?;
+                                (lhs_grad, rhs_grad)
+                            }
+                            (3, 3) => (grad.matmul(&rhs.t()?)?, lhs.t()?.matmul(&grad)?),
+                            _ => {
+                                return Err(Error::ShapeMismatchBinaryOp {
+                                    lhs: lhs.shape().clone(),
+                                    rhs: rhs.shape().clone(),
+                                    op: "affine_matmul backward",
+                                }
+                                .bt())
+                            }
+                        };
+                        let lhs_sum_grad = grads.or_insert(lhs)?;
+                        *lhs_sum_grad = lhs_sum_grad.add(&lhs_grad)?;
+                        let rhs_sum_grad = grads.or_insert(rhs)?;
+                        *rhs_sum_grad = rhs_sum_grad.add(&rhs_grad)?;
+
+                        // Sum over every dimension except the last one.
+                        let mut bias_grad = grad.clone();
+                        for d in (0..grad.rank() - 1).rev() {
+                            bias_grad = bias_grad.sum(d)?;
+                        }
+                        let bias_sum_grad = grads.or_insert(bias)?;
+                        *bias_sum_grad = bias_sum_grad.add(&bias_grad)?;
                     }
                     Op::Cat(args, dim) => {
                         let mut start_idx = 0;
