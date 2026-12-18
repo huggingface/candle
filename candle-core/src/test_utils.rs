@@ -4,6 +4,38 @@ use crate::{Result, Tensor};
 macro_rules! test_device {
     // TODO: Switch to generating the two last arguments automatically once concat_idents is
     // stable. https://github.com/rust-lang/rust/issues/29599
+    //
+    // The five-argument form additionally generates a Vulkan test. Op-family
+    // tests opt in once their Vulkan kernels are present; V1 keeps the
+    // four-argument form so existing CPU/CUDA/Metal tests do not run on the
+    // partial Vulkan backend.
+    ($fn_name: ident, $test_cpu: ident, $test_cuda: ident, $test_metal: ident, $test_vulkan: ident) => {
+        #[test]
+        fn $test_cpu() -> Result<()> {
+            $fn_name(&Device::Cpu)
+        }
+
+        #[cfg(feature = "cuda")]
+        #[test]
+        fn $test_cuda() -> Result<()> {
+            $fn_name(&Device::new_cuda(0)?)
+        }
+
+        #[cfg(feature = "metal")]
+        #[test]
+        fn $test_metal() -> Result<()> {
+            $fn_name(&Device::new_metal(0)?)
+        }
+
+        #[cfg(feature = "vulkan")]
+        #[test]
+        fn $test_vulkan() -> Result<()> {
+            let gpu_id: usize = std::env::var("CANDLE_VULKAN_TEST_GPU")
+                .map(|value| value.parse().unwrap())
+                .unwrap_or_default();
+            $fn_name(&Device::new_vulkan(gpu_id)?)
+        }
+    };
     ($fn_name: ident, $test_cpu: ident, $test_cuda: ident, $test_metal: ident) => {
         #[test]
         fn $test_cpu() -> Result<()> {
