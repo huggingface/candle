@@ -150,17 +150,20 @@ impl KvCache {
     }
 }
 
-/// A key/value cache that allocates its full storage once.
+/// KV cache pre-allocated for `max_seq_len` rows on the target device.
 ///
-/// [`Self::new`] allocates the `(b, num_kv_heads, max_seq_len, head_dim)`
-/// k/v tensors; every [`Self::append`] copies the incoming rows into the
-/// cache in place and returns `narrow` views of the accumulated k/v. Unlike
+/// The full `(b, num_kv_heads, max_seq_len, head_dim)` k and v tensors are
+/// allocated once in [`Self::new`]; every [`Self::append`] copies the
+/// incoming rows into the cache in place (a single one-row copy during
+/// decode) and returns `narrow` views of the accumulated k/v. Unlike
 /// [`KvCache`] there is no growing `Tensor::cat` and no per-token
-/// reallocation.
+/// reallocation, so long decodes do not pay O(n^2) copy traffic or
+/// per-token pool churn.
 ///
 /// The returned views keep the cache's row stride (`max_seq_len *
-/// head_dim`); consumers that require contiguous tensors can materialize
-/// them with `contiguous()`.
+/// head_dim`); the Vulkan `fused_decode_attention` kernel consumes that
+/// layout directly (via its `kv_stride`), other consumers may
+/// materialize the views with `contiguous()`.
 #[derive(Debug, Clone)]
 pub struct PreallocKvCache {
     k: Tensor,
@@ -203,7 +206,13 @@ impl PreallocKvCache {
         // Convert once, then use the converted tensors for both paths.
         let k = k.to_dtype(self.k.dtype())?;
         let v = v.to_dtype(self.v.dtype())?;
-        if l == 1 && k.dim(0)? == 1 && self.k.dim(0)? == 1 {
+        // The Vulkan fused append requires f32 rows; f16 caches use the
+        // generic slice_set path below.
+        let use_fused = l == 1
+            && k.dim(0)? == 1
+            && self.k.dim(0)? == 1
+            && (!k.device().is_vulkan() || k.dtype() == DType::F32);
+        if use_fused {
             // Single-row decode: one method call appends both cache rows.
             let k_row = k.squeeze(0)?.squeeze(1)?;
             let v_row = v.squeeze(0)?.squeeze(1)?;

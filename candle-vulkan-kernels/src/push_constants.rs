@@ -278,6 +278,21 @@ pub struct NormParams {
     pub eps: f32,
 }
 
+/// `kv_row_copy` shader: layout `Params { uint64_t heads; uint64_t head_dim;
+/// uint64_t row; uint64_t stride; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct KvRowCopyParams {
+    /// Number of KV heads.
+    pub heads: u64,
+    /// Dimension of each head.
+    pub head_dim: u64,
+    /// Row index the new k/v rows are written to.
+    pub row: u64,
+    /// Head stride of the pre-allocated caches (in elements).
+    pub stride: u64,
+}
+
 /// `upsample` shader:
 /// `Params { uint64_t planes; uint64_t d0..d3; float scale_h; float scale_w;
 /// uint64_t align; }`. The `dN` fields hold the src/dst extents; the
@@ -302,6 +317,27 @@ pub struct UpsampleParams {
     pub scale_w: f32,
     /// 1 if `align_corners` (bilinear only).
     pub align: u64,
+}
+
+/// `decode_attention` shader:
+/// `Params { uint64_t num_heads; uint64_t num_kv_heads; uint64_t head_dim;
+/// uint64_t kv_len; uint64_t kv_stride; float scale; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct DecodeAttentionParams {
+    /// Number of query heads.
+    pub num_heads: u64,
+    /// Number of key/value heads.
+    pub num_kv_heads: u64,
+    /// Head dimension.
+    pub head_dim: u64,
+    /// Number of cached key/value positions.
+    pub kv_len: u64,
+    /// Element stride between consecutive kv heads (`>= kv_len *
+    /// head_dim`; equal for a contiguous cache).
+    pub kv_stride: u64,
+    /// Attention scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
 }
 
 /// `sigmoid` shader: `Params { uint64_t count; }`.

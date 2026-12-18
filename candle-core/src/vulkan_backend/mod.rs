@@ -12694,6 +12694,53 @@ impl VulkanStorage {
         };
         Ok((buf, Some(f32)))
     }
+    /// Return an f16 subbuffer view of `s` for the `decode_attention`
+    /// kernel's k/v contract: a `(heads, rows, cols)` layout with
+    /// contiguous rows (`stride(2) == 1`, `stride(1) == cols`) and a
+    /// uniform head stride (`stride(0) == kv_stride`,
+    /// `kv_stride >= rows * cols`). The returned subbuffer spans
+    /// `[start_offset, start_offset + (heads - 1) * kv_stride + rows *
+    /// cols)`; the kernel re-derives the row offsets from `kv_stride`,
+    /// so the tail padding of a pre-allocated cache is never read.
+    fn f16_head_rows_view(
+        &self,
+        s: &VulkanStorage,
+        l: &Layout,
+        kv_stride: usize,
+    ) -> Result<BufferView<half::f16>> {
+        if s.dtype != DType::F16 {
+            return Err(Error::Vulkan(
+                "fused_decode_attention: k/v must be f16".to_string().into(),
+            ));
+        }
+        let dims = l.dims();
+        if dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "fused_decode_attention: k/v must be 3-d".to_string().into(),
+            ));
+        }
+        let (heads, rows, cols) = (dims[0], dims[1], dims[2]);
+        let strides = l.stride();
+        if strides[2] != 1
+            || strides[1] != cols
+            || strides[0] != kv_stride
+            || kv_stride < rows * cols
+        {
+            return Err(Error::Vulkan(
+                "fused_decode_attention: k/v must have contiguous rows \
+                 (strides (kv_stride, cols, 1))"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let start = l.start_offset();
+        let len = heads.saturating_sub(1) * kv_stride + rows * cols;
+        match &s.buffer {
+            VulkanStorageBuffer::F16(b) => Ok(b.clone().slice(start as u64..(start + len) as u64)),
+            _ => Err(Error::Vulkan("dtype is F16".to_string().into())),
+        }
+    }
+
     /// Last-axis argsort: returns the `u32` indices that stably sort
     /// each row in ascending (`asc`) or descending order. NaN values
     /// sort last in both directions, matching the CPU reference in
@@ -12995,6 +13042,205 @@ impl VulkanStorage {
             .map_err(|e| e.to_string())
         })?;
         drop((keep_x, keep_h, keep_alpha));
+        Ok(out)
+    }
+
+    /// Fused KV cache row append: copies `(num_kv_heads * head_dim)` f32
+    /// elements from `self` (keys) and `h` (values) into row `row` of the
+    /// pre-allocated f16 caches `dst_k`/`dst_v`; the src rows are f32
+    /// activations, converted on store. each dst is
+    /// `(num_kv_heads, max_len, head_dim)` with contiguous rows (strides
+    /// `(stride, head_dim, 1)`, `stride >= max_len * head_dim`), and the
+    /// row is written at `dst[head * stride + row * head_dim + col]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_cache_append_rows(
+        &self,
+        l: &Layout,
+        h: &VulkanStorage,
+        h_l: &Layout,
+        dst_k: &VulkanStorage,
+        dst_k_l: &Layout,
+        dst_v: &VulkanStorage,
+        dst_v_l: &Layout,
+        row: usize,
+    ) -> Result<()> {
+        use candle_vulkan_kernels::{KernelName, KvRowCopyParams, Source};
+        let dims = l.dims();
+        if dims.len() != 2 {
+            return Err(Error::Vulkan(
+                "kv_cache_append_rows: src must be 2-d (n_kv, d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (n_kv, head_dim) = (dims[0], dims[1]);
+        if n_kv == 0 || head_dim == 0 || l.shape().elem_count() != n_kv * head_dim {
+            return Err(Error::Vulkan(
+                "kv_cache_append_rows: src must be a contiguous (n_kv, d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        // Both dsts: (n_kv, max_len, d), strides (stride, d, 1), matching.
+        let (dst_k_dims, dst_k_strides) = (dst_k_l.dims(), dst_k_l.stride());
+        let (dst_v_dims, dst_v_strides) = (dst_v_l.dims(), dst_v_l.stride());
+        if dst_k_dims.len() != 3 || dst_v_dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "kv_cache_append_rows: dsts must be 3-d (n_kv, max_len, d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (dst_heads, max_len, dst_d) = (dst_k_dims[0], dst_k_dims[1], dst_k_dims[2]);
+        let stride = dst_k_strides[0];
+        if dst_k_strides[1] != dst_d
+            || dst_k_strides[2] != 1
+            || stride < max_len * dst_d
+            || dst_heads != n_kv
+            || dst_d != head_dim
+            || dst_v_dims != dst_k_dims
+            || dst_v_strides[0] != stride
+            || dst_v_strides[1] != dst_d
+            || dst_v_strides[2] != 1
+        {
+            return Err(Error::Vulkan(
+                "kv_cache_append_rows: dsts must match with contiguous rows \
+                 (strides (stride, d, 1), stride >= max_len * d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if row >= max_len {
+            return Err(Error::Vulkan(
+                "kv_cache_append_rows: row out of range".to_string().into(),
+            ));
+        }
+        let (src_k, keep_k) = self.f32_view(self, l)?;
+        let (src_v, keep_v) = h.f32_view(h, h_l)?;
+        let dst_k_buf = dst_k.f16_head_rows_view(dst_k, dst_k_l, stride)?;
+        let dst_v_buf = dst_v.f16_head_rows_view(dst_v, dst_v_l, stride)?;
+        let params = KvRowCopyParams {
+            heads: n_kv as u64,
+            head_dim: head_dim as u64,
+            row: row as u64,
+            stride: stride as u64,
+        };
+        let kernels = self.device.kernels();
+        let total = 2 * n_kv * head_dim;
+        let (src_k, src_v, dst_k_buf, dst_v_buf) = (src_k, src_v, dst_k_buf, dst_v_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_kv_row_copy_slang(
+                cbb,
+                &kernels,
+                Source::KvRowCopy,
+                KernelName::KvRowCopy,
+                &src_k,
+                &src_v,
+                &dst_k_buf,
+                &dst_v_buf,
+                &params,
+                total,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_k, keep_v));
+        Ok(())
+    }
+
+    /// Fused single-query decode attention: `self` is q `(num_heads, head_dim)`
+    /// f32, `k`/`v` are `(num_kv_heads, kv_len, head_dim)` f16 with
+    /// contiguous rows (strides `(kv_stride, head_dim, 1)`, `kv_stride >=
+    /// kv_len * head_dim`). Returns the `(num_heads, head_dim)` f32
+    /// attention output. The GQA group for query head `h` is
+    /// `h * num_kv_heads / num_heads` (matching candle's `repeat_kv`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fused_decode_attention(
+        &self,
+        l: &Layout,
+        k: &VulkanStorage,
+        k_l: &Layout,
+        v: &VulkanStorage,
+        v_l: &Layout,
+        scale: f32,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        kv_len: usize,
+        kv_stride: usize,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::{
+            call_decode_attention_slang, DecodeAttentionParams, DECODE_ATTENTION_CHUNK,
+        };
+        // The decode-attention shaders cap head_dim at MAX_D = 512 (each lane
+        // keeps a `head_dim/32` f32 accumulator in `acc[16]`); reject larger
+        // head dims on the host instead of silently overflowing it.
+        if head_dim > 512 {
+            return Err(Error::Vulkan(
+                format!("fused_decode_attention: head_dim {head_dim} > 512 is not supported")
+                    .into(),
+            ));
+        }
+        // An empty cache has no scores to reduce: the kernel returns zeros for
+        // it (softmax over zero positions has no identity), and the KV row view
+        // would otherwise reject the zero-length range.
+        if kv_len == 0 {
+            let out = VulkanStorage::new(&self.device, num_heads * head_dim, DType::F32)?;
+            out.zero_fill()?;
+            return Ok(out);
+        }
+        let num_chunks = kv_len.div_ceil(DECODE_ATTENTION_CHUNK);
+        let out = VulkanStorage::new(&self.device, num_heads * head_dim, DType::F32)?;
+        let scratch = VulkanStorage::new(
+            &self.device,
+            num_heads * num_chunks * (2 + head_dim),
+            DType::F32,
+        )?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let scratch_buf = match &scratch.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "unexpected state on the Vulkan backend".to_string().into(),
+                ))
+            }
+        };
+        let (q_buf, q_keep) = self.f32_view(self, l)?;
+        let k_buf = self.f16_head_rows_view(k, k_l, kv_stride)?;
+        let v_buf = self.f16_head_rows_view(v, v_l, kv_stride)?;
+        let params = DecodeAttentionParams {
+            num_heads: num_heads as u64,
+            num_kv_heads: num_kv_heads as u64,
+            head_dim: head_dim as u64,
+            kv_len: kv_len as u64,
+            kv_stride: kv_stride as u64,
+            scale,
+        };
+        let kernels = self.device.kernels();
+        let (q_buf, k_buf, v_buf, scratch_buf, out_buf) =
+            (q_buf, k_buf, v_buf, scratch_buf, out_buf);
+        self.device.execute(move |cbb| {
+            call_decode_attention_slang(
+                cbb,
+                &kernels,
+                &q_buf,
+                &k_buf,
+                &v_buf,
+                &scratch_buf,
+                &out_buf,
+                &params,
+                num_heads,
+                num_chunks,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop(q_keep);
         Ok(out)
     }
 

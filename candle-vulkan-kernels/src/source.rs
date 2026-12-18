@@ -683,6 +683,9 @@ const RMS_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm.s
 const ADD_RMS_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_rms_norm.spv"));
 const POST_RMS_NORM_ADD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/post_rms_norm_add.spv"));
+const DECODE_ATTENTION_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/decode_attention.spv"));
+const KV_ROW_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_row_copy.spv"));
 const LAYER_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm.spv"));
 const SIGMOID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sigmoid.spv"));
 const SOFTMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax.spv"));
@@ -907,6 +910,7 @@ pub enum Source {
     FusedQ4kMoeGemm,
     FusedQ6kMoeGemm,
     FusedQ80MoeGemm,
+    DecodeAttention,
     DequantF32,
     DequantF16,
     DequantBf16,
@@ -937,6 +941,7 @@ pub enum Source {
     RmsNorm,
     AddRmsNorm,
     PostRmsNormAdd,
+    KvRowCopy,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1424,6 +1429,12 @@ impl Source {
             | KernelName::DequantQ6K
             | KernelName::DequantQ8K => 16,
             KernelName::Dp4aProbe => 0,
+            // `kv_row_copy`: 4 x `uint64_t`.
+            KernelName::KvRowCopy => 32,
+            // `decode_attention` (both passes): `uint64_t num_heads;
+            // uint64_t num_kv_heads; uint64_t head_dim; uint64_t kv_len;
+            // uint64_t kv_stride; float scale;` (48 bytes).
+            KernelName::DecodeAttention | KernelName::DecodeAttentionCombine => 48,
             KernelName::RmsNorm
             | KernelName::AddRmsNorm
             | KernelName::PostRmsNormAdd
@@ -1683,6 +1694,7 @@ impl Source {
             Self::FusedQ4kMoeGemm => FUSED_Q4K_MOE_GEMM_SPV,
             Self::FusedQ6kMoeGemm => FUSED_Q6K_MOE_GEMM_SPV,
             Self::FusedQ80MoeGemm => FUSED_Q80_MOE_GEMM_SPV,
+            Self::DecodeAttention => DECODE_ATTENTION_SPV,
             Self::DequantF32 => DEQUANT_F32_SPV,
             Self::DequantF16 => DEQUANT_F16_SPV,
             Self::DequantBf16 => DEQUANT_BF16_SPV,
@@ -1713,6 +1725,7 @@ impl Source {
             Self::RmsNorm => RMS_NORM_SPV,
             Self::AddRmsNorm => ADD_RMS_NORM_SPV,
             Self::PostRmsNormAdd => POST_RMS_NORM_ADD_SPV,
+            Self::KvRowCopy => KV_ROW_COPY_SPV,
             Self::LayerNorm => LAYER_NORM_SPV,
             Self::Sigmoid => SIGMOID_SPV,
             Self::Softmax => SOFTMAX_SPV,
@@ -2016,6 +2029,7 @@ impl AsRef<str> for Source {
             Self::FusedQ4kMoeGemm => "fused_q4k_moe_gemm",
             Self::FusedQ6kMoeGemm => "fused_q6k_moe_gemm",
             Self::FusedQ80MoeGemm => "fused_q8_0_moe_gemm",
+            Self::DecodeAttention => "decode_attention",
             Self::DequantF32 => "dequant_f32",
             Self::DequantF16 => "dequant_f16",
             Self::DequantBf16 => "dequant_bf16",
@@ -2046,6 +2060,7 @@ impl AsRef<str> for Source {
             Self::RmsNorm => "rms_norm",
             Self::AddRmsNorm => "add_rms_norm",
             Self::PostRmsNormAdd => "post_rms_norm_add",
+            Self::KvRowCopy => "kv_row_copy",
             Self::LayerNorm => "layer_norm",
             Self::Sigmoid => "sigmoid",
             Self::Softmax => "softmax",

@@ -63,7 +63,11 @@ norms, softmax, sigmoid and rotary embeddings) and quantized operations
 GGML dtypes, fused quantized GEMM/GEMV, fused routed-MoE GEMM, DP4A Q8_0
 decode, FP8 GEMM, and cooperative-matrix block-load prefill GEMM for
 Q4_0/Q4_1/Q5_0/Q8_0 and Q4_K/Q5_K/Q6_K) are also implemented. Model fast
-paths and the example-runner Vulkan dispatch are added in a follow-up PR.
+paths are included as well: fused single-query decode attention with f16 KV
+caches (two-pass flash decode), fused KV-row append, fused
+RMSNorm/residual `Tensor` methods, quantized model `Device::Vulkan`
+branches, pipelined greedy decoding, and the example-runner
+`CANDLE_BACKEND=vulkan` dispatch.
 
 ### Enabling the feature
 
@@ -432,10 +436,10 @@ CANDLE_BACKEND=vulkan cargo run --release --features vulkan \
 ```
 
 Use `CANDLE_BACKEND=cpu` to run the same example on the CPU backend for
-comparison. The quantized kernels are present in the Vulkan backend, but the
-example-runner Vulkan dispatch and model fast paths are added in the
-follow-up PR, so `CANDLE_BACKEND=vulkan` examples are rejected by the example
-runner until then.
+comparison. On Vulkan the examples use device 0 by default or the ordinal
+selected by `CANDLE_VULKAN_TEST_GPU`, and greedy generation pipelines the
+per-token readback; set `CANDLE_VULKAN_PIPELINE=0` to disable that
+pipelining.
 
 ### Development container
 

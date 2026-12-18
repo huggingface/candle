@@ -470,6 +470,8 @@ pub enum KernelName {
     FusedQ4kMoeGemmF32,
     FusedQ6kMoeGemmF32,
     FusedQ80MoeGemmF32,
+    DecodeAttention,
+    DecodeAttentionCombine,
     DequantF32,
     DequantF16,
     DequantBf16,
@@ -517,6 +519,7 @@ pub enum KernelName {
     RmsNorm,
     AddRmsNorm,
     PostRmsNormAdd,
+    KvRowCopy,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1015,7 +1018,10 @@ impl AsRef<str> for KernelName {
             | Self::LayerNorm
             | Self::Sigmoid
             | Self::Softmax
-            | Self::Rope => "main",
+            | Self::Rope
+            | Self::DecodeAttention
+            | Self::KvRowCopy => "main",
+            Self::DecodeAttentionCombine => "decode_attention_combine",
             Self::RopeBatched => "main_batched",
             Self::RopeThd => "main_thd",
             Self::AvgPool2dF32 | Self::AvgPool2dF16 | Self::AvgPool2dF64 => "main_avg_pool2d",
@@ -1556,7 +1562,10 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         KernelName::RotaryEmbInt => 4,
         KernelName::RmsNorm => 3,
         KernelName::AddRmsNorm => 5,
-        KernelName::PostRmsNormAdd | KernelName::LayerNorm => 4,
+        KernelName::PostRmsNormAdd | KernelName::LayerNorm | KernelName::KvRowCopy => 4,
+        // decode attention: q/k/v/scratch/out bindings (params are push
+        // constants); both passes share the same five bindings.
+        KernelName::DecodeAttention | KernelName::DecodeAttentionCombine => 5,
     }
 }
 
