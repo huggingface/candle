@@ -7,7 +7,8 @@ use gpu_allocator::MemoryLocation;
 
 pub use crate::vulkan_backend::device::{PipedId, VBuf, VulkanDevice};
 pub use crate::vulkan_backend::graph::{
-    Graph, GraphConfig, GraphParams, GraphSyncMode, VulkanGraph,
+    capture_output_token, capture_token_input, decode_attention_graph_scratch_len, DecodeGraph,
+    DecodeGraphTokenBuffer, Graph, GraphConfig, GraphParams, GraphSyncMode, VulkanGraph,
 };
 
 use crate::backend::{BackendDevice, BackendStorage};
@@ -402,6 +403,10 @@ pub struct VulkanStorage {
     buffer: VulkanStorageBuffer,
     device: VulkanDevice,
     dtype: DType,
+    /// True when the backing buffer comes from a captured graph's arena (or
+    /// from a persistent graph token buffer); such buffers must never be
+    /// returned to the device's reusable buffer pool.
+    arena: bool,
 }
 
 impl Clone for VulkanStorage {
@@ -411,6 +416,7 @@ impl Clone for VulkanStorage {
             buffer: self.buffer.clone(),
             device: self.device.clone(),
             dtype: self.dtype,
+            arena: self.arena,
         }
     }
 }
@@ -437,6 +443,7 @@ impl VulkanStorage {
     /// host upload, no fence. The caller must initialize the contents
     /// (kernel write, copy, or `zero_fill`) before any read.
     pub fn new(device: &VulkanDevice, size: usize, dtype: DType) -> Result<Self> {
+        let arena = candle_vulkan_kernels::runtime::graph::capture_active();
         let slice = match dtype {
             DType::U8 => VulkanStorageBuffer::U8(Self::new_pooled::<u8>(device, dtype, size)?),
             DType::U32 => VulkanStorageBuffer::U32(Self::new_pooled::<u32>(device, dtype, size)?),
@@ -470,7 +477,22 @@ impl VulkanStorage {
             buffer: slice,
             device: device.clone(),
             dtype,
+            arena,
         })
+    }
+
+    /// Builds a `U32` storage view over an existing persistent graph output
+    /// buffer (one element at offset 0). Used by the captured decode graph to
+    /// return the slot's sampled token as a tensor.
+    pub(crate) fn from_graph_token_buffer(device: VulkanDevice, buffer: Arc<GpuBuffer>) -> Self {
+        let view = BufferView::<u32>::new(buffer.clone(), 0, 1);
+        device.buffer_instance_add(&buffer);
+        Self {
+            buffer: VulkanStorageBuffer::U32(view),
+            device,
+            dtype: DType::U32,
+            arena: true,
+        }
     }
 
     /// Returns a storage view over the same buffer restricted to the first
@@ -482,6 +504,7 @@ impl VulkanStorage {
             buffer,
             device: self.device.clone(),
             dtype: self.dtype,
+            arena: self.arena,
         }
     }
 
@@ -609,6 +632,28 @@ impl VulkanStorage {
     where
         T: Send + Sync + 'static,
     {
+        if candle_vulkan_kernels::runtime::graph::capture_active() {
+            let len = size.max(1);
+            let bytes = len
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(|| Error::Vulkan("graph activation size overflow".into()))?
+                as u64;
+            let alignment = std::mem::align_of::<T>() as u64;
+            let raw = match candle_vulkan_kernels::runtime::graph::capture_alloc_bytes(
+                bytes, alignment,
+            ) {
+                Some(Ok(raw)) => raw,
+                Some(Err(e)) => return Err(Error::Vulkan(e.to_string().into())),
+                None => {
+                    return Err(Error::Vulkan(
+                        "graph capture allocation requested without an active capture".into(),
+                    ))
+                }
+            };
+            return raw
+                .cast_aligned::<T>()
+                .map_err(|e| Error::Vulkan(e.to_string().into()));
+        }
         let bytes = size * std::mem::size_of::<T>();
         if bytes >= crate::vulkan_backend::device::POOL_MIN_BYTES {
             if let Some(sub) = device.pool_take(dtype, bytes) {
@@ -1167,7 +1212,7 @@ impl Drop for VulkanStorage {
         // buffer.
         let arc = self.buffer.buffer();
         let last = self.device.buffer_instance_sub(&arc);
-        if !last {
+        if !last || self.arena {
             return;
         }
         let bytes = self.buffer.as_u8().len();
@@ -13293,6 +13338,423 @@ impl VulkanStorage {
         })?;
         drop((keep_k, keep_v));
         Ok(())
+    }
+
+    /// Graph-capture variant of [`Self::fused_qk_norm_rope_kv`]: `cos`/`sin`
+    /// are the full `(max_pos, head_dim / 2)` tables and the KV row and RoPE
+    /// row come from the active capture slot's `GraphParams` buffer
+    /// (`kv_offset` / `rope_offset`). Only F32 activations/norm weights/tables
+    /// with F16 or F32 caches are supported; capture falls back otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fused_qk_norm_rope_kv_graph(
+        &self,
+        q_l: &Layout,
+        k: &VulkanStorage,
+        k_l: &Layout,
+        v: &VulkanStorage,
+        v_l: &Layout,
+        q_alpha: &VulkanStorage,
+        q_alpha_l: &Layout,
+        k_alpha: &VulkanStorage,
+        k_alpha_l: &Layout,
+        cos: &VulkanStorage,
+        cos_l: &Layout,
+        sin: &VulkanStorage,
+        sin_l: &Layout,
+        k_cache: &VulkanStorage,
+        k_cache_l: &Layout,
+        v_cache: &VulkanStorage,
+        v_cache_l: &Layout,
+        eps: f64,
+    ) -> Result<(Self, Self)> {
+        use candle_vulkan_kernels::{KernelName, QkNormRopeKvParams, Source};
+        let ctrl = match candle_vulkan_kernels::runtime::graph::capture_params_view_u32(0, 8) {
+            Some(Ok(ctrl)) => ctrl,
+            Some(Err(e)) => return Err(Error::Vulkan(e.to_string().into())),
+            None => {
+                return Err(Error::Vulkan(
+                    "fused_qk_norm_rope_kv_graph requires an active Vulkan graph capture"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let q_dims = q_l.dims();
+        let k_dims = k_l.dims();
+        let v_dims = v_l.dims();
+        if q_dims.len() != 2 || k_dims.len() != 2 || v_dims.len() != 2 {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: q/k/v must be 2-d (heads, head_dim)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (q_heads, head_dim) = (q_dims[0], q_dims[1]);
+        let (kv_heads, k_dim) = (k_dims[0], k_dims[1]);
+        let (v_heads, v_dim) = (v_dims[0], v_dims[1]);
+        if k_dim != head_dim
+            || v_dim != head_dim
+            || v_heads != kv_heads
+            || q_heads == 0
+            || kv_heads == 0
+            || head_dim < 2
+            || head_dim % 2 != 0
+        {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: invalid q/k/v shapes"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let half = head_dim / 2;
+        if q_alpha_l.shape().elem_count() != head_dim || k_alpha_l.shape().elem_count() != head_dim
+        {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: norm weight length mismatch"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let cos_dims = cos_l.dims();
+        let sin_dims = sin_l.dims();
+        if cos_dims.len() != 2
+            || sin_dims.len() != 2
+            || cos_dims[1] != half
+            || sin_dims[1] != half
+            || cos_dims[0] == 0
+            || cos_dims[0] != sin_dims[0]
+            || cos_l.start_offset() != 0
+            || sin_l.start_offset() != 0
+        {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: cos/sin must be full contiguous (max_pos, head_dim / 2) tables"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.dtype != DType::F32
+            || k.dtype != DType::F32
+            || v.dtype != DType::F32
+            || q_alpha.dtype != DType::F32
+            || k_alpha.dtype != DType::F32
+            || cos.dtype != DType::F32
+            || sin.dtype != DType::F32
+        {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: activations, norm weights and cos/sin tables must be f32"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if !matches!(k_cache.dtype, DType::F16 | DType::F32) || v_cache.dtype != k_cache.dtype {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: k/v caches must both be f16 or both f32"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if k_cache_l.dims().len() != 3 || v_cache_l.dims().len() != 3 {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: caches must be 3-d (kv_heads, max_len, head_dim)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (ck_heads, max_len, ck_dim) = (
+            k_cache_l.dims()[0],
+            k_cache_l.dims()[1],
+            k_cache_l.dims()[2],
+        );
+        let (cv_heads, cv_len, cv_dim) = (
+            v_cache_l.dims()[0],
+            v_cache_l.dims()[1],
+            v_cache_l.dims()[2],
+        );
+        let k_strides = k_cache_l.stride();
+        let v_strides = v_cache_l.stride();
+        let stride = k_strides[0];
+        if ck_heads != kv_heads
+            || cv_heads != kv_heads
+            || ck_dim != head_dim
+            || cv_dim != head_dim
+            || cv_len != max_len
+            || max_len == 0
+            || k_strides[1] != head_dim
+            || k_strides[2] != 1
+            || stride < max_len * head_dim
+            || v_strides[0] != stride
+            || v_strides[1] != head_dim
+            || v_strides[2] != 1
+        {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv_graph: caches must have contiguous rows \
+                 (strides (stride, head_dim, 1))"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (q_buf, keep_q) = self.f32_view(self, q_l)?;
+        let (k_buf, keep_k) = self.f32_view(k, k_l)?;
+        let (v_buf, keep_v) = self.f32_view(v, v_l)?;
+        let (qa_buf, keep_qa) = self.f32_view(q_alpha, q_alpha_l)?;
+        let (ka_buf, keep_ka) = self.f32_view(k_alpha, k_alpha_l)?;
+        let (cos_buf, keep_cos) = self.f32_view(cos, cos_l)?;
+        let (sin_buf, keep_sin) = self.f32_view(sin, sin_l)?;
+        let q_out = VulkanStorage::new(&self.device, q_heads * head_dim, DType::F32)?;
+        let k_out = VulkanStorage::new(&self.device, kv_heads * head_dim, DType::F32)?;
+        let q_out_buf = match &q_out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "fused_qk_norm_rope_kv_graph: q_out was created as f32"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let k_out_buf = match &k_out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "fused_qk_norm_rope_kv_graph: k_out was created as f32"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let params = QkNormRopeKvParams {
+            head_dim: head_dim as u64,
+            q_heads: q_heads as u64,
+            kv_heads: kv_heads as u64,
+            cache_stride: stride as u64,
+            cache_row: 0,
+            eps: eps as f32,
+        };
+        let kernels = self.device.kernels();
+        let total_rows = q_heads + 2 * kv_heads;
+        let (q_buf, k_buf, v_buf, qa_buf, ka_buf, cos_buf, sin_buf) =
+            (q_buf, k_buf, v_buf, qa_buf, ka_buf, cos_buf, sin_buf);
+        let (q_out_buf, k_out_buf) = (q_out_buf, k_out_buf);
+        match k_cache.dtype {
+            DType::F16 => {
+                let k_cache_buf = k_cache.f16_head_rows_view(k_cache, k_cache_l, stride)?;
+                let v_cache_buf = v_cache.f16_head_rows_view(v_cache, v_cache_l, stride)?;
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_qk_norm_rope_kv_graph_slang(
+                        cbb,
+                        &kernels,
+                        Source::QkNormRopeKvGraph,
+                        KernelName::QkNormRopeKvGraph,
+                        &q_buf,
+                        &k_buf,
+                        &v_buf,
+                        &qa_buf,
+                        &ka_buf,
+                        &cos_buf,
+                        &sin_buf,
+                        &q_out_buf,
+                        &k_out_buf,
+                        &k_cache_buf,
+                        &v_cache_buf,
+                        &ctrl,
+                        &params,
+                        total_rows,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F32 => {
+                let k_cache_buf = k_cache.f32_head_rows_view(k_cache, k_cache_l, stride)?;
+                let v_cache_buf = v_cache.f32_head_rows_view(v_cache, v_cache_l, stride)?;
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_qk_norm_rope_kv_graph_slang(
+                        cbb,
+                        &kernels,
+                        Source::QkNormRopeKvF32Graph,
+                        KernelName::QkNormRopeKvF32Graph,
+                        &q_buf,
+                        &k_buf,
+                        &v_buf,
+                        &qa_buf,
+                        &ka_buf,
+                        &cos_buf,
+                        &sin_buf,
+                        &q_out_buf,
+                        &k_out_buf,
+                        &k_cache_buf,
+                        &v_cache_buf,
+                        &ctrl,
+                        &params,
+                        total_rows,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => unreachable!("cache dtype checked above"),
+        }
+        drop((keep_q, keep_k, keep_v, keep_qa, keep_ka, keep_cos, keep_sin));
+        Ok((q_out, k_out))
+    }
+
+    /// Graph-capture variant of [`Self::fused_decode_attention`]: `k`/`v`
+    /// are the full `(num_kv_heads, max_len, head_dim)` f16 caches, the active
+    /// KV length comes from the slot's `GraphParams` buffer (`kv_seqlen`),
+    /// and pass 1 dispatches the fixed `max_chunks` workgroups.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fused_decode_attention_graph(
+        &self,
+        q_l: &Layout,
+        k: &VulkanStorage,
+        k_l: &Layout,
+        v: &VulkanStorage,
+        v_l: &Layout,
+        scratch: &VulkanStorage,
+        scratch_l: &Layout,
+        scale: f32,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        max_chunks: usize,
+    ) -> Result<Self> {
+        use candle_vulkan_kernels::{
+            call_decode_attention_graph_slang, DecodeAttentionGraphParams, DECODE_ATTENTION_CHUNK,
+        };
+        let ctrl = match candle_vulkan_kernels::runtime::graph::capture_params_view_u32(0, 8) {
+            Some(Ok(ctrl)) => ctrl,
+            Some(Err(e)) => return Err(Error::Vulkan(e.to_string().into())),
+            None => {
+                return Err(Error::Vulkan(
+                    "fused_decode_attention_graph requires an active Vulkan graph capture"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        if self.dtype != DType::F32 || k.dtype != DType::F16 || v.dtype != DType::F16 {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: q must be f32 and k/v f16"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if scratch.dtype != DType::F32 {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: scratch must be f32"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if head_dim > 512 || num_heads == 0 || num_kv_heads == 0 {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: invalid head dimensions"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let k_dims = k_l.dims();
+        let v_dims = v_l.dims();
+        if k_dims.len() != 3 || v_dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: k/v must be 3-d"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (k_heads, max_len, k_cols) = (k_dims[0], k_dims[1], k_dims[2]);
+        let (v_heads, v_len, v_cols) = (v_dims[0], v_dims[1], v_dims[2]);
+        if k_heads != num_kv_heads
+            || v_heads != num_kv_heads
+            || k_cols != head_dim
+            || v_cols != head_dim
+            || v_len != max_len
+            || max_len == 0
+        {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: k/v shape mismatch"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let expected_chunks = max_len.div_ceil(DECODE_ATTENTION_CHUNK);
+        if max_chunks != expected_chunks {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: max_chunks does not match cache capacity"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let k_strides = k_l.stride();
+        let v_strides = v_l.stride();
+        let kv_stride = k_strides[0];
+        if k_strides[2] != 1
+            || v_strides[2] != 1
+            || k_strides[1] != head_dim
+            || v_strides[1] != head_dim
+            || k_strides[0] != kv_stride
+            || v_strides[0] != kv_stride
+            || kv_stride < max_len * head_dim
+        {
+            return Err(Error::Vulkan(
+                "fused_decode_attention_graph: k/v must have contiguous rows \
+                 (strides (kv_stride, head_dim, 1))"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let required_scratch = num_heads * max_chunks * (2 + head_dim);
+        let (scratch_full, _keep_scratch) = scratch.f32_view(scratch, scratch_l)?;
+        if scratch_full.len() < required_scratch {
+            return Err(Error::Vulkan(
+                format!(
+                    "fused_decode_attention_graph: scratch has {} elements, need {required_scratch}",
+                    scratch_full.len()
+                )
+                .into(),
+            ));
+        }
+        let scratch_buf = scratch_full.slice(0..required_scratch as u64);
+        let out = VulkanStorage::new(&self.device, num_heads * head_dim, DType::F32)?;
+        let out_buf = match &out.buffer {
+            VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => {
+                return Err(Error::Vulkan(
+                    "fused_decode_attention_graph: out was created as f32"
+                        .to_string()
+                        .into(),
+                ))
+            }
+        };
+        let (q_buf, q_keep) = self.f32_view(self, q_l)?;
+        let k_buf = self.f16_head_rows_view(k, k_l, kv_stride)?;
+        let v_buf = self.f16_head_rows_view(v, v_l, kv_stride)?;
+        let params = DecodeAttentionGraphParams {
+            num_heads: num_heads as u64,
+            num_kv_heads: num_kv_heads as u64,
+            head_dim: head_dim as u64,
+            kv_len: 0,
+            kv_stride: kv_stride as u64,
+            scale,
+            max_chunks: max_chunks as u64,
+        };
+        let kernels = self.device.kernels();
+        self.device.execute(move |cbb| {
+            call_decode_attention_graph_slang(
+                cbb,
+                &kernels,
+                &q_buf,
+                &k_buf,
+                &v_buf,
+                &scratch_buf,
+                &out_buf,
+                &ctrl,
+                &params,
+                num_heads,
+                max_chunks,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop(q_keep);
+        Ok(out)
     }
 
     /// Fused decode Q/K per-head RMSNorm + rotary embedding and KV-cache row

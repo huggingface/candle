@@ -492,6 +492,10 @@ pub enum KernelName {
     FusedQ80MoeGemmF32,
     DecodeAttention,
     DecodeAttentionCombine,
+    DecodeAttentionGraph,
+    DecodeAttentionCombineGraph,
+    DecodeTokenSelect,
+    CopyTokenU32,
     DequantF32,
     DequantF16,
     DequantBf16,
@@ -543,6 +547,8 @@ pub enum KernelName {
     KvRowsCopy,
     QkNormRopeKv,
     QkNormRopeKvF32,
+    QkNormRopeKvGraph,
+    QkNormRopeKvF32Graph,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1043,12 +1049,19 @@ impl AsRef<str> for KernelName {
             | Self::Softmax
             | Self::Rope
             | Self::DecodeAttention
+            | Self::DecodeAttentionGraph
+            | Self::DecodeTokenSelect
             | Self::KvRowCopy
             | Self::KvRowsCopy
             | Self::QkNormRopeKv
             | Self::QkNormRopeKvF32
+            | Self::QkNormRopeKvGraph
+            | Self::QkNormRopeKvF32Graph
             | Self::ArgmaxReducePairs => "main",
-            Self::DecodeAttentionCombine => "decode_attention_combine",
+            Self::DecodeAttentionCombine | Self::DecodeAttentionCombineGraph => {
+                "decode_attention_combine"
+            }
+            Self::CopyTokenU32 => "copy_token",
             Self::FusedQ40GemmGateUpF32
             | Self::FusedQ4kGemmGateUpF32
             | Self::FusedQ50GemmGateUpF32
@@ -1638,10 +1651,17 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         | KernelName::KvRowsCopy => 4,
         // qk_norm_rope_kv: q/k/v, q_alpha/k_alpha, cos/sin, q_out/k_out,
         // k_cache/v_cache.
-        KernelName::QkNormRopeKv | KernelName::QkNormRopeKvF32 => 11,
+        KernelName::QkNormRopeKv
+        | KernelName::QkNormRopeKvF32
+        | KernelName::QkNormRopeKvGraph
+        | KernelName::QkNormRopeKvF32Graph => 12,
         // decode attention: q/k/v/scratch/out bindings (params are push
         // constants); both passes share the same five bindings.
         KernelName::DecodeAttention | KernelName::DecodeAttentionCombine => 5,
+        // graph decode attention adds the GraphParams control buffer.
+        KernelName::DecodeAttentionGraph | KernelName::DecodeAttentionCombineGraph => 6,
+        // token select / compute token copy: ctrl, src, dst.
+        KernelName::DecodeTokenSelect | KernelName::CopyTokenU32 => 3,
     }
 }
 

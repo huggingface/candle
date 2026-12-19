@@ -179,7 +179,13 @@ const COOPMAT_SHADERS: &[&str] = &[
 /// sums `v * v` in one loop, while the reference squares with the unary
 /// kernel and adds with the reduce kernel, each a separately rounded
 /// operation).
-const PRECISE_FP_SHADERS: &[&str] = &["rms_norm", "qk_norm_rope_kv", "qk_norm_rope_kv_f32"];
+const PRECISE_FP_SHADERS: &[&str] = &[
+    "rms_norm",
+    "qk_norm_rope_kv",
+    "qk_norm_rope_kv_f32",
+    "qk_norm_rope_kv_graph",
+    "qk_norm_rope_kv_f32_graph",
+];
 
 fn precise_fp_flags(name: &str) -> &'static [&'static str] {
     if PRECISE_FP_SHADERS.contains(&name) {

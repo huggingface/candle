@@ -14,6 +14,7 @@
 //! (moving token/KV/RoPE parameters from push constants into `GraphParams`)
 //! is layered on this infrastructure later (V10).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -58,6 +59,111 @@ const CLASSIC_POOL_MAX_SETS: u32 = 256;
 const CLASSIC_POOL_STORAGE_BUFFERS: u32 = 4096;
 /// Host wait timeout for an individual replay slot.
 const GRAPH_WAIT_TIMEOUT_NS: u64 = 60_000_000_000;
+
+thread_local! {
+    /// Active capture context while [`Graph::capture`] invokes its recording
+    /// closure on this thread. Used by backend storage allocation and
+    /// `VulkanDevice::execute` to route generic tensor ops into the current
+    /// slot's arena and command buffer.
+    static ACTIVE_CAPTURE: Cell<*mut GraphCaptureContext<'static>> =
+        const { Cell::new(std::ptr::null_mut()) };
+    static CAPTURE_BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ActiveCaptureGuard {
+    previous: *mut GraphCaptureContext<'static>,
+}
+
+impl ActiveCaptureGuard {
+    fn install(context: &mut GraphCaptureContext<'_>) -> Self {
+        let pointer =
+            (context as *mut GraphCaptureContext<'_>).cast::<GraphCaptureContext<'static>>();
+        let previous = ACTIVE_CAPTURE.with(|cell| cell.replace(pointer));
+        CAPTURE_BUSY.with(|busy| busy.set(false));
+        Self { previous }
+    }
+}
+
+impl Drop for ActiveCaptureGuard {
+    fn drop(&mut self) {
+        ACTIVE_CAPTURE.with(|cell| cell.set(self.previous));
+        CAPTURE_BUSY.with(|busy| busy.set(false));
+    }
+}
+
+/// Whether a graph capture is currently being recorded on this thread.
+pub fn capture_active() -> bool {
+    ACTIVE_CAPTURE.with(|cell| !cell.get().is_null())
+}
+
+/// Allocates `size` bytes aligned to `alignment` from the active capture
+/// slot's activation region. Returns `None` when no graph capture is active.
+pub fn capture_alloc_bytes(
+    size: u64,
+    alignment: u64,
+) -> Option<Result<BufferView<u8>, VulkanKernelError>> {
+    let pointer = ACTIVE_CAPTURE.with(|cell| cell.get());
+    if pointer.is_null() {
+        return None;
+    }
+    let capture = unsafe { &mut *pointer };
+    let size = size.max(1);
+    Some(
+        capture
+            .arena
+            .allocate(size, alignment.max(1))
+            .map(|slice| BufferView::new(slice.buffer().clone(), slice.offset(), size as usize)),
+    )
+}
+
+/// Runs a deferred kernel encoder immediately against the active capture
+/// recorder. Returns `None` when no graph capture is active.
+pub fn capture_execute_encoder(
+    encode: Box<dyn FnOnce(&mut CommandRecorder<'_>) -> Result<(), String> + Send>,
+) -> Option<Result<(), String>> {
+    let pointer = ACTIVE_CAPTURE.with(|cell| cell.get());
+    if pointer.is_null() {
+        return None;
+    }
+    if CAPTURE_BUSY.with(|busy| busy.replace(true)) {
+        return Some(Err("nested graph capture execute".into()));
+    }
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            CAPTURE_BUSY.with(|busy| busy.set(false));
+        }
+    }
+    let _guard = BusyGuard;
+    let capture = unsafe { &mut *pointer };
+    Some(encode(capture.recorder()))
+}
+
+/// Typed view into the active capture slot's parameter block.
+pub fn capture_params_view_u32(
+    offset: u64,
+    len: usize,
+) -> Option<Result<BufferView<u32>, VulkanKernelError>> {
+    let pointer = ACTIVE_CAPTURE.with(|cell| cell.get());
+    if pointer.is_null() {
+        return None;
+    }
+    let capture = unsafe { &mut *pointer };
+    Some(capture.params_view::<u32>(offset, len))
+}
+
+/// Records a full compute/transfer memory barrier in the active capture
+/// command buffer. Used where the non-captured path isolates a dispatch by
+/// synchronizing (`VulkanDevice::synchronize` cannot wait inside capture).
+pub fn capture_record_barrier() -> Option<Result<(), VulkanKernelError>> {
+    let pointer = ACTIVE_CAPTURE.with(|cell| cell.get());
+    if pointer.is_null() {
+        return None;
+    }
+    let capture = unsafe { &mut *pointer };
+    capture.recorder().barrier_all();
+    Some(Ok(()))
+}
 
 /// Host-written dynamic parameters for a captured graph.
 ///
@@ -1101,7 +1207,12 @@ impl Graph {
             // host-visible input) are made visible before the first kernel
             // reads them on every replay.
             capture.recorder().host_write_barrier();
-            let record_result = record(&mut capture);
+            let record_result = {
+                let guard = ActiveCaptureGuard::install(&mut capture);
+                let result = record(&mut capture);
+                drop(guard);
+                result
+            };
             let finish_result = capture.finish();
             match record_result {
                 Ok(()) => {
@@ -1153,6 +1264,16 @@ impl Graph {
     /// Number of successful replays submitted.
     pub fn replay_count(&self) -> u64 {
         self.replay_count.load(Ordering::Relaxed)
+    }
+
+    /// Index of the slot the next [`Graph::replay`] will use.
+    pub fn next_slot_index(&self) -> usize {
+        self.next_slot.load(Ordering::Relaxed) % self.slots.len()
+    }
+
+    /// Waits for a specific replay generation on `slot`.
+    pub fn wait_slot(&self, slot: usize, generation: u64) -> Result<(), VulkanKernelError> {
+        self.wait_generation(slot, generation)
     }
 
     /// Marks the graph invalid. Subsequent replays fail until a new graph is

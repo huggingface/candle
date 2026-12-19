@@ -705,12 +705,20 @@ const POST_RMS_NORM_ADD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/post_rms_norm_add.spv"));
 const DECODE_ATTENTION_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/decode_attention.spv"));
+const DECODE_ATTENTION_GRAPH_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/decode_attention_graph.spv"));
+const DECODE_TOKEN_SELECT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/decode_token_select.spv"));
 const KV_ROW_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_row_copy.spv"));
 const KV_ROWS_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_rows_copy.spv"));
 const ARGMAX_REDUCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/argmax_reduce.spv"));
 const QK_NORM_ROPE_KV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv.spv"));
 const QK_NORM_ROPE_KV_F32_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv_f32.spv"));
+const QK_NORM_ROPE_KV_GRAPH_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv_graph.spv"));
+const QK_NORM_ROPE_KV_F32_GRAPH_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv_f32_graph.spv"));
 const LAYER_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm.spv"));
 const SIGMOID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sigmoid.spv"));
 const SOFTMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax.spv"));
@@ -946,6 +954,8 @@ pub enum Source {
     FusedQ6kMoeGemm,
     FusedQ80MoeGemm,
     DecodeAttention,
+    DecodeAttentionGraph,
+    DecodeTokenSelect,
     DequantF32,
     DequantF16,
     DequantBf16,
@@ -981,6 +991,8 @@ pub enum Source {
     ArgmaxReduce,
     QkNormRopeKv,
     QkNormRopeKvF32,
+    QkNormRopeKvGraph,
+    QkNormRopeKvF32Graph,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1466,7 +1478,10 @@ impl Source {
             | KernelName::FusedQ8kGemmArgmaxF32 => 24,
             KernelName::FusedQ80GemmDp4aF32 | KernelName::FusedQ80GemmDp4aArgmaxF32 => 24,
             KernelName::ArgmaxReducePairs => 8,
-            KernelName::QkNormRopeKv | KernelName::QkNormRopeKvF32 => 48,
+            KernelName::QkNormRopeKv
+            | KernelName::QkNormRopeKvF32
+            | KernelName::QkNormRopeKvGraph
+            | KernelName::QkNormRopeKvF32Graph => 48,
             KernelName::FusedQ2kMoeGemmF32
             | KernelName::FusedQ3kMoeGemmF32
             | KernelName::FusedQ4kMoeGemmF32
@@ -1496,6 +1511,10 @@ impl Source {
             // uint64_t num_kv_heads; uint64_t head_dim; uint64_t kv_len;
             // uint64_t kv_stride; float scale;` (48 bytes).
             KernelName::DecodeAttention | KernelName::DecodeAttentionCombine => 48,
+            // `decode_attention_graph` adds `uint64_t max_chunks` (56 bytes).
+            KernelName::DecodeAttentionGraph | KernelName::DecodeAttentionCombineGraph => 56,
+            // `decode_token_select` / `copy_token`: no push constants.
+            KernelName::DecodeTokenSelect | KernelName::CopyTokenU32 => 0,
             KernelName::RmsNorm
             | KernelName::AddRmsNorm
             | KernelName::PostRmsNormAdd
@@ -1766,6 +1785,8 @@ impl Source {
             Self::FusedQ6kMoeGemm => FUSED_Q6K_MOE_GEMM_SPV,
             Self::FusedQ80MoeGemm => FUSED_Q80_MOE_GEMM_SPV,
             Self::DecodeAttention => DECODE_ATTENTION_SPV,
+            Self::DecodeAttentionGraph => DECODE_ATTENTION_GRAPH_SPV,
+            Self::DecodeTokenSelect => DECODE_TOKEN_SELECT_SPV,
             Self::DequantF32 => DEQUANT_F32_SPV,
             Self::DequantF16 => DEQUANT_F16_SPV,
             Self::DequantBf16 => DEQUANT_BF16_SPV,
@@ -1801,6 +1822,8 @@ impl Source {
             Self::ArgmaxReduce => ARGMAX_REDUCE_SPV,
             Self::QkNormRopeKv => QK_NORM_ROPE_KV_SPV,
             Self::QkNormRopeKvF32 => QK_NORM_ROPE_KV_F32_SPV,
+            Self::QkNormRopeKvGraph => QK_NORM_ROPE_KV_GRAPH_SPV,
+            Self::QkNormRopeKvF32Graph => QK_NORM_ROPE_KV_F32_GRAPH_SPV,
             Self::LayerNorm => LAYER_NORM_SPV,
             Self::Sigmoid => SIGMOID_SPV,
             Self::Softmax => SOFTMAX_SPV,
@@ -2115,6 +2138,8 @@ impl AsRef<str> for Source {
             Self::FusedQ6kMoeGemm => "fused_q6k_moe_gemm",
             Self::FusedQ80MoeGemm => "fused_q8_0_moe_gemm",
             Self::DecodeAttention => "decode_attention",
+            Self::DecodeAttentionGraph => "decode_attention_graph",
+            Self::DecodeTokenSelect => "decode_token_select",
             Self::DequantF32 => "dequant_f32",
             Self::DequantF16 => "dequant_f16",
             Self::DequantBf16 => "dequant_bf16",
@@ -2150,6 +2175,8 @@ impl AsRef<str> for Source {
             Self::ArgmaxReduce => "argmax_reduce",
             Self::QkNormRopeKv => "qk_norm_rope_kv",
             Self::QkNormRopeKvF32 => "qk_norm_rope_kv_f32",
+            Self::QkNormRopeKvGraph => "qk_norm_rope_kv_graph",
+            Self::QkNormRopeKvF32Graph => "qk_norm_rope_kv_f32_graph",
             Self::LayerNorm => "layer_norm",
             Self::Sigmoid => "sigmoid",
             Self::Softmax => "softmax",

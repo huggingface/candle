@@ -340,6 +340,30 @@ pub struct DecodeAttentionParams {
     pub scale: f32,
 }
 
+/// `decode_attention_graph` shader:
+/// `Params { uint64_t num_heads; uint64_t num_kv_heads; uint64_t head_dim;
+/// uint64_t kv_len; uint64_t kv_stride; float scale; uint64_t max_chunks; }`.
+/// `kv_len` is ignored by the shader (read from the GraphParams buffer);
+/// `max_chunks` is the fixed scratch layout/dispatch capacity.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct DecodeAttentionGraphParams {
+    /// Number of query heads.
+    pub num_heads: u64,
+    /// Number of key/value heads.
+    pub num_kv_heads: u64,
+    /// Head dimension.
+    pub head_dim: u64,
+    /// Placeholder (unused; dynamic length comes from GraphParams).
+    pub kv_len: u64,
+    /// Element stride between consecutive kv heads.
+    pub kv_stride: u64,
+    /// Attention scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// Fixed maximum number of CHUNK-sized KV chunks.
+    pub max_chunks: u64,
+}
+
 /// `sigmoid` shader: `Params { uint64_t count; }`.
 #[repr(C)]
 #[derive(Clone, Copy, AnyBitPattern)]

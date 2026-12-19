@@ -517,7 +517,7 @@ impl QVulkanStorage {
                 | candle_vulkan_kernels::KernelName::FusedQ6kGemmMF32
         );
         if isolated {
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
         }
         self.device.execute(move |cbb| {
             candle_vulkan_kernels::call_fused_quant_gemm_slang(
@@ -526,7 +526,7 @@ impl QVulkanStorage {
             .map_err(|e| e.to_string())
         })?;
         if isolated {
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
         }
         Ok(out)
     }
@@ -665,7 +665,7 @@ impl QVulkanStorage {
             // pending batch afterwards (merged with the id readback copy) so
             // the GPU still overlaps it with the CPU recording the next
             // token, matching the unfused logits + argmax schedule.
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
             let lhs_p = lhs_buf.clone();
             let src_p = src.clone();
             let pval_p = pval_buf.clone();
@@ -677,7 +677,7 @@ impl QVulkanStorage {
                 )
                 .map_err(|e| e.to_string())
             })?;
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
             self.device.execute(move |cbb| {
                 candle_vulkan_kernels::call_argmax_reduce_slang(
                     cbb, &kernels, &pval_buf, &pidx_buf, &out_buf, &rparams,
@@ -764,7 +764,7 @@ impl QVulkanStorage {
         // `fused_quant_gemm`.
         let isolated = matches!(name, KernelName::FusedQ6kGemmGateUpF32);
         if isolated {
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
         }
         self.device.execute(move |cbb| {
             candle_vulkan_kernels::call_fused_quant_gemm_slang(
@@ -773,7 +773,7 @@ impl QVulkanStorage {
             .map_err(|e| e.to_string())
         })?;
         if isolated {
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
         }
         Ok(Some(out))
     }
@@ -934,7 +934,7 @@ impl QVulkanStorage {
         // (the same radv ordering bug `fused_quant_gemm` works around).
         let isolated = matches!(name, KernelName::FusedQ6kMoeGemmF32);
         if isolated {
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
         }
         self.device.execute(move |cbb| {
             candle_vulkan_kernels::call_fused_moe_gemm_slang(
@@ -943,7 +943,7 @@ impl QVulkanStorage {
             .map_err(|e| e.to_string())
         })?;
         if isolated {
-            self.device.synchronize()?;
+            self.device.capture_barrier_or_synchronize()?;
         }
         Ok(out)
     }

@@ -118,8 +118,15 @@ struct DeviceInner {
     coopmat_affine_f16: std::sync::OnceLock<bool>,
     coopmat_affine_bf16: std::sync::OnceLock<bool>,
     gpu_id: usize,
+    /// Pending captured-graph token outputs keyed by output buffer address.
+    graph_outputs: Mutex<std::collections::HashMap<usize, PendingGraphOutput, FxBuildHasher>>,
     /// Dropped last: destroys the `ash::Device` and `ash::Instance`.
     context: Arc<VulkanContext>,
+}
+
+struct PendingGraphOutput {
+    completion: super::graph::GraphCompletion,
+    buffer: Arc<GpuBuffer>,
 }
 
 /// A deferred kernel record: `execute` appends these, `synchronize` plays
@@ -161,16 +168,39 @@ fn descriptor_delta(
 }
 
 /// A sampled token id that the GPU is copying (or has copied) into the
-/// pinned id-readback ring.
+/// pinned id-readback ring, or that a captured graph slot is writing into
+/// its persistent output buffer.
 pub struct PipedId {
     device: VulkanDevice,
-    batch: SubmittedBatch,
-    id_slot: usize,
+    inner: PipedIdInner,
+}
+
+enum PipedIdInner {
+    Batch {
+        batch: SubmittedBatch,
+        id_slot: usize,
+    },
+    Graph {
+        completion: super::graph::GraphCompletion,
+        buffer: Arc<GpuBuffer>,
+    },
 }
 
 impl PipedId {
     pub fn wait(self) -> Result<u32> {
-        self.device.read_id_slot(self.batch, self.id_slot)
+        match self.inner {
+            PipedIdInner::Batch { batch, id_slot } => self.device.read_id_slot(batch, id_slot),
+            PipedIdInner::Graph { completion, buffer } => {
+                completion.wait()?;
+                buffer
+                    .invalidate_mapped_range(0, 4)
+                    .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+                let bytes = buffer
+                    .read_mapped(0, 4)
+                    .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+                Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+        }
     }
 }
 
@@ -328,6 +358,7 @@ impl VulkanDevice {
                 coopmat_affine_f16: std::sync::OnceLock::new(),
                 coopmat_affine_bf16: std::sync::OnceLock::new(),
                 gpu_id,
+                graph_outputs: Mutex::new(std::collections::HashMap::with_hasher(FxBuildHasher)),
             }),
         })
     }
@@ -632,6 +663,16 @@ impl VulkanDevice {
             + Send
             + 'static,
     {
+        if candle_vulkan_kernels::runtime::graph::capture_active() {
+            let boxed: Encode = Box::new(encode);
+            return match candle_vulkan_kernels::runtime::graph::capture_execute_encoder(boxed) {
+                Some(Ok(())) => Ok(()),
+                Some(Err(e)) => Err(Error::Vulkan(e.into())),
+                None => Err(Error::Vulkan(
+                    "Vulkan graph capture state disappeared during execute".into(),
+                )),
+            };
+        }
         let reached_cap = {
             let mut pending = self
                 .inner
@@ -654,10 +695,70 @@ impl VulkanDevice {
     }
 
     pub fn synchronize(&self) -> Result<()> {
+        if candle_vulkan_kernels::runtime::graph::capture_active() {
+            return Err(Error::Vulkan(
+                "synchronization requested during Vulkan graph capture".into(),
+            ));
+        }
+        self.wait_graph_outputs()?;
         match self.submit_batch()? {
             Some(batch) => self.finish_batch(&batch),
             None => Ok(()),
         }
+    }
+
+    /// Barriers for a dispatch that the non-captured path isolates with a
+    /// full device synchronize (the RADV Q6_K ordering workaround): during a
+    /// graph capture record a full memory barrier into the captured command
+    /// buffer instead; otherwise synchronize.
+    pub(crate) fn capture_barrier_or_synchronize(&self) -> Result<()> {
+        if candle_vulkan_kernels::runtime::graph::capture_active() {
+            match candle_vulkan_kernels::runtime::graph::capture_record_barrier() {
+                Some(Ok(())) => Ok(()),
+                Some(Err(e)) => Err(Error::Vulkan(e.to_string().into())),
+                None => Err(Error::Vulkan(
+                    "Vulkan graph capture state disappeared during barrier".into(),
+                )),
+            }
+        } else {
+            self.synchronize()
+        }
+    }
+
+    pub(crate) fn register_graph_output(
+        &self,
+        buffer: &Arc<GpuBuffer>,
+        completion: super::graph::GraphCompletion,
+    ) -> Result<()> {
+        let key = Arc::as_ptr(buffer) as usize;
+        let mut outputs = self
+            .inner
+            .graph_outputs
+            .lock()
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        outputs.insert(
+            key,
+            PendingGraphOutput {
+                completion,
+                buffer: buffer.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn wait_graph_outputs(&self) -> Result<()> {
+        let pending = {
+            let mut outputs = self
+                .inner
+                .graph_outputs
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            std::mem::take(&mut *outputs)
+        };
+        for (_, output) in pending {
+            output.completion.wait()?;
+        }
+        Ok(())
     }
 
     pub fn submit_batch(&self) -> Result<Option<SubmittedBatch>> {
@@ -1004,6 +1105,24 @@ impl VulkanDevice {
                 ))
             }
         };
+        let buffer = id.buffer().buffer();
+        let graph_output = {
+            let mut outputs = self
+                .inner
+                .graph_outputs
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            outputs.remove(&(Arc::as_ptr(&buffer) as usize))
+        };
+        if let Some(output) = graph_output {
+            return Ok(PipedId {
+                device: self.clone(),
+                inner: PipedIdInner::Graph {
+                    completion: output.completion,
+                    buffer: output.buffer,
+                },
+            });
+        }
         let ring = self.id_ring_buffer()?;
         let id_slot = self
             .inner
@@ -1035,8 +1154,7 @@ impl VulkanDevice {
         }
         Ok(PipedId {
             device: self.clone(),
-            batch,
-            id_slot,
+            inner: PipedIdInner::Batch { batch, id_slot },
         })
     }
 
@@ -1194,6 +1312,23 @@ impl VulkanDevice {
 
     pub fn gpu_id(&self) -> usize {
         self.inner.gpu_id
+    }
+
+    /// Vulkan vendor ID of the physical device (e.g. `0x10de` NVIDIA,
+    /// `0x1002` AMD, `0x8086` Intel).
+    pub fn adapter_vendor_id(&self) -> u32 {
+        self.inner.context.properties.vendor_id
+    }
+
+    /// Human-readable physical device name reported by the Vulkan driver.
+    pub fn adapter_name(&self) -> String {
+        let name = &self.inner.context.properties.device_name;
+        let bytes: Vec<u8> = name
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub fn kernels(&self) -> Arc<AshKernels> {

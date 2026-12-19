@@ -4,7 +4,7 @@ use crate::err::VulkanKernelError;
 use crate::kernel::KernelName;
 use crate::kernel_ash::AshKernels;
 use crate::kernels::dispatch::{buf_info, descriptor_set};
-use crate::push_constants::DecodeAttentionParams;
+use crate::push_constants::{DecodeAttentionGraphParams, DecodeAttentionParams};
 use crate::runtime::BufferView;
 use crate::runtime::CommandRecorder;
 use crate::source::Source;
@@ -60,6 +60,58 @@ pub fn call_decode_attention_slang(
 
     // Pass 2: merge the per-head partials into `dst`.
     let entry = kernels.load_entry(Source::DecodeAttention, KernelName::DecodeAttentionCombine)?;
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(&entry);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    cbb.dispatch([1, num_heads as u32, 1]);
+    Ok(())
+}
+
+/// Graph-parameter variant of the two-pass flash-decode dispatch: `k`/`v`
+/// are the full `(num_kv_heads, max_len, head_dim)` f16 caches, `scratch`
+/// has layout `[num_heads][max_chunks][2 + head_dim]` f32, and `ctrl` is the
+/// slot's GraphParams buffer viewed as `u32` words (`ctrl[4]` = active
+/// kv_len). Both passes read the active length from `ctrl`; pass 1
+/// dispatches the fixed `max_chunks` workgroups and chunks past the active
+/// length return immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn call_decode_attention_graph_slang(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    q: &BufferView<f32>,
+    k: &BufferView<half::f16>,
+    v: &BufferView<half::f16>,
+    scratch: &BufferView<f32>,
+    dst: &BufferView<f32>,
+    ctrl: &BufferView<u32>,
+    params: &DecodeAttentionGraphParams,
+    num_heads: usize,
+    max_chunks: usize,
+) -> Result<(), VulkanKernelError> {
+    let writes = [
+        (0, buf_info(q)),
+        (1, buf_info(k)),
+        (2, buf_info(v)),
+        (3, buf_info(scratch)),
+        (4, buf_info(dst)),
+        (5, buf_info(ctrl)),
+    ];
+
+    let entry = kernels.load_entry(
+        Source::DecodeAttentionGraph,
+        KernelName::DecodeAttentionGraph,
+    )?;
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(&entry);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    cbb.dispatch([1, num_heads as u32, max_chunks as u32]);
+
+    let entry = kernels.load_entry(
+        Source::DecodeAttentionGraph,
+        KernelName::DecodeAttentionCombineGraph,
+    )?;
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
     cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
