@@ -1,10 +1,10 @@
 //! x86 repacked quantized kernels: weights tiled [n/16][k-blocks][16 rows] so one
 //! vpdpbusd (AVX512-VNNI) produces 16 output columns for 4 k-values per instruction.
-//! Activations are BlockQ8K rows; q4k/q6k quants are unsigned so vpdpbusd applies
+//! Activations are BlockQ8K rows; q4k/q5k/q6k quants are unsigned so vpdpbusd applies
 //! directly with the min/offset terms corrected through the q8k bsums, and q8_0
 //! weights are stored offset by +128 with the same correction.
 
-use super::k_quants::{BlockQ4K, BlockQ6K, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
+use super::k_quants::{BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
 use super::{GgmlType, QuantizedType};
 use half::f16;
 
@@ -18,6 +18,15 @@ pub(crate) struct TileQ4K {
     pub(crate) mins: [[f32; TILE_N]; 8],
     // nibble-packed: [k8-group (32)][row (16)][4 bytes]; byte j = q[8g+j] | q[8g+j+4] << 4
     pub(crate) qs: [u8; QK_K / 8 * TILE_N * 4],
+}
+
+#[repr(C)]
+pub(crate) struct TileQ5K {
+    // per-subblock (8) per-row (16) effective scales/mins, pre-unpacked from the 6-bit fields
+    pub(crate) scales: [[f32; TILE_N]; 8],
+    pub(crate) mins: [[f32; TILE_N]; 8],
+    // raw 5-bit values as u8 (0..31): [k4-group (64)][row (16)][4 bytes]
+    pub(crate) qs: [u8; QK_K / 4 * TILE_N * 4],
 }
 
 #[repr(C)]
@@ -36,6 +45,7 @@ pub(crate) struct TileQ8_0 {
 
 pub(crate) enum PackedX86 {
     Q4K(Vec<TileQ4K>),
+    Q5K(Vec<TileQ5K>),
     Q6K(Vec<TileQ6K>),
     Q8_0(Vec<TileQ8_0>),
 }
@@ -50,9 +60,9 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
     }
     match dtype {
         D::Q4K => true,
-        // Keep Q6K GEMV on compact weights; expanded tiles cost bandwidth
+        // Keep Q5K/Q6K GEMV on compact weights; expanded tiles cost bandwidth
         // without reuse across multiple activation rows.
-        D::Q6K => m > 1,
+        D::Q5K | D::Q6K => m > 1,
         // pure avx2 maddubs overflows on the +128 u8 range; q8_0 needs real dpbusd
         D::Q8_0 => lv != X86Level::Avx2,
         _ => false,
@@ -63,6 +73,11 @@ fn q4k_blocks(storage: &dyn QuantizedType) -> &[BlockQ4K] {
     let data = storage.storage_size_in_bytes();
     let ptr = storage.as_ptr() as *const BlockQ4K;
     unsafe { std::slice::from_raw_parts(ptr, data / std::mem::size_of::<BlockQ4K>()) }
+}
+fn q5k_blocks(storage: &dyn QuantizedType) -> &[BlockQ5K] {
+    let data = storage.storage_size_in_bytes();
+    let ptr = storage.as_ptr() as *const BlockQ5K;
+    unsafe { std::slice::from_raw_parts(ptr, data / std::mem::size_of::<BlockQ5K>()) }
 }
 fn q6k_blocks(storage: &dyn QuantizedType) -> &[BlockQ6K] {
     let data = storage.storage_size_in_bytes();
@@ -129,6 +144,51 @@ pub(crate) fn pack_q4k(storage: &dyn QuantizedType, n: usize, k: usize) -> Packe
         }
     }
     PackedX86::Q4K(out)
+}
+
+pub(crate) fn pack_q5k(storage: &dyn QuantizedType, n: usize, k: usize) -> PackedX86 {
+    let blocks = q5k_blocks(storage);
+    let kb = k / QK_K;
+    let n_tiles = n / TILE_N;
+    let mut out: Vec<TileQ5K> = Vec::with_capacity(n_tiles * kb);
+    for t in 0..n_tiles {
+        for b in 0..kb {
+            let mut tile = TileQ5K {
+                scales: [[0.0; TILE_N]; 8],
+                mins: [[0.0; TILE_N]; 8],
+                qs: [0; QK_K / 4 * TILE_N * 4],
+            };
+            for r in 0..TILE_N {
+                let blk = &blocks[(t * TILE_N + r) * kb + b];
+                let d = blk.d.to_f32();
+                let dmin = blk.dmin.to_f32();
+                for sub in 0..8 {
+                    let (sc, mn) = get_scale_min_k4(sub, &blk.scales);
+                    tile.scales[sub][r] = d * sc as f32;
+                    tile.mins[sub][r] = dmin * mn as f32;
+                }
+                // q5k: qs holds the low 4 bits in 32-byte chunks; qh[j] carries the 5th bit
+                let mut vals = [0u8; QK_K];
+                for c in 0..4 {
+                    let m1 = 1u8 << (2 * c);
+                    let m2 = 2u8 << (2 * c);
+                    for j in 0..32 {
+                        let byte = blk.qs[c * 32 + j];
+                        let h = blk.qh[j];
+                        vals[c * 64 + j] = (byte & 0x0F) | if h & m1 != 0 { 16 } else { 0 };
+                        vals[c * 64 + 32 + j] = (byte >> 4) | if h & m2 != 0 { 16 } else { 0 };
+                    }
+                }
+                for g in 0..QK_K / 4 {
+                    for j in 0..4 {
+                        tile.qs[(g * TILE_N + r) * 4 + j] = vals[g * 4 + j];
+                    }
+                }
+            }
+            out.push(tile);
+        }
+    }
+    PackedX86::Q5K(out)
 }
 
 pub(crate) fn pack_q6k(storage: &dyn QuantizedType, n: usize, k: usize) -> PackedX86 {
@@ -257,6 +317,42 @@ mod kernels {
         }
     }
 
+    // q5k: pair subblocks with independent integer accumulators like q4k_tile;
+    // values are already unpacked to u8 (0..31) so vpdpbusd applies directly.
+    #[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
+    pub(crate) unsafe fn q5k_tile(tile: &TileQ5K, acts: &[&BlockQ8K], acc: &mut [[__m512; 1]]) {
+        for sub2 in 0..4 {
+            let sa = sub2 * 2;
+            let sb = sa + 1;
+            let mut isum_a = [_mm512_setzero_si512(); MAX_MT];
+            let mut isum_b = [_mm512_setzero_si512(); MAX_MT];
+            for g4 in 0..8 {
+                let ga = sa * 8 + g4;
+                let gb = sb * 8 + g4;
+                let wa = _mm512_loadu_si512(tile.qs.as_ptr().add(ga * TILE_N * 4) as *const _);
+                let wb = _mm512_loadu_si512(tile.qs.as_ptr().add(gb * TILE_N * 4) as *const _);
+                for (m, act) in acts.iter().enumerate() {
+                    isum_a[m] =
+                        _mm512_dpbusd_epi32(isum_a[m], wa, bcast4(&act.qs, sa * 32 + g4 * 4));
+                    isum_b[m] =
+                        _mm512_dpbusd_epi32(isum_b[m], wb, bcast4(&act.qs, sb * 32 + g4 * 4));
+                }
+            }
+            for (sub, isum) in [(sa, &isum_a), (sb, &isum_b)] {
+                let scale = _mm512_loadu_ps(tile.scales[sub].as_ptr());
+                let min = _mm512_loadu_ps(tile.mins[sub].as_ptr());
+                for (m, act) in acts.iter().enumerate() {
+                    let dall = act.d;
+                    let f = _mm512_cvtepi32_ps(isum[m]);
+                    acc[m][0] =
+                        _mm512_fmadd_ps(f, _mm512_mul_ps(scale, _mm512_set1_ps(dall)), acc[m][0]);
+                    let bsum = (act.bsums[sub * 2] as i32 + act.bsums[sub * 2 + 1] as i32) as f32;
+                    acc[m][0] = _mm512_fnmadd_ps(min, _mm512_set1_ps(dall * bsum), acc[m][0]);
+                }
+            }
+        }
+    }
+
     // q6k: values are v-32; vpdpbusd on raw u6 then subtract 32 * bsum per 16-value subblock.
     #[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
     pub(crate) unsafe fn q6k_tile(tile: &TileQ6K, acts: &[&BlockQ8K], acc: &mut [[__m512; 1]]) {
@@ -343,6 +439,9 @@ unsafe fn matmul_unit_512(
             PackedX86::Q4K(tiles) => {
                 kernels::q4k_tile(&tiles[nt * kb + b], &act_refs[..mt], &mut acc)
             }
+            PackedX86::Q5K(tiles) => {
+                kernels::q5k_tile(&tiles[nt * kb + b], &act_refs[..mt], &mut acc)
+            }
             PackedX86::Q6K(tiles) => {
                 kernels::q6k_tile(&tiles[nt * kb + b], &act_refs[..mt], &mut acc)
             }
@@ -393,6 +492,14 @@ unsafe fn matmul_unit_256(
                     kernels256::q4k_tile_avxvnni(t, &act_refs[..mt], &mut acc)
                 } else {
                     kernels256::q4k_tile_avx2(t, &act_refs[..mt], &mut acc)
+                }
+            }
+            PackedX86::Q5K(tiles) => {
+                let t = &tiles[nt * kb + b];
+                if vnni {
+                    kernels256::q5k_tile_avxvnni(t, &act_refs[..mt], &mut acc)
+                } else {
+                    kernels256::q5k_tile_avx2(t, &act_refs[..mt], &mut acc)
                 }
             }
             PackedX86::Q6K(tiles) => {
@@ -481,6 +588,7 @@ pub(crate) fn pack(
     use super::GgmlDType as D;
     match dtype {
         D::Q4K => pack_q4k(storage, n, k),
+        D::Q5K => pack_q5k(storage, n, k),
         D::Q6K => pack_q6k(storage, n, k),
         D::Q8_0 => pack_q8_0(storage, n, k),
         _ => unreachable!("select() gates dtypes"),
@@ -897,7 +1005,7 @@ pub(crate) fn matmul_amx_q4k(
 }
 
 // 256-bit kernel tier for CPUs without AVX512: AVX-VNNI (vpdpbusd ymm) or pure AVX2
-// (maddubs+madd, safe for the u4/u6 x i8 operand ranges). Same tile layout, each
+// (maddubs+madd, safe for the u4/u5/u6 x i8 operand ranges). Same tile layout, each
 // 16-column group processed as two ymm halves.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum X86Level {
@@ -1006,6 +1114,51 @@ mod kernels256 {
     q4k_tile_256!(q4k_tile_avxvnni, dp_vnni, "avx2,avxvnni,fma");
     q4k_tile_256!(q4k_tile_avx2, dp_avx2, "avx2,fma");
 
+    macro_rules! q5k_tile_256 {
+        ($fname:ident, $dp:path, $feat:literal) => {
+            #[target_feature(enable = $feat)]
+            pub(crate) unsafe fn $fname(
+                tile: &TileQ5K,
+                acts: &[&BlockQ8K],
+                acc: &mut [[__m256; 2]],
+            ) {
+                for sub in 0..8 {
+                    let mut isum = [[_mm256_setzero_si256(); 2]; MAX_MT];
+                    for g4 in 0..8 {
+                        let g = sub * 8 + g4;
+                        let base = tile.qs.as_ptr().add(g * TILE_N * 4);
+                        let w0 = _mm256_loadu_si256(base as *const _);
+                        let w1 = _mm256_loadu_si256(base.add(32) as *const _);
+                        for (m, act) in acts.iter().enumerate() {
+                            let a = bcast4_256(&act.qs, sub * 32 + g4 * 4);
+                            isum[m][0] = $dp(isum[m][0], w0, a);
+                            isum[m][1] = $dp(isum[m][1], w1, a);
+                        }
+                    }
+                    for h in 0..2 {
+                        let scale = _mm256_loadu_ps(tile.scales[sub].as_ptr().add(h * 8));
+                        let min = _mm256_loadu_ps(tile.mins[sub].as_ptr().add(h * 8));
+                        for (m, act) in acts.iter().enumerate() {
+                            let dall = act.d;
+                            let f = _mm256_cvtepi32_ps(isum[m][h]);
+                            acc[m][h] = _mm256_fmadd_ps(
+                                f,
+                                _mm256_mul_ps(scale, _mm256_set1_ps(dall)),
+                                acc[m][h],
+                            );
+                            let bsum =
+                                (act.bsums[sub * 2] as i32 + act.bsums[sub * 2 + 1] as i32) as f32;
+                            acc[m][h] =
+                                _mm256_fnmadd_ps(min, _mm256_set1_ps(dall * bsum), acc[m][h]);
+                        }
+                    }
+                }
+            }
+        };
+    }
+    q5k_tile_256!(q5k_tile_avxvnni, dp_vnni, "avx2,avxvnni,fma");
+    q5k_tile_256!(q5k_tile_avx2, dp_avx2, "avx2,fma");
+
     macro_rules! q6k_tile_256 {
         ($fname:ident, $dp:path, $feat:literal) => {
             #[target_feature(enable = $feat)]
@@ -1093,6 +1246,149 @@ mod kernels256 {
                         _mm256_fmadd_ps(f, _mm256_mul_ps(dw, _mm256_set1_ps(act.d)), acc[m][h]);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quantized::{GgmlDType, QMatMul, QTensor};
+    use crate::{Device, Module, Tensor};
+
+    #[test]
+    fn q5k_select_gating() {
+        if level().is_none() {
+            return;
+        }
+        assert!(!select(GgmlDType::Q5K, 1, 16, 256));
+        assert!(!select(GgmlDType::Q5K, 2, 15, 256));
+        assert!(!select(GgmlDType::Q5K, 2, 16, 128));
+        assert!(!select(GgmlDType::Q5K, 2, 16, 0));
+        assert!(select(GgmlDType::Q5K, 2, 16, 256));
+        assert!(select(GgmlDType::Q5K, 32, 32, 512));
+    }
+
+    #[test]
+    fn q5k_repacked_matches_vec_dot() {
+        if level().is_none() {
+            return;
+        }
+        let n = 32;
+        let k = 512;
+        let kb = k / QK_K;
+        let w_data: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 73 + 19) % 1009) as f32 / 504.5) - 1.0)
+            .collect();
+        let w = Tensor::from_vec(w_data, (n, k), &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&w, GgmlDType::Q5K).unwrap();
+
+        let blocks = q5k_blocks(qt.storage_ref());
+        assert_eq!(blocks.len(), n * kb);
+        // Ensure every high-bit position across all 8 subblocks is actually exercised.
+        let qh_union = blocks
+            .iter()
+            .flat_map(|b| b.qh.iter().copied())
+            .fold(0u8, |acc, v| acc | v);
+        assert_eq!(qh_union, 0xFF, "expected all 8 qh bit planes non-zero");
+
+        let packed = pack_q5k(qt.storage_ref(), n, k);
+        for m in [2usize, 4, 5, 9] {
+            let lhs: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 41 + 11) % 997) as f32 / 498.5) - 1.0)
+                .collect();
+            let lhs_q = quantize_lhs(&lhs, m, k);
+            let mut got = vec![0.0f32; m * n];
+            matmul_tiles(&packed, &lhs_q, m, k, n, &mut got);
+
+            let mut max_diff = 0.0f32;
+            for r in 0..m {
+                for c in 0..n {
+                    let expected = BlockQ5K::vec_dot_unopt(
+                        k,
+                        &blocks[c * kb..(c + 1) * kb],
+                        &lhs_q[r * kb..(r + 1) * kb],
+                    );
+                    let diff = (got[r * n + c] - expected).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+            }
+            assert!(
+                max_diff < 1e-3,
+                "m={m}: max_diff={max_diff} exceeded 1e-3 vs BlockQ5K::vec_dot_unopt"
+            );
+        }
+    }
+
+    #[test]
+    fn q5k_qmatmul_end_to_end() {
+        let n = 32;
+        let k = 512;
+        let w_data: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 53 + 29) % 1013) as f32 / 506.5) - 1.0)
+            .collect();
+        let w = Tensor::from_vec(w_data, (n, k), &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&w, GgmlDType::Q5K).unwrap();
+        let w_deq = qt.dequantize(&Device::Cpu).unwrap();
+        let mm = QMatMul::from_qtensor(qt).unwrap();
+
+        for m in [1usize, 5, 17] {
+            let x_data: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 23 + 7) % 977) as f32 / 488.5) - 1.0)
+                .collect();
+            let x = Tensor::from_vec(x_data, (m, k), &Device::Cpu).unwrap();
+            let got = mm.forward(&x).unwrap();
+            // Compare each row against the compact m=1 path (proves exact dispatch parity).
+            if m > 1 {
+                let got_rows = got.to_vec2::<f32>().unwrap();
+                for (r, got_row) in got_rows.iter().enumerate() {
+                    let row = x.narrow(0, r, 1).unwrap();
+                    let ref_row = mm.forward(&row).unwrap().squeeze(0).unwrap();
+                    let ref_vals = ref_row.to_vec1::<f32>().unwrap();
+                    let max_row_diff = got_row
+                        .iter()
+                        .zip(ref_vals.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_row_diff < 1e-3,
+                        "m={m} row={r}: max_row_diff={max_row_diff} vs m=1 path"
+                    );
+                }
+            }
+            let expected = x.matmul(&w_deq.t().unwrap()).unwrap();
+            let max_diff: f32 = (&got - &expected)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar()
+                .unwrap();
+            let mean_abs_err: f32 = (&got - &expected)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .to_scalar()
+                .unwrap();
+            let rms_expected: f32 = expected
+                .sqr()
+                .unwrap()
+                .mean_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+                .sqrt();
+            assert!(
+                mean_abs_err / rms_expected < 0.02,
+                "m={m}: mean_abs_err={mean_abs_err}, rms={rms_expected}, max_diff={max_diff}"
+            );
         }
     }
 }
