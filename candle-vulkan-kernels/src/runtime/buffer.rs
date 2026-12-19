@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationScheme};
@@ -25,6 +25,7 @@ pub struct GpuBuffer {
     size: u64,
     usage: vk::BufferUsageFlags,
     mapped: Option<MappedPtr>,
+    device_address: OnceLock<vk::DeviceAddress>,
 }
 
 impl GpuBuffer {
@@ -36,6 +37,11 @@ impl GpuBuffer {
         name: &str,
     ) -> Result<Self, VulkanKernelError> {
         let size = size.max(1);
+        let usage = if allocator.buffer_device_address() {
+            usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            usage
+        };
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
@@ -62,6 +68,7 @@ impl GpuBuffer {
             size,
             usage,
             mapped,
+            device_address: OnceLock::new(),
         })
     }
 
@@ -79,6 +86,41 @@ impl GpuBuffer {
 
     pub fn allocator(&self) -> &Arc<GpuAllocator> {
         &self.allocator
+    }
+
+    /// Device address of the buffer, for descriptor buffers and buffer device
+    /// address access. Returns `None` unless the buffer was created with
+    /// `SHADER_DEVICE_ADDRESS`.
+    pub fn device_address(&self) -> Option<vk::DeviceAddress> {
+        if !self
+            .usage
+            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+        {
+            return None;
+        }
+        Some(*self.device_address.get_or_init(|| unsafe {
+            self.allocator.device().get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(self.buffer),
+            )
+        }))
+    }
+
+    /// Returns a host pointer to `len` mapped bytes at `offset`. The caller
+    /// must ensure no device access overlaps the range being written.
+    pub fn mapped_mut_ptr(&self, offset: u64, len: u64) -> Result<*mut u8, VulkanKernelError> {
+        let ptr = self
+            .mapped
+            .as_ref()
+            .ok_or_else(|| VulkanKernelError::Runtime("buffer is not host visible".into()))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| VulkanKernelError::Runtime("mapped range overflow".into()))?;
+        if end > self.size {
+            return Err(VulkanKernelError::Runtime(
+                "mapped range out of bounds".into(),
+            ));
+        }
+        Ok(unsafe { ptr.0.as_ptr().add(offset as usize) })
     }
 
     /// Copies bytes into a host-visible allocation. The caller must ensure

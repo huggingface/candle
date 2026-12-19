@@ -12,18 +12,20 @@ use super::context::VulkanContext;
 pub struct GpuAllocator {
     device: ash::Device,
     allocator: Mutex<Allocator>,
+    buffer_device_address: bool,
 }
 
 impl GpuAllocator {
     pub fn new(context: &VulkanContext) -> Result<Self, VulkanKernelError> {
         let mut debug_settings = AllocatorDebugSettings::default();
         debug_settings.log_leaks_on_shutdown = true;
+        let buffer_device_address = context.capabilities.descriptor_buffer;
         let desc = AllocatorCreateDesc {
             instance: context.instance.clone(),
             device: context.device.clone(),
             physical_device: context.physical_device,
             debug_settings,
-            buffer_device_address: false,
+            buffer_device_address,
             allocation_sizes: AllocationSizes::default(),
         };
         let allocator = Allocator::new(&desc)
@@ -31,11 +33,16 @@ impl GpuAllocator {
         Ok(Self {
             device: context.device.clone(),
             allocator: Mutex::new(allocator),
+            buffer_device_address,
         })
     }
 
     pub fn device(&self) -> &ash::Device {
         &self.device
+    }
+
+    pub fn buffer_device_address(&self) -> bool {
+        self.buffer_device_address
     }
 
     pub fn allocate(

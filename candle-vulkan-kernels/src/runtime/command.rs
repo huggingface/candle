@@ -5,7 +5,8 @@ use ash::vk;
 use ash::vk::Handle;
 
 use super::buffer::{BufferView, GpuBuffer};
-use super::descriptor::{DescriptorBinding, MAX_DESCRIPTOR_BUFFERS};
+use super::descriptor::{DescriptorBinding, DescriptorSetRef, MAX_DESCRIPTOR_BUFFERS};
+use super::descriptor_buffer::DescriptorBufferDevice;
 use super::fx::FxBuildHasher;
 use super::pipeline::ComputePipeline;
 use super::vk_ok;
@@ -34,6 +35,7 @@ pub struct RecordStats {
 /// slot can be reused as soon as its fence signals.
 pub struct CommandPoolRing {
     device: ash::Device,
+    descriptor_buffer: Option<DescriptorBufferDevice>,
     pools: Vec<Mutex<vk::CommandPool>>,
     command_buffers: Vec<Mutex<vk::CommandBuffer>>,
 }
@@ -43,6 +45,7 @@ impl CommandPoolRing {
         device: &ash::Device,
         queue_family_index: u32,
         slots: usize,
+        descriptor_buffer: Option<DescriptorBufferDevice>,
     ) -> Result<Self, VulkanKernelError> {
         let mut pools = Vec::with_capacity(slots);
         let mut command_buffers = Vec::with_capacity(slots);
@@ -63,6 +66,7 @@ impl CommandPoolRing {
         }
         Ok(Self {
             device: device.clone(),
+            descriptor_buffer,
             pools,
             command_buffers,
         })
@@ -78,7 +82,8 @@ impl CommandPoolRing {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         vk_ok(unsafe { self.device.begin_command_buffer(command_buffer, &begin) })?;
-        let mut recorder = CommandRecorder::new(&self.device, command_buffer);
+        let mut recorder =
+            CommandRecorder::new(&self.device, command_buffer, self.descriptor_buffer.clone());
         recorder.descriptor_slot = slot;
         Ok(recorder)
     }
@@ -161,6 +166,7 @@ impl Drop for FenceRing {
 pub struct CommandRecorder<'a> {
     device: &'a ash::Device,
     command_buffer: vk::CommandBuffer,
+    descriptor_buffer: Option<DescriptorBufferDevice>,
     descriptor_slot: usize,
     retained: Vec<Arc<GpuBuffer>>,
     descriptor_buffers: [vk::Buffer; MAX_DESCRIPTOR_BUFFERS],
@@ -169,6 +175,9 @@ pub struct CommandRecorder<'a> {
     last_pipeline: vk::Pipeline,
     last_descriptor_layout: vk::PipelineLayout,
     last_descriptor_set: vk::DescriptorSet,
+    last_descriptor_buffer_layout: vk::PipelineLayout,
+    last_descriptor_buffer_address: vk::DeviceAddress,
+    last_descriptor_buffer_offset: vk::DeviceSize,
     last_push_layout: vk::PipelineLayout,
     last_push_len: usize,
     last_push_bytes: [u8; MAX_CACHED_PUSH_CONSTANTS],
@@ -178,10 +187,15 @@ pub struct CommandRecorder<'a> {
 }
 
 impl<'a> CommandRecorder<'a> {
-    pub fn new(device: &'a ash::Device, command_buffer: vk::CommandBuffer) -> Self {
+    pub fn new(
+        device: &'a ash::Device,
+        command_buffer: vk::CommandBuffer,
+        descriptor_buffer: Option<DescriptorBufferDevice>,
+    ) -> Self {
         Self {
             device,
             command_buffer,
+            descriptor_buffer,
             descriptor_slot: 0,
             retained: Vec::new(),
             descriptor_buffers: [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS],
@@ -190,6 +204,9 @@ impl<'a> CommandRecorder<'a> {
             last_pipeline: vk::Pipeline::null(),
             last_descriptor_layout: vk::PipelineLayout::null(),
             last_descriptor_set: vk::DescriptorSet::null(),
+            last_descriptor_buffer_layout: vk::PipelineLayout::null(),
+            last_descriptor_buffer_address: 0,
+            last_descriptor_buffer_offset: 0,
             last_push_layout: vk::PipelineLayout::null(),
             last_push_len: 0,
             last_push_bytes: [0; MAX_CACHED_PUSH_CONSTANTS],
@@ -283,24 +300,51 @@ impl<'a> CommandRecorder<'a> {
         Ok(())
     }
 
-    pub fn bind_descriptor_sets(&mut self, layout: vk::PipelineLayout, set: vk::DescriptorSet) {
-        if self.last_descriptor_layout == layout && self.last_descriptor_set == set {
-            self.stats.descriptor_bind_skips = self.stats.descriptor_bind_skips.saturating_add(1);
-            return;
+    pub fn bind_descriptor_sets(&mut self, layout: vk::PipelineLayout, set: DescriptorSetRef) {
+        match set {
+            DescriptorSetRef::Classic(set) => {
+                if self.last_descriptor_layout == layout && self.last_descriptor_set == set {
+                    self.stats.descriptor_bind_skips =
+                        self.stats.descriptor_bind_skips.saturating_add(1);
+                    return;
+                }
+                self.last_descriptor_layout = layout;
+                self.last_descriptor_set = set;
+                self.stats.descriptor_binds = self.stats.descriptor_binds.saturating_add(1);
+                unsafe {
+                    self.device.cmd_bind_descriptor_sets(
+                        self.command_buffer,
+                        vk::PipelineBindPoint::COMPUTE,
+                        layout,
+                        0,
+                        &[set],
+                        &[],
+                    )
+                };
+            }
+            DescriptorSetRef::Buffer { address, offset } => {
+                if self.last_descriptor_buffer_layout == layout
+                    && self.last_descriptor_buffer_address == address
+                    && self.last_descriptor_buffer_offset == offset
+                {
+                    self.stats.descriptor_bind_skips =
+                        self.stats.descriptor_bind_skips.saturating_add(1);
+                    return;
+                }
+                let db = self
+                    .descriptor_buffer
+                    .as_ref()
+                    .expect("descriptor buffer binding requires a descriptor buffer device");
+                if self.last_descriptor_buffer_address != address {
+                    db.cmd_bind_resource_buffer(self.command_buffer, address);
+                    self.last_descriptor_buffer_address = address;
+                }
+                db.cmd_set_offsets(self.command_buffer, layout, offset);
+                self.last_descriptor_buffer_layout = layout;
+                self.last_descriptor_buffer_offset = offset;
+                self.stats.descriptor_binds = self.stats.descriptor_binds.saturating_add(1);
+            }
         }
-        self.last_descriptor_layout = layout;
-        self.last_descriptor_set = set;
-        self.stats.descriptor_binds = self.stats.descriptor_binds.saturating_add(1);
-        unsafe {
-            self.device.cmd_bind_descriptor_sets(
-                self.command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                layout,
-                0,
-                &[set],
-                &[],
-            )
-        };
     }
 
     pub fn push_constants<T: Copy>(&mut self, layout: vk::PipelineLayout, data: &T) {

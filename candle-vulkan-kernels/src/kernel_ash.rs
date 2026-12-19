@@ -11,7 +11,8 @@ use crate::kernel::{descriptor_bindings, trace_count, KernelName};
 use crate::runtime::fx::FxBuildHasher;
 use crate::runtime::{
     buffer_usage, BufferView, CommandRecorder, ComputePipeline, DescriptorBinding,
-    DescriptorPoolRing, DescriptorSetLayout, GpuAllocator, GpuBuffer, PipelineCache, VulkanContext,
+    DescriptorResources, DescriptorSetLayout, DescriptorSetRef, GpuAllocator, GpuBuffer,
+    PipelineCache, VulkanContext,
 };
 use crate::source::Source;
 
@@ -21,7 +22,7 @@ pub type Pipelines = HashMap<(Source, KernelName), Arc<ComputePipeline>, FxBuild
 pub struct AshKernels {
     context: Arc<VulkanContext>,
     allocator: Arc<GpuAllocator>,
-    descriptor_pool: Arc<DescriptorPoolRing>,
+    descriptors: Arc<DescriptorResources>,
     pipeline_cache: Arc<PipelineCache>,
     pipelines: RwLock<Pipelines>,
     trace: bool,
@@ -34,7 +35,7 @@ impl AshKernels {
     pub fn new(
         context: Arc<VulkanContext>,
         allocator: Arc<GpuAllocator>,
-        descriptor_pool: Arc<DescriptorPoolRing>,
+        descriptors: Arc<DescriptorResources>,
     ) -> Result<Self, VulkanKernelError> {
         let props = context.properties;
         let pipeline_cache = Arc::new(PipelineCache::new(
@@ -48,7 +49,7 @@ impl AshKernels {
             native_fp8: context.capabilities.f8e4m3,
             context,
             allocator,
-            descriptor_pool,
+            descriptors,
             pipeline_cache,
             pipelines: RwLock::new(HashMap::with_hasher(FxBuildHasher)),
             trace: std::env::var("CANDLE_VULKAN_TRACE").is_ok(),
@@ -64,8 +65,12 @@ impl AshKernels {
         &self.allocator
     }
 
-    pub fn descriptor_pool(&self) -> &Arc<DescriptorPoolRing> {
-        &self.descriptor_pool
+    pub fn descriptor_resources(&self) -> &Arc<DescriptorResources> {
+        &self.descriptors
+    }
+
+    pub fn uses_descriptor_buffer(&self) -> bool {
+        self.descriptors.is_descriptor_buffer()
     }
 
     pub fn pipeline_cache(&self) -> &Arc<PipelineCache> {
@@ -103,9 +108,8 @@ impl AshKernels {
         slot: usize,
         layout: &DescriptorSetLayout,
         buffers: &[DescriptorBinding<'_>],
-    ) -> Result<vk::DescriptorSet, VulkanKernelError> {
-        self.descriptor_pool
-            .allocate(slot, layout.handle(), buffers)
+    ) -> Result<DescriptorSetRef, VulkanKernelError> {
+        self.descriptors.allocate(slot, layout, buffers)
     }
 
     pub fn load_entry(
@@ -127,6 +131,7 @@ impl AshKernels {
             .native_spv_words(self.native_bf16, self.native_fp8)
             .unwrap_or_else(|| source.spv_words());
         let bindings: Vec<u32> = (0..descriptor_bindings(name)).collect();
+        let descriptor_buffer = self.descriptors.descriptor_buffer_device().cloned();
         let entry = Arc::new(super::runtime::pipeline::create_compute_pipeline(
             &self.context.device,
             self.pipeline_cache.handle(),
@@ -134,6 +139,7 @@ impl AshKernels {
             name.as_ref(),
             &bindings,
             source.push_constant_size(name),
+            descriptor_buffer.as_ref(),
         )?);
         guard.insert((source, name), entry.clone());
         Ok(entry)

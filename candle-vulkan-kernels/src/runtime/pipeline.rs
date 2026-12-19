@@ -8,6 +8,7 @@ use ash::vk;
 use crate::err::VulkanKernelError;
 
 use super::descriptor::DescriptorSetLayout;
+use super::descriptor_buffer::DescriptorBufferDevice;
 
 /// Descriptor bindings the shader may read / write, as bitmasks indexed by
 /// binding number. Inline in `ComputePipeline` so binding a pipeline never
@@ -112,6 +113,7 @@ pub fn create_compute_pipeline(
     entry_name: &str,
     descriptor_bindings: &[u32],
     push_constant_size: u32,
+    descriptor_buffer: Option<&DescriptorBufferDevice>,
 ) -> Result<ComputePipeline, VulkanKernelError> {
     let access = reflect_access(words, descriptor_bindings.len() as u32);
     let shader_info = vk::ShaderModuleCreateInfo::default().code(words);
@@ -123,7 +125,11 @@ pub fn create_compute_pipeline(
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(shader)
         .name(&entry_name);
-    let set_layout = Arc::new(DescriptorSetLayout::new(device, descriptor_bindings)?);
+    let set_layout = Arc::new(DescriptorSetLayout::new(
+        device,
+        descriptor_bindings,
+        descriptor_buffer,
+    )?);
     let set_layouts = [set_layout.handle()];
     let push_ranges = if push_constant_size > 0 {
         vec![vk::PushConstantRange::default()
@@ -138,18 +144,25 @@ pub fn create_compute_pipeline(
         .push_constant_ranges(&push_ranges);
     let layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
         .map_err(|e| VulkanKernelError::Runtime(format!("pipeline layout: {e:?}")))?;
-    let info = vk::ComputePipelineCreateInfo::default()
+    let mut info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);
+    if descriptor_buffer.is_some() {
+        info = info.flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT);
+    }
     let pipeline = match unsafe { device.create_compute_pipelines(cache, &[info], None) } {
         Ok(mut pipelines) => pipelines.remove(0),
         Err((_, e)) => {
-            unsafe { device.destroy_pipeline_layout(layout, None) };
+            unsafe {
+                device.destroy_shader_module(shader, None);
+                device.destroy_pipeline_layout(layout, None);
+            }
             return Err(VulkanKernelError::Runtime(format!(
                 "compute pipeline: {e:?}"
             )));
         }
     };
+    unsafe { device.destroy_shader_module(shader, None) };
     Ok(ComputePipeline {
         device: device.clone(),
         pipeline,
