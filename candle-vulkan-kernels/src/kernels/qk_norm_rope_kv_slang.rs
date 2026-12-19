@@ -59,3 +59,51 @@ pub fn call_qk_norm_rope_kv_slang<C>(
     cbb.dispatch([1, total_rows as u32, 1]);
     Ok(())
 }
+
+/// Graph-parameter variant: `cos`/`sin` are the full `(max_pos, d/2)` tables
+/// and `ctrl` is the slot's GraphParams buffer viewed as `u32` words
+/// (`ctrl[3]` = cache row, `ctrl[5]` = RoPE row). Binding 11 is the control
+/// buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn call_qk_norm_rope_kv_graph_slang<C>(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    source: Source,
+    name: KernelName,
+    q: &BufferView<f32>,
+    k: &BufferView<f32>,
+    v: &BufferView<f32>,
+    q_alpha: &BufferView<f32>,
+    k_alpha: &BufferView<f32>,
+    cos: &BufferView<f32>,
+    sin: &BufferView<f32>,
+    q_out: &BufferView<f32>,
+    k_out: &BufferView<f32>,
+    k_cache: &BufferView<C>,
+    v_cache: &BufferView<C>,
+    ctrl: &BufferView<u32>,
+    params: &QkNormRopeKvParams,
+    total_rows: usize,
+) -> Result<(), VulkanKernelError> {
+    let entry = kernels.load_entry(source, name)?;
+    let writes = [
+        (0, buf_info(q)),
+        (1, buf_info(k)),
+        (2, buf_info(v)),
+        (3, buf_info(q_alpha)),
+        (4, buf_info(k_alpha)),
+        (5, buf_info(cos)),
+        (6, buf_info(sin)),
+        (7, buf_info(q_out)),
+        (8, buf_info(k_out)),
+        (9, buf_info(k_cache)),
+        (10, buf_info(v_cache)),
+        (11, buf_info(ctrl)),
+    ];
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(&entry);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    cbb.dispatch([1, total_rows as u32, 1]);
+    Ok(())
+}

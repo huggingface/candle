@@ -22,6 +22,8 @@ use candle::{DType, Device, IndexOp, Result, Storage, Tensor};
 use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
 use candle_nn::kv_cache::{PreallocKvCache, RawInterleavedKvCache};
 use candle_nn::{Embedding, Module};
+#[cfg(feature = "vulkan")]
+use std::sync::Arc;
 
 pub const MAX_SEQ_LEN: usize = 131072; // Gemma 3 supports 128K context window
 /// Maximum number of cached positions in the pre-allocated KV cache;
@@ -240,6 +242,76 @@ impl LayerWeights {
         };
         mask.expand((b_sz, 1, seq_len, seq_len + index_pos))?
             .to_dtype(dtype)
+    }
+
+    /// Captured-graph variant of the fused decode attention path: full
+    /// cos/sin tables and a shared preallocated attention scratch buffer; the
+    /// KV row and RoPE offset come from the graph slot's GraphParams.
+    #[cfg(feature = "vulkan")]
+    fn forward_attn_graph(&self, x: &Tensor, scratch: &Tensor) -> Result<Tensor> {
+        let span_attn = self.span_attn.clone();
+        let _enter = span_attn.enter();
+        let (b_sz, seq_len, _) = x.dims3()?;
+        let (q, k, v) =
+            self.attention_qkv
+                .forward(x, self.q_dim, self.n_kv_head * self.head_dim)?;
+        if b_sz != 1
+            || seq_len != 1
+            || q.dtype() != DType::F32
+            || k.dtype() != DType::F32
+            || v.dtype() != DType::F32
+        {
+            candle::bail!("decode graph capture requires batch=1 seq=1 f32 q/k/v");
+        }
+        if self.rotary_embedding.cos.dtype() != DType::F32
+            || self.rotary_embedding.sin.dtype() != DType::F32
+        {
+            candle::bail!("decode graph capture requires f32 RoPE tables");
+        }
+        if self.kv_cache.k_tensor().dtype() != DType::F16
+            || self.kv_cache.v_tensor().dtype() != DType::F16
+        {
+            candle::bail!("decode graph capture requires f16 KV caches");
+        }
+        let q_weight = self.attention_q_norm.weight().clone();
+        let k_weight = self.attention_k_norm.weight().clone();
+        let eps = self.attention_q_norm.eps() as f32;
+        let q2 = q.reshape((self.n_head, self.head_dim))?;
+        let k2 = k.reshape((self.n_kv_head, self.head_dim))?;
+        let v2 = v.reshape((self.n_kv_head, self.head_dim))?;
+        let k_dst = self.kv_cache.k_tensor().squeeze(0)?;
+        let v_dst = self.kv_cache.v_tensor().squeeze(0)?;
+        let (q_out, _k_out) = q2.fused_qk_norm_rope_decode_graph(
+            &k2,
+            &v2,
+            &q_weight,
+            &k_weight,
+            eps,
+            &self.rotary_embedding.cos,
+            &self.rotary_embedding.sin,
+            &k_dst,
+            &v_dst,
+        )?;
+        let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+        let ctx =
+            q_out.fused_decode_attention_graph(&k_dst, &v_dst, scratch, scale, self.n_kv_head)?;
+        let ctx = ctx.reshape((b_sz, seq_len, self.q_dim))?;
+        self.attention_wo.forward(&ctx)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn forward_graph(&self, layer_in: &Tensor, scratch: &Tensor) -> Result<Tensor> {
+        let residual = layer_in;
+        let x = self.attention_norm.forward(layer_in)?;
+        let x = self.forward_attn_graph(&x, scratch)?;
+        let x = self.post_attention_norm.post_add_forward(residual, &x)?;
+        let residual = &x;
+        let _enter = self.span_mlp.enter();
+        let x = self.ffn_norm.forward(&x)?;
+        let x = self.mlp.forward(&x)?;
+        let x = self.post_ffn_norm.post_add_forward(residual, &x)?;
+        drop(_enter);
+        Ok(x)
     }
 
     /// Fused Vulkan decode path: Q/K per-head RMSNorm + RoPE and the f16 KV
@@ -480,6 +552,7 @@ pub struct ModelWeights {
     output: QMatMul,
     span: tracing::Span,
     span_output: tracing::Span,
+    decode_graph: crate::models::decode_graph::DecodeGraphCache,
 }
 
 impl ModelWeights {
@@ -738,6 +811,7 @@ impl ModelWeights {
             output: QMatMul::from_qtensor(output)?,
             span,
             span_output,
+            decode_graph: Default::default(),
         })
     }
 
@@ -787,15 +861,261 @@ impl ModelWeights {
         Ok(output)
     }
 
+    #[cfg(feature = "vulkan")]
+    fn decode_graph_signature(&self) -> Option<crate::models::decode_graph::DecodeGraphSignature> {
+        use crate::models::decode_graph as dg;
+        let Device::Vulkan(device) = self.tok_embeddings.embeddings().device() else {
+            return None;
+        };
+        let first = self.layers.first()?;
+        let cos_dim = first.rotary_embedding.cos.dim(0).ok()?;
+        let sin_dim = first.rotary_embedding.sin.dim(0).ok()?;
+        let max_kv_len = first.kv_cache.max_seq_len();
+        let max_positions = cos_dim.min(sin_dim).min(max_kv_len);
+        Some(dg::DecodeGraphSignature {
+            gpu_id: device.gpu_id(),
+            dtype: self.tok_embeddings.embeddings().dtype(),
+            max_kv_len,
+            max_positions,
+            num_layers: self.layers.len(),
+            num_heads: first.n_head,
+            num_kv_heads: first.n_kv_head,
+            head_dim: first.head_dim,
+            hidden_size: self.embedding_length,
+            slots: dg::graph_slots(),
+        })
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn kv_caches_at_offset(&self, offset: usize) -> bool {
+        if self.layers.is_empty() {
+            return false;
+        }
+        self.layers
+            .iter()
+            .all(|layer| layer.kv_cache.seq_len() == offset)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn forward_greedy_capture(&self, token_input: &Tensor) -> Result<Tensor> {
+        use crate::models::decode_graph as dg;
+        let (_, seq_len) = token_input.dims2()?;
+        if seq_len != 1 {
+            candle::bail!("decode graph capture requires a single token input");
+        }
+        let first = self.layers.first().ok_or_else(|| {
+            candle::Error::Msg("decode graph capture: model has no layers".into())
+        })?;
+        let scratch_len =
+            dg::attention_scratch_len(first.n_head, first.head_dim, first.kv_cache.max_seq_len());
+        let scratch = unsafe { Tensor::empty((scratch_len,), DType::F32, token_input.device())? };
+        let mut layer_in = self.tok_embeddings.forward(token_input)?;
+        // Affine (push-constant scale) instead of `* scalar`: the scalar-mul
+        // op uploads a scalar tensor through a staging buffer and records a
+        // transfer command, which captured decode command buffers avoid.
+        layer_in = layer_in.affine((self.embedding_length as f64).sqrt(), 0.0)?;
+        for layer in &self.layers {
+            layer_in = layer.forward_graph(&layer_in, &scratch)?;
+        }
+        let _enter = self.span_output.enter();
+        let x = layer_in.i((.., seq_len - 1, ..))?;
+        let x = self.norm.forward(&x)?;
+        self.output.forward_argmax(&x)?.squeeze(0)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn capture_decode_graph_state(
+        &mut self,
+        device: &candle::vulkan_backend::VulkanDevice,
+        signature: crate::models::decode_graph::DecodeGraphSignature,
+    ) -> Result<Option<crate::models::decode_graph::DecodeGraphState>> {
+        use crate::models::decode_graph as dg;
+        use candle::vulkan_backend::{capture_output_token, capture_token_input, DecodeGraph};
+        let slots = signature.slots;
+        let result = {
+            let model = &*self;
+            DecodeGraph::capture(
+                device,
+                slots,
+                dg::DECODE_GRAPH_SLOT_REGION_BYTES,
+                |dev, capture, slot, token_buffers| {
+                    let prev = (slot + slots - 1) % slots;
+                    let token_input = capture_token_input(dev, capture, &token_buffers[prev])?;
+                    let output = model.forward_greedy_capture(&token_input)?;
+                    capture_output_token(dev, capture, &output, &token_buffers[slot])?;
+                    Ok(())
+                },
+            )
+        };
+        match result {
+            Ok(graph) => Ok(Some(dg::DecodeGraphState::new(graph, signature))),
+            Err(error) => {
+                tracing::debug!("vulkan decode graph: capture failed: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn try_graph_greedy(&mut self, input: &Tensor, offset: usize) -> Result<Option<Tensor>> {
+        use crate::models::decode_graph as dg;
+        if !dg::graph_enabled() {
+            if self.decode_graph.graph.is_some() || self.decode_graph.failed.is_some() {
+                self.decode_graph.clear();
+            }
+            return Ok(None);
+        }
+        let (b, l) = match input.dims2() {
+            Ok(dims) => dims,
+            Err(_) => return Ok(None),
+        };
+        if b != 1 || l != 1 || input.dtype() != DType::U32 {
+            return Ok(None);
+        }
+        let device = match input.device() {
+            Device::Vulkan(device) => device.clone(),
+            _ => return Ok(None),
+        };
+        if !dg::gemma3_graph_supported(&device) {
+            if self.decode_graph.graph.is_some() || self.decode_graph.failed.is_some() {
+                self.decode_graph.clear();
+            }
+            return Ok(None);
+        }
+        let Some(signature) = self.decode_graph_signature() else {
+            return Ok(None);
+        };
+        if self.decode_graph.failed == Some(signature) {
+            return Ok(None);
+        }
+        if let Some(state) = self.decode_graph.graph.as_ref() {
+            if state.signature != signature {
+                tracing::debug!("vulkan decode graph: signature changed, re-capturing");
+                self.decode_graph.clear();
+            }
+        }
+        if self.decode_graph.graph.is_none() {
+            if offset >= signature.max_positions || !self.kv_caches_at_offset(offset) {
+                return Ok(None);
+            }
+            match self.capture_decode_graph_state(&device, signature) {
+                Ok(Some(state)) => {
+                    tracing::debug!(
+                        "vulkan decode graph: captured gemma3 slots={} max_kv={} max_pos={} gpu={}",
+                        state.slots(),
+                        signature.max_kv_len,
+                        signature.max_positions,
+                        signature.gpu_id
+                    );
+                    self.decode_graph.graph = Some(Arc::new(state));
+                    self.decode_graph.failed = None;
+                }
+                Ok(None) => {
+                    self.decode_graph.failed = Some(signature);
+                    return Ok(None);
+                }
+                Err(error) => {
+                    tracing::debug!("vulkan decode graph: capture error: {error}");
+                    self.decode_graph.failed = Some(signature);
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(state) = self.decode_graph.graph.as_ref().cloned() else {
+            return Ok(None);
+        };
+        if offset >= signature.max_positions
+            || signature.max_kv_len == 0
+            || !self.kv_caches_at_offset(offset)
+        {
+            return Ok(None);
+        }
+        let slots = state.slots();
+        let next_slot = state.next_slot();
+        let expected_prev = (next_slot + slots - 1) % slots;
+        let mut flags = 0u32;
+        let mut token_id = 0u32;
+        match state.token_slot_for_tensor(input) {
+            Some(input_slot) if input_slot == expected_prev => {}
+            _ => {
+                let values = input.flatten_all()?.to_vec1::<u32>()?;
+                if values.len() != 1 {
+                    return Ok(None);
+                }
+                token_id = values[0];
+                flags = dg::TOKEN_FROM_PARAMS_FLAG;
+            }
+        }
+        if offset > u32::MAX as usize {
+            return Ok(None);
+        }
+        let params = candle::vulkan_backend::GraphParams {
+            scalar0: 0.0,
+            scalar1: 0.0,
+            token_id,
+            kv_offset: offset as u32,
+            kv_seqlen: (offset + 1) as u32,
+            rope_offset: offset as u32,
+            flags,
+            reserved: 0,
+        };
+        let token = match state.replay(&params) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::debug!(
+                    "vulkan decode graph: replay failed: {error}; dropping graph and falling back"
+                );
+                self.decode_graph.clear();
+                return Ok(None);
+            }
+        };
+        for layer in &mut self.layers {
+            layer.kv_cache.advance_seq_len(1)?;
+        }
+        Ok(Some(token))
+    }
+
     /// Greedy decode forward: returns the argmax token id as a scalar u32
-    /// tensor using the fused Vulkan lm_head + argmax path when available
-    /// (falls back to logits + argmax on other backends/dtypes).
+    /// tensor using the captured Vulkan decode graph when enabled
+    /// (`CANDLE_VULKAN_GRAPH=1`) and supported, or the fused Vulkan
+    /// lm_head + argmax path otherwise (falls back to logits + argmax on
+    /// other backends/dtypes).
     pub fn forward_greedy(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        #[cfg(feature = "vulkan")]
+        if let Some(token) = self.try_graph_greedy(x, index_pos)? {
+            return Ok(token);
+        }
+        self.forward_greedy_fallback(x, index_pos)
+    }
+
+    fn forward_greedy_fallback(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (_, seq_len) = x.dims2()?;
         let layer_in = self.forward_hidden(x, index_pos)?;
         let _enter = self.span_output.enter();
         let x = layer_in.i((.., seq_len - 1, ..))?;
         let x = self.norm.forward(&x)?;
         self.output.forward_argmax(&x)?.squeeze(0)
+    }
+
+    /// Whether a captured decode graph is currently active for this model.
+    #[cfg(feature = "vulkan")]
+    pub fn decode_graph_captured(&self) -> bool {
+        self.decode_graph.graph.is_some()
+    }
+
+    /// Number of captured-graph replays submitted by this model.
+    #[cfg(feature = "vulkan")]
+    pub fn decode_graph_replay_count(&self) -> u64 {
+        self.decode_graph
+            .graph
+            .as_ref()
+            .map(|state| state.replay_count())
+            .unwrap_or(0)
+    }
+
+    pub fn clear_kv_cache(&mut self) {
+        for layer in &mut self.layers {
+            layer.kv_cache.reset();
+        }
     }
 }

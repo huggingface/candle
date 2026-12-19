@@ -1860,6 +1860,228 @@ impl Tensor {
         Ok((q_out, k_out))
     }
 
+    /// Graph-capture variant of [`Self::fused_qk_norm_rope_decode`]: the KV
+    /// row written and the RoPE row applied come from the active Vulkan
+    /// graph capture's `GraphParams` (`kv_offset` / `rope_offset`), and
+    /// `cos`/`sin` are the full `(max_pos, head_dim / 2)` tables. F32
+    /// activations/norm weights/tables and f16 or f32 caches only.
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_qk_norm_rope_decode_graph(
+        &self,
+        k: &Self,
+        v: &Self,
+        q_alpha: &Self,
+        k_alpha: &Self,
+        eps: f32,
+        cos: &Self,
+        sin: &Self,
+        k_cache: &Self,
+        v_cache: &Self,
+    ) -> Result<(Self, Self)> {
+        let (q_heads, head_dim) = self.dims2()?;
+        let (kv_heads, k_dim) = k.dims2()?;
+        let (v_heads, v_dim) = v.dims2()?;
+        if k_dim != head_dim || v_dim != head_dim || v_heads != kv_heads {
+            bail!(
+                "fused_qk_norm_rope_decode_graph: q {:?}, k {:?}, v {:?} shape mismatch",
+                self.dims(),
+                k.dims(),
+                v.dims()
+            );
+        }
+        let half = head_dim / 2;
+        let cos_dims = cos.dims();
+        let sin_dims = sin.dims();
+        if cos_dims.len() != 2
+            || sin_dims.len() != 2
+            || cos_dims[1] != half
+            || sin_dims[1] != half
+            || cos_dims[0] == 0
+            || cos_dims[0] != sin_dims[0]
+        {
+            bail!(
+                "fused_qk_norm_rope_decode_graph: cos/sin must be full (max_pos, {half}) tables, got {:?} and {:?}",
+                cos_dims,
+                sin_dims
+            );
+        }
+        let (ck_heads, max_len, ck_dim) = k_cache.dims3()?;
+        let (cv_heads, cv_len, cv_dim) = v_cache.dims3()?;
+        if ck_heads != kv_heads
+            || cv_heads != kv_heads
+            || ck_dim != head_dim
+            || cv_dim != head_dim
+            || cv_len != max_len
+        {
+            bail!(
+                "fused_qk_norm_rope_decode_graph: cache shape mismatch: k {:?}, v {:?}",
+                k_cache.dims(),
+                v_cache.dims()
+            );
+        }
+        if !(self.device().is_vulkan()
+            && self.dtype() == DType::F32
+            && k.dtype() == DType::F32
+            && v.dtype() == DType::F32
+            && q_alpha.dtype() == DType::F32
+            && k_alpha.dtype() == DType::F32
+            && cos.dtype() == DType::F32
+            && sin.dtype() == DType::F32
+            && matches!(k_cache.dtype(), DType::F16 | DType::F32)
+            && v_cache.dtype() == k_cache.dtype()
+            && self.is_contiguous()
+            && k.is_contiguous()
+            && v.is_contiguous()
+            && q_alpha.is_contiguous()
+            && k_alpha.is_contiguous()
+            && cos.is_contiguous()
+            && sin.is_contiguous()
+            && k_cache.is_contiguous()
+            && v_cache.is_contiguous())
+        {
+            bail!("fused_qk_norm_rope_decode_graph: unsupported device/dtype/layout");
+        }
+        let (qs, ql) = self.storage_and_layout();
+        let (ks, kl) = k.storage_and_layout();
+        let (vs, vl) = v.storage_and_layout();
+        let (qas, qal) = q_alpha.storage_and_layout();
+        let (kas, kal) = k_alpha.storage_and_layout();
+        let (cs, cl) = cos.storage_and_layout();
+        let (ss, sl) = sin.storage_and_layout();
+        let (kcs, kcl) = k_cache.storage_and_layout();
+        let (vcs, vcl) = v_cache.storage_and_layout();
+        match (&*qs, &*ks, &*vs, &*qas, &*kas, &*cs, &*ss, &*kcs, &*vcs) {
+            (
+                Storage::Vulkan(qv),
+                Storage::Vulkan(kv),
+                Storage::Vulkan(vv),
+                Storage::Vulkan(qav),
+                Storage::Vulkan(kav),
+                Storage::Vulkan(cv),
+                Storage::Vulkan(sv),
+                Storage::Vulkan(kcv),
+                Storage::Vulkan(vcv),
+            ) => {
+                let (q_out, k_out) = qv.fused_qk_norm_rope_kv_graph(
+                    ql, kv, kl, vv, vl, qav, qal, kav, kal, cv, cl, sv, sl, kcv, kcl, vcv, vcl,
+                    eps as f64,
+                )?;
+                let q_out = from_storage(
+                    Storage::Vulkan(q_out),
+                    (q_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                );
+                let k_out = from_storage(
+                    Storage::Vulkan(k_out),
+                    (kv_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                );
+                Ok((q_out, k_out))
+            }
+            _ => bail!("fused_qk_norm_rope_decode_graph: requires Vulkan tensors"),
+        }
+    }
+
+    /// Graph-capture variant of [`Self::fused_decode_attention`]: `k_full`/
+    /// `v_full` are the full `(num_kv_heads, max_len, head_dim)` f16 caches,
+    /// the active KV length comes from the capture slot's `GraphParams`
+    /// (`kv_seqlen`), and `scratch` is an f32 tensor of at least
+    /// `num_heads * ceil(max_len / 128) * (2 + head_dim)` elements.
+    #[cfg(feature = "vulkan")]
+    pub fn fused_decode_attention_graph(
+        &self,
+        k_full: &Self,
+        v_full: &Self,
+        scratch: &Self,
+        scale: f32,
+        num_kv_heads: usize,
+    ) -> Result<Self> {
+        let (num_heads, head_dim) = self.dims2()?;
+        let (k_heads, max_len, k_dim) = k_full.dims3()?;
+        let (v_heads, v_len, v_dim) = v_full.dims3()?;
+        if k_dim != head_dim
+            || v_dim != head_dim
+            || v_len != max_len
+            || v_heads != k_heads
+            || k_heads != num_kv_heads
+            || max_len == 0
+        {
+            bail!(
+                "fused_decode_attention_graph: shape mismatch: q {:?}, k {:?}, v {:?}",
+                self.dims(),
+                k_full.dims(),
+                v_full.dims()
+            );
+        }
+        if num_heads == 0 || num_kv_heads == 0 {
+            bail!("fused_decode_attention_graph: num_heads and num_kv_heads must be non-zero");
+        }
+        if head_dim > 512 {
+            bail!(
+                "fused_decode_attention_graph: head_dim {head_dim} exceeds the kernel limit of 512"
+            );
+        }
+        let max_chunks = max_len.div_ceil(candle_vulkan_kernels::DECODE_ATTENTION_CHUNK);
+        let required_scratch = num_heads * max_chunks * (2 + head_dim);
+        if scratch.dtype() != DType::F32
+            || !scratch.is_contiguous()
+            || scratch.elem_count() < required_scratch
+        {
+            bail!(
+                "fused_decode_attention_graph: scratch must be contiguous f32 with at least {required_scratch} elements, got {:?} {:?}",
+                scratch.dtype(),
+                scratch.dims()
+            );
+        }
+        if !(self.device().is_vulkan()
+            && self.dtype() == DType::F32
+            && k_full.dtype() == DType::F16
+            && v_full.dtype() == DType::F16
+            && self.is_contiguous()
+            && k_full.is_contiguous()
+            && v_full.is_contiguous())
+        {
+            bail!("fused_decode_attention_graph: unsupported device/dtype/layout");
+        }
+        let (qs, ql) = self.storage_and_layout();
+        let (ks, kl) = k_full.storage_and_layout();
+        let (vs, vl) = v_full.storage_and_layout();
+        let (ss, sl) = scratch.storage_and_layout();
+        match (&*qs, &*ks, &*vs, &*ss) {
+            (
+                Storage::Vulkan(qv),
+                Storage::Vulkan(kv),
+                Storage::Vulkan(vv),
+                Storage::Vulkan(sv),
+            ) => {
+                let out = qv.fused_decode_attention_graph(
+                    ql,
+                    kv,
+                    kl,
+                    vv,
+                    vl,
+                    sv,
+                    sl,
+                    scale,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    max_chunks,
+                )?;
+                Ok(from_storage(
+                    Storage::Vulkan(out),
+                    (num_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                ))
+            }
+            _ => bail!("fused_decode_attention_graph: requires Vulkan tensors"),
+        }
+    }
+
     /// Append rows to a pre-allocated key/value cache.
     ///
     /// `self` and `v` are the `(num_kv_heads, head_dim)` key/value rows,

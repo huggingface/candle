@@ -11,6 +11,7 @@ pub mod const_set;
 pub mod conv_slang;
 pub mod copy2d_slang;
 pub mod decode_attention_slang;
+pub mod decode_token_select_slang;
 pub mod dequant_slang;
 pub mod dispatch;
 pub mod dp4a_gemm_slang;
@@ -53,7 +54,10 @@ pub use const_set::{
 };
 pub use conv_slang::call_conv_slang;
 pub use copy2d_slang::call_copy2d_slang;
-pub use decode_attention_slang::{call_decode_attention_slang, DECODE_ATTENTION_CHUNK};
+pub use decode_attention_slang::{
+    call_decode_attention_graph_slang, call_decode_attention_slang, DECODE_ATTENTION_CHUNK,
+};
+pub use decode_token_select_slang::{call_copy_token_u32_slang, call_decode_token_select_slang};
 pub use dequant_slang::call_dequantize_slang;
 pub use dp4a_gemm_slang::{call_fused_q8_0_gemm_dp4a, call_fused_q8_0_gemm_dp4a_argmax};
 pub use dp4a_probe_slang::call_dp4a_probe_slang;
@@ -69,7 +73,7 @@ pub use kv_row_copy_slang::{call_kv_row_copy_slang, call_kv_rows_copy_slang};
 pub use layer_norm_slang::call_layer_norm_slang;
 pub use pool2d_slang::call_pool2d_slang;
 pub use post_rms_norm_add_slang::call_post_rms_norm_add_slang;
-pub use qk_norm_rope_kv_slang::call_qk_norm_rope_kv_slang;
+pub use qk_norm_rope_kv_slang::{call_qk_norm_rope_kv_graph_slang, call_qk_norm_rope_kv_slang};
 pub use quantize_lhs_i8_slang::call_quantize_lhs_i8;
 pub use reduce_slang::call_reduce_slang;
 pub use rms_norm_slang::call_rms_norm_slang;

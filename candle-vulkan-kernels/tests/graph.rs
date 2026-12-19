@@ -906,3 +906,487 @@ fn graph_capture_errors_invalidation_and_cleanup() {
     graph.wait_all().expect("wait all after invalidation");
     drop(graph);
 }
+
+fn read_raw<T>(view: &BufferView<T>) -> Vec<u8> {
+    view.buffer()
+        .invalidate_mapped_range(view.offset(), view.size())
+        .expect("invalidate");
+    view.buffer()
+        .read_mapped(view.offset(), view.size() as usize)
+        .expect("read mapped")
+        .to_vec()
+}
+
+fn read_u32(view: &BufferView<u32>) -> u32 {
+    let raw = read_raw(view);
+    u32::from_ne_bytes(raw[..4].try_into().expect("u32 bytes"))
+}
+
+fn read_f16(view: &BufferView<half::f16>) -> Vec<f32> {
+    let raw = read_raw(view);
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| half::f16::from_bits(u16::from_ne_bytes(*chunk)).to_f32())
+        .collect()
+}
+
+fn write_f32(view: &BufferView<f32>, values: &[f32]) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    view.buffer()
+        .write_mapped(view.offset(), &bytes)
+        .expect("write f32");
+    view.buffer()
+        .flush_mapped_range(view.offset(), view.size())
+        .expect("flush f32");
+}
+
+fn filled_f32(
+    allocator: &Arc<GpuAllocator>,
+    len: usize,
+    name: &str,
+    f: impl Fn(usize) -> f32,
+) -> BufferView<f32> {
+    let view = host_view::<f32>(allocator, len, name);
+    let values: Vec<f32> = (0..len).map(f).collect();
+    write_f32(&view, &values);
+    view
+}
+
+fn filled_zero_f16(allocator: &Arc<GpuAllocator>, len: usize, name: &str) -> BufferView<half::f16> {
+    let view = host_view::<half::f16>(allocator, len, name);
+    let bytes = vec![0u8; view.size() as usize];
+    view.buffer()
+        .write_mapped(view.offset(), &bytes)
+        .expect("zero f16");
+    view.buffer()
+        .flush_mapped_range(view.offset(), view.size())
+        .expect("flush zero f16");
+    view
+}
+
+fn non_graph_submit<F>(resources: &Resources, record: F)
+where
+    F: FnOnce(&mut CommandRecorder<'_>) -> Result<(), VulkanKernelError>,
+{
+    resources
+        .descriptors
+        .prepare(0, 4096, 65536)
+        .expect("prepare descriptors");
+    let mut recorder = resources.command_pool.begin(0).expect("begin command");
+    record(&mut recorder).expect("record non-graph");
+    let queue = *resources.context.queue.lock().expect("queue lock");
+    recorder
+        .submit(queue, resources.fences.fence(0).expect("fence"))
+        .expect("submit non-graph");
+    assert!(
+        resources
+            .fences
+            .wait(0, 60_000_000_000)
+            .expect("wait non-graph"),
+        "non-graph fence timed out"
+    );
+    resources.fences.reset(0).expect("reset fence");
+}
+
+fn graph_params_with(kv_offset: u32, kv_seqlen: u32, rope_offset: u32, flags: u32) -> GraphParams {
+    GraphParams {
+        kv_offset,
+        kv_seqlen,
+        rope_offset,
+        flags,
+        ..GraphParams::default()
+    }
+}
+
+#[test]
+fn decode_token_select_graph_uses_params_or_previous_buffer() {
+    use candle_vulkan_kernels::kernels::decode_token_select_slang::call_decode_token_select_slang;
+    use candle_vulkan_kernels::runtime::GraphArenaLocation;
+
+    let resources = Resources::new(Some(true), None);
+    let src = host_view::<u32>(&resources.allocator, 1, "token-src");
+    let mut outputs = Vec::new();
+    let config = GraphConfig {
+        slots: 2,
+        slot_region_bytes: 64 * 1024,
+        param_block_bytes: candle_vulkan_kernels::runtime::GRAPH_PARAM_BLOCK_BYTES,
+        arena_chunk_bytes: 256 * 1024,
+        arena_location: GraphArenaLocation::Host,
+        sync_mode: GraphSyncMode::Auto,
+    };
+    let graph = Graph::capture(
+        resources.context.clone(),
+        resources.allocator.clone(),
+        config,
+        |capture| {
+            let dst = capture.alloc::<u32>(1)?;
+            let ctrl = capture.params_view::<u32>(0, 8)?;
+            let src_view = BufferView::<u32>::new(src.buffer().clone(), 0, 1);
+            call_decode_token_select_slang(
+                capture.recorder(),
+                &resources.kernels,
+                &ctrl,
+                &src_view,
+                &dst,
+            )?;
+            outputs.push(dst);
+            Ok(())
+        },
+    )
+    .expect("capture token select graph");
+
+    let replay = |params: &GraphParams| {
+        let replay = graph.replay(params).expect("replay token select");
+        let slot = replay.slot();
+        replay.wait().expect("wait token select");
+        slot
+    };
+    let slot = replay(&GraphParams {
+        token_id: 42,
+        flags: 1,
+        ..GraphParams::default()
+    });
+    assert_eq!(read_u32(&outputs[slot]), 42);
+
+    src.buffer()
+        .write_mapped(0, &7u32.to_ne_bytes())
+        .expect("write src token");
+    src.buffer()
+        .flush_mapped_range(0, 4)
+        .expect("flush src token");
+    let slot = replay(&GraphParams::default());
+    assert_eq!(read_u32(&outputs[slot]), 7);
+
+    let slot = replay(&GraphParams {
+        token_id: 123,
+        flags: 1,
+        ..GraphParams::default()
+    });
+    assert_eq!(read_u32(&outputs[slot]), 123);
+}
+
+#[test]
+fn qk_norm_rope_kv_graph_matches_non_graph_across_offsets() {
+    use candle_vulkan_kernels::kernels::qk_norm_rope_kv_slang::{
+        call_qk_norm_rope_kv_graph_slang, call_qk_norm_rope_kv_slang,
+    };
+    use candle_vulkan_kernels::push_constants::QkNormRopeKvParams;
+    use candle_vulkan_kernels::runtime::GraphArenaLocation;
+    use half::f16;
+
+    let resources = Resources::new(Some(true), None);
+    let (q_heads, kv_heads, d, max_len, max_pos, eps) =
+        (2usize, 1usize, 8usize, 16usize, 8usize, 0.1f32);
+    let half_d = d / 2;
+    let q = filled_f32(&resources.allocator, q_heads * d, "qk-q", |i| {
+        ((i * 7) % 13) as f32 * 0.1 - 0.6
+    });
+    let k = filled_f32(&resources.allocator, kv_heads * d, "qk-k", |i| {
+        ((i * 5) % 11) as f32 * 0.1 - 0.5
+    });
+    let v = filled_f32(&resources.allocator, kv_heads * d, "qk-v", |i| {
+        ((i * 3) % 9) as f32 * 0.2 - 0.7
+    });
+    let q_alpha = filled_f32(&resources.allocator, d, "qk-qa", |i| 1.0 + i as f32 * 0.05);
+    let k_alpha = filled_f32(&resources.allocator, d, "qk-ka", |i| 0.9 + i as f32 * 0.04);
+    let cos = filled_f32(&resources.allocator, max_pos * half_d, "qk-cos", |i| {
+        ((i * 3) % 17) as f32 * 0.02 - 0.1
+    });
+    let sin = filled_f32(&resources.allocator, max_pos * half_d, "qk-sin", |i| {
+        ((i * 5) % 19) as f32 * 0.02 - 0.15
+    });
+    let graph_k_cache = filled_zero_f16(&resources.allocator, kv_heads * max_len * d, "qk-kc");
+    let graph_v_cache = filled_zero_f16(&resources.allocator, kv_heads * max_len * d, "qk-vc");
+
+    let mut graph_outputs = Vec::new();
+    let config = GraphConfig {
+        slots: 2,
+        slot_region_bytes: 64 * 1024,
+        param_block_bytes: candle_vulkan_kernels::runtime::GRAPH_PARAM_BLOCK_BYTES,
+        arena_chunk_bytes: 256 * 1024,
+        arena_location: GraphArenaLocation::Host,
+        sync_mode: GraphSyncMode::Auto,
+    };
+    let graph = Graph::capture(
+        resources.context.clone(),
+        resources.allocator.clone(),
+        config,
+        |capture| {
+            let q_out = capture.alloc::<f32>(q_heads * d)?;
+            let k_out = capture.alloc::<f32>(kv_heads * d)?;
+            let ctrl = capture.params_view::<u32>(0, 8)?;
+            let params = QkNormRopeKvParams {
+                head_dim: d as u64,
+                q_heads: q_heads as u64,
+                kv_heads: kv_heads as u64,
+                cache_stride: (max_len * d) as u64,
+                cache_row: 0,
+                eps,
+            };
+            call_qk_norm_rope_kv_graph_slang(
+                capture.recorder(),
+                &resources.kernels,
+                Source::QkNormRopeKvGraph,
+                KernelName::QkNormRopeKvGraph,
+                &q,
+                &k,
+                &v,
+                &q_alpha,
+                &k_alpha,
+                &cos,
+                &sin,
+                &q_out,
+                &k_out,
+                &graph_k_cache,
+                &graph_v_cache,
+                &ctrl,
+                &params,
+                q_heads + 2 * kv_heads,
+            )?;
+            graph_outputs.push((q_out, k_out));
+            Ok(())
+        },
+    )
+    .expect("capture qk graph");
+
+    let run_reference = |offset: usize| {
+        let q_out = host_view::<f32>(&resources.allocator, q_heads * d, "qk-ref-qout");
+        let k_out = host_view::<f32>(&resources.allocator, kv_heads * d, "qk-ref-kout");
+        let k_cache = filled_zero_f16(&resources.allocator, kv_heads * max_len * d, "qk-ref-kc");
+        let v_cache = filled_zero_f16(&resources.allocator, kv_heads * max_len * d, "qk-ref-vc");
+        let cos_row = BufferView::<f32>::new(
+            cos.buffer().clone(),
+            cos.offset() + (offset * half_d * std::mem::size_of::<f32>()) as u64,
+            half_d,
+        );
+        let sin_row = BufferView::<f32>::new(
+            sin.buffer().clone(),
+            sin.offset() + (offset * half_d * std::mem::size_of::<f32>()) as u64,
+            half_d,
+        );
+        let params = QkNormRopeKvParams {
+            head_dim: d as u64,
+            q_heads: q_heads as u64,
+            kv_heads: kv_heads as u64,
+            cache_stride: (max_len * d) as u64,
+            cache_row: offset as u64,
+            eps,
+        };
+        non_graph_submit(&resources, |cbb| {
+            call_qk_norm_rope_kv_slang::<f16>(
+                cbb,
+                &resources.kernels,
+                Source::QkNormRopeKv,
+                KernelName::QkNormRopeKv,
+                &q,
+                &k,
+                &v,
+                &q_alpha,
+                &k_alpha,
+                &cos_row,
+                &sin_row,
+                &q_out,
+                &k_out,
+                &k_cache,
+                &v_cache,
+                &params,
+                q_heads + 2 * kv_heads,
+            )
+        });
+        (
+            read_f32(&q_out),
+            read_f32(&k_out),
+            read_f16(&k_cache),
+            read_f16(&v_cache),
+        )
+    };
+
+    let mut expected_k = vec![0.0f32; kv_heads * max_len * d];
+    let mut expected_v = vec![0.0f32; kv_heads * max_len * d];
+    for offset in [0usize, 1, 5, 7, 2, 3] {
+        let (ref_q, ref_k, ref_kc, ref_vc) = run_reference(offset);
+        for r in 0..kv_heads {
+            let base = (r * max_len + offset) * d;
+            expected_k[base..base + d].copy_from_slice(&ref_kc[base..base + d]);
+            expected_v[base..base + d].copy_from_slice(&ref_vc[base..base + d]);
+        }
+        let replay = graph
+            .replay(&graph_params_with(offset as u32, 0, offset as u32, 0))
+            .expect("replay qk graph");
+        let slot = replay.slot();
+        replay.wait().expect("wait qk graph");
+        let (got_q, got_k) = &graph_outputs[slot];
+        let got_q = read_f32(got_q);
+        let got_k = read_f32(got_k);
+        for (a, b) in got_q.iter().zip(ref_q.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "q mismatch at offset {offset}: {a} vs {b}"
+            );
+        }
+        for (a, b) in got_k.iter().zip(ref_k.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "k mismatch at offset {offset}: {a} vs {b}"
+            );
+        }
+        let got_kc = read_f16(&graph_k_cache);
+        let got_vc = read_f16(&graph_v_cache);
+        for (i, (a, b)) in got_kc.iter().zip(expected_k.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 3e-3,
+                "kcache[{i}] at offset {offset}: {a} vs {b}"
+            );
+        }
+        for (i, (a, b)) in got_vc.iter().zip(expected_v.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 3e-3,
+                "vcache[{i}] at offset {offset}: {a} vs {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decode_attention_graph_matches_non_graph_across_kv_lengths() {
+    use candle_vulkan_kernels::kernels::decode_attention_slang::{
+        call_decode_attention_graph_slang, call_decode_attention_slang, DECODE_ATTENTION_CHUNK,
+    };
+    use candle_vulkan_kernels::push_constants::{
+        DecodeAttentionGraphParams, DecodeAttentionParams,
+    };
+    use candle_vulkan_kernels::runtime::GraphArenaLocation;
+    use half::f16;
+
+    let resources = Resources::new(Some(true), None);
+    let (num_heads, num_kv_heads, head_dim, max_len) = (2usize, 1usize, 8usize, 300usize);
+    let max_chunks = max_len.div_ceil(DECODE_ATTENTION_CHUNK);
+    let q = filled_f32(&resources.allocator, num_heads * head_dim, "attn-q", |i| {
+        ((i * 11) % 17) as f32 * 0.1 - 0.8
+    });
+    let k_host = host_view::<f16>(
+        &resources.allocator,
+        num_kv_heads * max_len * head_dim,
+        "attn-k",
+    );
+    let v_host = host_view::<f16>(
+        &resources.allocator,
+        num_kv_heads * max_len * head_dim,
+        "attn-v",
+    );
+    let k_vals: Vec<f16> = (0..num_kv_heads * max_len * head_dim)
+        .map(|i| f16::from_f32(((i * 7) % 23) as f32 * 0.05 - 0.5))
+        .collect();
+    let v_vals: Vec<f16> = (0..num_kv_heads * max_len * head_dim)
+        .map(|i| f16::from_f32(((i * 5) % 19) as f32 * 0.04 - 0.35))
+        .collect();
+    let write_f16 = |view: &BufferView<f16>, vals: &[f16]| {
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| v.to_bits().to_ne_bytes())
+            .collect();
+        view.buffer()
+            .write_mapped(view.offset(), &bytes)
+            .expect("write f16");
+        view.buffer()
+            .flush_mapped_range(view.offset(), view.size())
+            .expect("flush f16");
+    };
+    write_f16(&k_host, &k_vals);
+    write_f16(&v_host, &v_vals);
+    let kv_stride = max_len * head_dim;
+    let scratch_len = num_heads * max_chunks * (2 + head_dim);
+    let scale = 0.25f32;
+
+    let mut graph_outputs = Vec::new();
+    let config = GraphConfig {
+        slots: 2,
+        slot_region_bytes: 256 * 1024,
+        param_block_bytes: candle_vulkan_kernels::runtime::GRAPH_PARAM_BLOCK_BYTES,
+        arena_chunk_bytes: 512 * 1024,
+        arena_location: GraphArenaLocation::Host,
+        sync_mode: GraphSyncMode::Auto,
+    };
+    let graph = Graph::capture(
+        resources.context.clone(),
+        resources.allocator.clone(),
+        config,
+        |capture| {
+            let scratch = capture.alloc::<f32>(scratch_len)?;
+            let out = capture.alloc::<f32>(num_heads * head_dim)?;
+            let ctrl = capture.params_view::<u32>(0, 8)?;
+            let params = DecodeAttentionGraphParams {
+                num_heads: num_heads as u64,
+                num_kv_heads: num_kv_heads as u64,
+                head_dim: head_dim as u64,
+                kv_len: 0,
+                kv_stride: kv_stride as u64,
+                scale,
+                max_chunks: max_chunks as u64,
+            };
+            call_decode_attention_graph_slang(
+                capture.recorder(),
+                &resources.kernels,
+                &q,
+                &k_host,
+                &v_host,
+                &scratch,
+                &out,
+                &ctrl,
+                &params,
+                num_heads,
+                max_chunks,
+            )?;
+            graph_outputs.push(out);
+            Ok(())
+        },
+    )
+    .expect("capture attention graph");
+
+    for kv_len in [1usize, 5, 63, 127, 128, 129, 255, 300, 17] {
+        let num_chunks = kv_len.div_ceil(DECODE_ATTENTION_CHUNK);
+        let ref_scratch = host_view::<f32>(
+            &resources.allocator,
+            num_heads * num_chunks * (2 + head_dim),
+            "attn-ref-scratch",
+        );
+        let ref_out = host_view::<f32>(&resources.allocator, num_heads * head_dim, "attn-ref-out");
+        let params = DecodeAttentionParams {
+            num_heads: num_heads as u64,
+            num_kv_heads: num_kv_heads as u64,
+            head_dim: head_dim as u64,
+            kv_len: kv_len as u64,
+            kv_stride: kv_stride as u64,
+            scale,
+        };
+        non_graph_submit(&resources, |cbb| {
+            call_decode_attention_slang(
+                cbb,
+                &resources.kernels,
+                &q,
+                &k_host,
+                &v_host,
+                &ref_scratch,
+                &ref_out,
+                &params,
+                num_heads,
+                num_chunks,
+            )
+        });
+        let reference = read_f32(&ref_out);
+
+        let replay = graph
+            .replay(&graph_params_with(0, kv_len as u32, 0, 0))
+            .expect("replay attention graph");
+        let slot = replay.slot();
+        replay.wait().expect("wait attention graph");
+        let got = read_f32(&graph_outputs[slot]);
+        for (i, (a, b)) in got.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 2e-4,
+                "attention mismatch at kv_len {kv_len} idx {i}: {a} vs {b}"
+            );
+        }
+    }
+}

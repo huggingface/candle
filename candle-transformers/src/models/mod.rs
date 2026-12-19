@@ -30,6 +30,7 @@ pub mod convnext;
 pub mod csm;
 pub mod dac;
 pub mod debertav2;
+pub(crate) mod decode_graph;
 pub mod deepseek2;
 pub mod depth_anything_v2;
 pub mod dinov2;

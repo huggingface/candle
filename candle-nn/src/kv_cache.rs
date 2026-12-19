@@ -268,6 +268,22 @@ impl PreallocKvCache {
         ))
     }
 
+    /// Advances the host-side sequence length without materializing the
+    /// accumulated k/v views (used after a captured decode graph has already
+    /// written the row on the device).
+    pub fn advance_seq_len(&mut self, l: usize) -> Result<()> {
+        if self.seq_len + l > self.max_seq_len {
+            candle::bail!(
+                "PreallocKvCache overflow: seq_len {} plus {} exceeds max_seq_len {}",
+                self.seq_len,
+                l,
+                self.max_seq_len
+            );
+        }
+        self.seq_len += l;
+        Ok(())
+    }
+
     pub fn seq_len(&self) -> usize {
         self.seq_len
     }

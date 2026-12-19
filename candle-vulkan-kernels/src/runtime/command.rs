@@ -621,6 +621,48 @@ impl<'a> CommandRecorder<'a> {
         };
     }
 
+    /// Orders device writes from earlier submissions on the same queue before
+    /// subsequent compute/transfer accesses in this command buffer. Recorded
+    /// once at the start of captured decode command buffers so slots can
+    /// consume each other's token outputs without host synchronization.
+    pub fn prior_submission_barrier(&mut self) {
+        self.stats.barriers = self.stats.barriers.saturating_add(1);
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
+    }
+
+    /// Makes compute/transfer writes visible to host reads (after the caller
+    /// waits on the submission's fence/timeline semaphore).
+    pub fn host_read_barrier(&mut self) {
+        self.stats.barriers = self.stats.barriers.saturating_add(1);
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
+    }
+
     /// Makes transfer writes visible to the host. The caller must still wait
     /// on the batch fence before reading the mapped memory.
     pub fn host_barrier(&mut self) {
