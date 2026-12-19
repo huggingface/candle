@@ -1699,10 +1699,10 @@ impl Tensor {
     /// caches; row `cache_row` receives the normalized+roped K and the V row
     /// (converted to the cache dtype). Returns `(q_out, k_out)`.
     ///
-    /// On Vulkan with contiguous f32/f16/bf16 inputs and f16 caches this is
-    /// one fused kernel (plus f32 conversions for non-f32 inputs); every
-    /// other case (other backends/dtypes/layouts, f32 caches) falls back to
-    /// the composed RMSNorm + RoPE + row write.
+    /// On Vulkan with contiguous f32/f16/bf16 inputs and f16 or f32 caches
+    /// this is one fused kernel (plus f32 conversions for non-f32 inputs);
+    /// every other case (other backends/dtypes/layouts, other cache dtypes)
+    /// falls back to the composed RMSNorm + RoPE + row write.
     #[allow(clippy::too_many_arguments)]
     pub fn fused_qk_norm_rope_decode(
         &self,
@@ -1775,8 +1775,8 @@ impl Tensor {
             && fused_dtype(k_alpha.dtype())
             && fused_dtype(cos.dtype())
             && fused_dtype(sin.dtype())
-            && k_cache.dtype() == DType::F16
-            && v_cache.dtype() == DType::F16
+            && matches!(k_cache.dtype(), DType::F16 | DType::F32)
+            && v_cache.dtype() == k_cache.dtype()
             && self.is_contiguous()
             && k.is_contiguous()
             && v.is_contiguous()
@@ -1916,6 +1916,95 @@ impl Tensor {
         let src_v = v.unsqueeze(1)?.contiguous()?;
         dst_k.slice_set(&src_k, 1, row)?;
         dst_v.slice_set(&src_v, 1, row)?;
+        Ok(())
+    }
+
+    /// Append `rows` rows to a pre-allocated key/value cache.
+    ///
+    /// `self` and `v` are `(num_kv_heads, rows, head_dim)` activation rows,
+    /// and `dst_k`/`dst_v` are `(num_kv_heads, max_len, head_dim)` caches.
+    /// Rows `[row, row + rows)` are overwritten. On Vulkan with f16 caches
+    /// and f32 sources this is one fused dtype-converting copy dispatch;
+    /// other dtypes/backends/inputs fall back to a dtype conversion followed
+    /// by `slice_set` (which requires a contiguous destination).
+    pub fn kv_cache_append_rows_batch(
+        &self,
+        v: &Self,
+        dst_k: &Self,
+        dst_v: &Self,
+        row: usize,
+    ) -> Result<()> {
+        let (n_heads, rows, head_dim) = self.dims3()?;
+        let (v_heads, v_rows, v_dim) = v.dims3()?;
+        let (dk_heads, max_len, dk_dim) = dst_k.dims3()?;
+        let (dv_heads, dv_len, dv_dim) = dst_v.dims3()?;
+        if v_heads != n_heads
+            || v_rows != rows
+            || v_dim != head_dim
+            || dk_heads != n_heads
+            || dk_dim != head_dim
+            || dv_heads != n_heads
+            || dv_dim != head_dim
+            || dv_len != max_len
+        {
+            bail!(
+                "kv_cache_append_rows_batch: shape mismatch: k {:?}, v {:?}, dst_k {:?}, dst_v {:?}",
+                self.dims(),
+                v.dims(),
+                dst_k.dims(),
+                dst_v.dims()
+            );
+        }
+        if row
+            .checked_add(rows)
+            .map(|end| end > max_len)
+            .unwrap_or(true)
+        {
+            bail!(
+                "kv_cache_append_rows_batch: rows [{row}, {}) out of range for cache length {max_len}",
+                row.saturating_add(rows)
+            );
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        if dst_k.dtype() == DType::F16
+            && dst_v.dtype() == DType::F16
+            && self.dtype() == DType::F32
+            && v.dtype() == DType::F32
+        {
+            let sk = self.contiguous()?;
+            let sv = v.contiguous()?;
+            let (ks, kl) = sk.storage_and_layout();
+            let (vs, vl) = sv.storage_and_layout();
+            let (dks, dkl) = dst_k.storage_and_layout();
+            let (dvs, dvl) = dst_v.storage_and_layout();
+            if let (
+                Storage::Vulkan(kx),
+                Storage::Vulkan(vx),
+                Storage::Vulkan(kdx),
+                Storage::Vulkan(vdx),
+            ) = (&*ks, &*vs, &*dks, &*dvs)
+            {
+                return kx.kv_rows_append(kl, vx, vl, kdx, dkl, vdx, dvl, row);
+            }
+        }
+        let dst_k_dtype = dst_k.dtype();
+        let dst_v_dtype = dst_v.dtype();
+        let sk = self.contiguous()?;
+        let sv = v.contiguous()?;
+        let sk = if sk.dtype() == dst_k_dtype {
+            sk
+        } else {
+            sk.to_dtype(dst_k_dtype)?
+        };
+        let sv = if sv.dtype() == dst_v_dtype {
+            sv
+        } else {
+            sv.to_dtype(dst_v_dtype)?
+        };
+        dst_k.slice_set(&sk.contiguous()?, 1, row)?;
+        dst_v.slice_set(&sv.contiguous()?, 1, row)?;
         Ok(())
     }
 

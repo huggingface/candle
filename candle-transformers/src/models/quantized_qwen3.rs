@@ -815,7 +815,7 @@ impl ModelWeights {
         })
     }
 
-    pub fn forward(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
+    fn forward_hidden(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
         let _enter = self.span.enter();
         let (_b, l) = input.dims2()?;
         let mut residual = self.embed_tokens.forward(input)?;
@@ -857,10 +857,29 @@ impl ModelWeights {
             }
             None => self.norm.forward(&residual)?,
         };
+        Ok(h)
+    }
+
+    pub fn forward(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
+        let (_b, l) = input.dims2()?;
+        let h = self.forward_hidden(input, offset)?;
         let _enter = self.span_output.enter();
         let last_hidden = h.narrow(1, l - 1, 1)?;
-
         self.lm_head.forward(&last_hidden)?.squeeze(1)
+    }
+
+    /// Greedy decode forward: returns the argmax token id as a scalar u32
+    /// tensor using the fused Vulkan lm_head + argmax path when available
+    /// (falls back to logits + argmax on other backends/dtypes).
+    pub fn forward_greedy(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
+        let (_b, l) = input.dims2()?;
+        let h = self.forward_hidden(input, offset)?;
+        let _enter = self.span_output.enter();
+        let last_hidden = h.narrow(1, l - 1, 1)?;
+        self.lm_head
+            .forward_argmax(&last_hidden)?
+            .squeeze(0)?
+            .squeeze(0)
     }
 
     pub fn clear_kv_cache(&mut self) {

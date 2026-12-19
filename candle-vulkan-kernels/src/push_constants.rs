@@ -560,3 +560,28 @@ pub struct FusedMoeGemmParams {
     /// Byte size of one expert (n, k) quantized slice.
     pub weight_expert_bytes: u64,
 }
+
+/// `argmax_reduce` shader: `layout(push_constant) uint64_t g_Params.n;`
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct ArgmaxReduceParams {
+    /// Number of per-workgroup argmax partials.
+    pub n: u64,
+}
+
+/// `kv_rows_copy` shader: `Params { uint64_t heads; uint64_t rows;
+/// uint64_t head_dim; uint64_t dst_row; uint64_t dst_stride; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct KvRowsCopyParams {
+    /// Number of KV heads.
+    pub heads: u64,
+    /// Number of rows appended per head.
+    pub rows: u64,
+    /// Head dimension.
+    pub head_dim: u64,
+    /// First destination cache row written.
+    pub dst_row: u64,
+    /// Element stride between consecutive cache heads.
+    pub dst_stride: u64,
+}

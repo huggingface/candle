@@ -277,3 +277,129 @@ fn prealloc_kv_cache_dtype_conversion() -> Result<()> {
     assert_tensor_close(&v_view.to_dtype(DType::F32)?, &expected_v)?;
     Ok(())
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn prealloc_kv_cache_vulkan_f16_append() -> Result<()> {
+    let gpu_id = std::env::var("CANDLE_VULKAN_TEST_GPU")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let Ok(dev) = Device::new_vulkan(gpu_id) else {
+        return Ok(());
+    };
+    let cpu = Device::Cpu;
+    let (heads, max_len, dim) = (2usize, 6usize, 8usize);
+    let mut cache =
+        candle_nn::kv_cache::PreallocKvCache::new(1, heads, max_len, dim, DType::F16, &dev)?;
+    let rows = 3usize;
+    let k_vals: Vec<f32> = (0..heads * rows * dim)
+        .map(|i| ((i * 5) % 23) as f32 / 8.0 - 1.0)
+        .collect();
+    let v_vals: Vec<f32> = (0..heads * rows * dim)
+        .map(|i| -(((i * 7) % 19) as f32 / 9.0 - 1.0))
+        .collect();
+    let k = Tensor::from_vec(k_vals.clone(), (1, heads, rows, dim), &dev)?;
+    let v = Tensor::from_vec(v_vals.clone(), (1, heads, rows, dim), &dev)?;
+    let (kv_k, kv_v) = cache.append(&k, &v)?;
+    assert_eq!(kv_k.dims(), &[1, heads, rows, dim]);
+    assert_eq!(kv_v.dtype(), DType::F16);
+    assert_eq!(kv_k.dtype(), DType::F16);
+    let check_cache = |cache: &candle_nn::kv_cache::PreallocKvCache,
+                       k_src: &[f32],
+                       v_src: &[f32],
+                       start: usize,
+                       nrows: usize|
+     -> Result<()> {
+        let got_k = cache
+            .k_tensor()
+            .to_device(&cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let got_v = cache
+            .v_tensor()
+            .to_device(&cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for h in 0..heads {
+            for r in 0..max_len {
+                for c in 0..dim {
+                    let (exp_k, exp_v) = if r >= start && r < start + nrows {
+                        let idx = (h * nrows + (r - start)) * dim + c;
+                        (
+                            half::f16::from_f32(k_src[idx]).to_f32(),
+                            half::f16::from_f32(v_src[idx]).to_f32(),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let out_idx = (h * max_len + r) * dim + c;
+                    assert!(
+                        (got_k[out_idx] - exp_k).abs() <= 1e-6,
+                        "k h={h} r={r} c={c}: got {} expected {exp_k}",
+                        got_k[out_idx]
+                    );
+                    assert!(
+                        (got_v[out_idx] - exp_v).abs() <= 1e-6,
+                        "v h={h} r={r} c={c}: got {} expected {exp_v}",
+                        got_v[out_idx]
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+    check_cache(&cache, &k_vals, &v_vals, 0, rows)?;
+    // Single-row decode appends hit the fused row-copy kernel.
+    for row in rows..max_len {
+        let k1_vals: Vec<f32> = (0..heads * dim)
+            .map(|i| ((row * 100 + i * 3) % 37) as f32 / 10.0 - 1.5)
+            .collect();
+        let v1_vals: Vec<f32> = (0..heads * dim)
+            .map(|i| -(((row * 50 + i) % 29) as f32 / 7.0 - 2.0))
+            .collect();
+        let k1 = Tensor::from_vec(k1_vals.clone(), (1, heads, 1, dim), &dev)?;
+        let v1 = Tensor::from_vec(v1_vals.clone(), (1, heads, 1, dim), &dev)?;
+        let (kv_k1, kv_v1) = cache.append(&k1, &v1)?;
+        assert_eq!(kv_k1.dims(), &[1, heads, row + 1, dim]);
+        assert_eq!(kv_v1.dims(), &[1, heads, row + 1, dim]);
+        let got_k = kv_k1
+            .to_device(&cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for h in 0..heads {
+            for c in 0..dim {
+                let exp = half::f16::from_f32(k1_vals[h * dim + c]).to_f32();
+                let idx = (h * (row + 1) + row) * dim + c;
+                assert!(
+                    (got_k[idx] - exp).abs() <= 1e-6,
+                    "decode k h={h} row={row} c={c}: got {} expected {exp}",
+                    got_k[idx]
+                );
+            }
+        }
+        let got_v = kv_v1
+            .to_device(&cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for h in 0..heads {
+            for c in 0..dim {
+                let exp = half::f16::from_f32(v1_vals[h * dim + c]).to_f32();
+                let idx = (h * (row + 1) + row) * dim + c;
+                assert!(
+                    (got_v[idx] - exp).abs() <= 1e-6,
+                    "decode v h={h} row={row} c={c}: got {} expected {exp}",
+                    got_v[idx]
+                );
+            }
+        }
+    }
+    // Filled to max_len: one more row must error.
+    let extra = Tensor::zeros((1, heads, 1, dim), DType::F32, &dev)?;
+    assert!(cache.append(&extra, &extra).is_err());
+    Ok(())
+}

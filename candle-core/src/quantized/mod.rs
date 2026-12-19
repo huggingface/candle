@@ -1341,6 +1341,65 @@ impl QMatMul {
         gate.mul(&up)
     }
 
+    /// Fused projection + greedy argmax for a quantized weight: computes
+    /// `argmax(xs @ W^T, dim = -1)` with the same leading shape as
+    /// `logits.argmax(D::Minus1)`, avoiding the full vocabulary logits
+    /// buffer on Vulkan single-row inputs.
+    ///
+    /// On Vulkan, single-row contiguous f32 `xs` with the supported decode
+    /// quant dtypes use the fused quantized GEMM + argmax path (one
+    /// 32-column partial per workgroup, then a small reduction). Every other
+    /// case (other backends/dtypes/shapes, non-quantized weights, quant
+    /// formats without a fused kernel) falls back to `forward(xs)` followed
+    /// by `argmax(D::Minus1)`.
+    pub fn forward_argmax(&self, xs: &Tensor) -> Result<Tensor> {
+        let dims = xs.dims().to_vec();
+        if dims.len() < 2 {
+            crate::bail!(
+                "forward_argmax: input must have rank >= 2, got {:?}",
+                xs.shape()
+            );
+        }
+        let k = *dims.last().unwrap();
+        let m_total: usize = dims[..dims.len() - 1].iter().product();
+        if let Self::QTensor(t) = self {
+            let (n, wk) = t.shape.dims2()?;
+            if wk != k {
+                crate::bail!(
+                    "forward_argmax: weight {:?} incompatible with input {:?}",
+                    t.shape,
+                    xs.shape()
+                );
+            }
+            if n > 0
+                && xs.device().is_vulkan()
+                && xs.dtype() == DType::F32
+                && m_total == 1
+                && xs.is_contiguous()
+            {
+                if let QStorage::Vulkan(qv) = &t.storage {
+                    let (xs_storage, xs_layout) = xs.storage_and_layout();
+                    if let Storage::Vulkan(lhs) = &*xs_storage {
+                        let lhs_offset = xs_layout.start_offset();
+                        if let Some(out) = qv.fused_argmax_gemm(lhs, lhs_offset, n, k)? {
+                            let mut out_dims = dims;
+                            out_dims.pop();
+                            let out_shape: Shape = out_dims.into();
+                            return Ok(crate::tensor::from_storage(
+                                Storage::Vulkan(out),
+                                out_shape,
+                                crate::op::BackpropOp::none(),
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let logits = crate::Module::forward(self, xs)?;
+        logits.argmax(D::Minus1)
+    }
+
     pub fn forward_via_f16(&self, xs: &Tensor) -> Result<Tensor> {
         let w = self.dequantize_f16()?;
         let in_dtype = xs.dtype();

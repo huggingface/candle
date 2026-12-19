@@ -619,6 +619,26 @@ const GEMM_Q6K_COOPMAT_SPV: &[u8] =
 const GEMM_FP8_COOPMAT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_fp8_coopmat.spv"));
 const FUSED_Q40_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4_0_gemm.spv"));
+const FUSEDQ40GEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4_0_gemm_argmax.spv"));
+const FUSEDQ4KGEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4k_gemm_argmax.spv"));
+const FUSEDQ50GEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5_0_gemm_argmax.spv"));
+const FUSEDQ51GEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5_1_gemm_argmax.spv"));
+const FUSEDQ6KGEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q6k_gemm_argmax.spv"));
+const FUSEDQ80GEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_0_gemm_argmax.spv"));
+const FUSEDQ81GEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_1_gemm_argmax.spv"));
+const FUSEDQ5KGEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q5k_gemm_argmax.spv"));
+const FUSEDQ8KGEMMARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8k_gemm_argmax.spv"));
+const FUSEDQ80GEMMDP4AARGMAX_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fused_q8_0_gemm_dp4a_argmax.spv"));
 const FUSED_Q4K_GEMM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4k_gemm.spv"));
 const FUSED_Q40_GEMM_M_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/fused_q4_0_gemm_m.spv"));
@@ -686,7 +706,11 @@ const POST_RMS_NORM_ADD_SPV: &[u8] =
 const DECODE_ATTENTION_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/decode_attention.spv"));
 const KV_ROW_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_row_copy.spv"));
+const KV_ROWS_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_rows_copy.spv"));
+const ARGMAX_REDUCE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/argmax_reduce.spv"));
 const QK_NORM_ROPE_KV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv.spv"));
+const QK_NORM_ROPE_KV_F32_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv_f32.spv"));
 const LAYER_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm.spv"));
 const SIGMOID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sigmoid.spv"));
 const SOFTMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax.spv"));
@@ -906,6 +930,16 @@ pub enum Source {
     FusedQ8kGemmM,
     FusedQ6kGemm,
     FusedQ6kGemmM,
+    FusedQ40GemmArgmax,
+    FusedQ4kGemmArgmax,
+    FusedQ50GemmArgmax,
+    FusedQ51GemmArgmax,
+    FusedQ6kGemmArgmax,
+    FusedQ80GemmArgmax,
+    FusedQ81GemmArgmax,
+    FusedQ5kGemmArgmax,
+    FusedQ8kGemmArgmax,
+    FusedQ80GemmDp4aArgmax,
     FusedQ2kMoeGemm,
     FusedQ3kMoeGemm,
     FusedQ4kMoeGemm,
@@ -943,7 +977,10 @@ pub enum Source {
     AddRmsNorm,
     PostRmsNormAdd,
     KvRowCopy,
+    KvRowsCopy,
+    ArgmaxReduce,
     QkNormRopeKv,
+    QkNormRopeKvF32,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1417,9 +1454,19 @@ impl Source {
             | KernelName::FusedQ81GemmGateUpF32
             | KernelName::FusedQ5kGemmGateUpF32
             | KernelName::FusedQ6kGemmGateUpF32
-            | KernelName::FusedQ8kGemmGateUpF32 => 24,
-            KernelName::FusedQ80GemmDp4aF32 => 24,
-            KernelName::QkNormRopeKv => 48,
+            | KernelName::FusedQ8kGemmGateUpF32
+            | KernelName::FusedQ40GemmArgmaxF32
+            | KernelName::FusedQ4kGemmArgmaxF32
+            | KernelName::FusedQ50GemmArgmaxF32
+            | KernelName::FusedQ51GemmArgmaxF32
+            | KernelName::FusedQ80GemmArgmaxF32
+            | KernelName::FusedQ81GemmArgmaxF32
+            | KernelName::FusedQ5kGemmArgmaxF32
+            | KernelName::FusedQ6kGemmArgmaxF32
+            | KernelName::FusedQ8kGemmArgmaxF32 => 24,
+            KernelName::FusedQ80GemmDp4aF32 | KernelName::FusedQ80GemmDp4aArgmaxF32 => 24,
+            KernelName::ArgmaxReducePairs => 8,
+            KernelName::QkNormRopeKv | KernelName::QkNormRopeKvF32 => 48,
             KernelName::FusedQ2kMoeGemmF32
             | KernelName::FusedQ3kMoeGemmF32
             | KernelName::FusedQ4kMoeGemmF32
@@ -1443,6 +1490,8 @@ impl Source {
             KernelName::Dp4aProbe => 0,
             // `kv_row_copy`: 4 x `uint64_t`.
             KernelName::KvRowCopy => 32,
+            // `kv_rows_copy`: 5 x `uint64_t`.
+            KernelName::KvRowsCopy => 40,
             // `decode_attention` (both passes): `uint64_t num_heads;
             // uint64_t num_kv_heads; uint64_t head_dim; uint64_t kv_len;
             // uint64_t kv_stride; float scale;` (48 bytes).
@@ -1701,6 +1750,16 @@ impl Source {
             Self::FusedQ8kGemmM => FUSED_Q8K_GEMM_M_SPV,
             Self::FusedQ6kGemm => FUSED_Q6K_GEMM_SPV,
             Self::FusedQ6kGemmM => FUSED_Q6K_GEMM_M_SPV,
+            Self::FusedQ40GemmArgmax => FUSEDQ40GEMMARGMAX_SPV,
+            Self::FusedQ4kGemmArgmax => FUSEDQ4KGEMMARGMAX_SPV,
+            Self::FusedQ50GemmArgmax => FUSEDQ50GEMMARGMAX_SPV,
+            Self::FusedQ51GemmArgmax => FUSEDQ51GEMMARGMAX_SPV,
+            Self::FusedQ6kGemmArgmax => FUSEDQ6KGEMMARGMAX_SPV,
+            Self::FusedQ80GemmArgmax => FUSEDQ80GEMMARGMAX_SPV,
+            Self::FusedQ81GemmArgmax => FUSEDQ81GEMMARGMAX_SPV,
+            Self::FusedQ5kGemmArgmax => FUSEDQ5KGEMMARGMAX_SPV,
+            Self::FusedQ8kGemmArgmax => FUSEDQ8KGEMMARGMAX_SPV,
+            Self::FusedQ80GemmDp4aArgmax => FUSEDQ80GEMMDP4AARGMAX_SPV,
             Self::FusedQ2kMoeGemm => FUSED_Q2K_MOE_GEMM_SPV,
             Self::FusedQ3kMoeGemm => FUSED_Q3K_MOE_GEMM_SPV,
             Self::FusedQ4kMoeGemm => FUSED_Q4K_MOE_GEMM_SPV,
@@ -1738,7 +1797,10 @@ impl Source {
             Self::AddRmsNorm => ADD_RMS_NORM_SPV,
             Self::PostRmsNormAdd => POST_RMS_NORM_ADD_SPV,
             Self::KvRowCopy => KV_ROW_COPY_SPV,
+            Self::KvRowsCopy => KV_ROWS_COPY_SPV,
+            Self::ArgmaxReduce => ARGMAX_REDUCE_SPV,
             Self::QkNormRopeKv => QK_NORM_ROPE_KV_SPV,
+            Self::QkNormRopeKvF32 => QK_NORM_ROPE_KV_F32_SPV,
             Self::LayerNorm => LAYER_NORM_SPV,
             Self::Sigmoid => SIGMOID_SPV,
             Self::Softmax => SOFTMAX_SPV,
@@ -2037,6 +2099,16 @@ impl AsRef<str> for Source {
             Self::FusedQ8kGemmM => "fused_q8k_gemm_m",
             Self::FusedQ6kGemm => "fused_q6k_gemm",
             Self::FusedQ6kGemmM => "fused_q6k_gemm_m",
+            Self::FusedQ40GemmArgmax => "fused_q4_0_gemm_argmax",
+            Self::FusedQ4kGemmArgmax => "fused_q4k_gemm_argmax",
+            Self::FusedQ50GemmArgmax => "fused_q5_0_gemm_argmax",
+            Self::FusedQ51GemmArgmax => "fused_q5_1_gemm_argmax",
+            Self::FusedQ6kGemmArgmax => "fused_q6k_gemm_argmax",
+            Self::FusedQ80GemmArgmax => "fused_q8_0_gemm_argmax",
+            Self::FusedQ81GemmArgmax => "fused_q8_1_gemm_argmax",
+            Self::FusedQ5kGemmArgmax => "fused_q5k_gemm_argmax",
+            Self::FusedQ8kGemmArgmax => "fused_q8k_gemm_argmax",
+            Self::FusedQ80GemmDp4aArgmax => "fused_q8_0_gemm_dp4a_argmax",
             Self::FusedQ2kMoeGemm => "fused_q2k_moe_gemm",
             Self::FusedQ3kMoeGemm => "fused_q3k_moe_gemm",
             Self::FusedQ4kMoeGemm => "fused_q4k_moe_gemm",
@@ -2074,7 +2146,10 @@ impl AsRef<str> for Source {
             Self::AddRmsNorm => "add_rms_norm",
             Self::PostRmsNormAdd => "post_rms_norm_add",
             Self::KvRowCopy => "kv_row_copy",
+            Self::KvRowsCopy => "kv_rows_copy",
+            Self::ArgmaxReduce => "argmax_reduce",
             Self::QkNormRopeKv => "qk_norm_rope_kv",
+            Self::QkNormRopeKvF32 => "qk_norm_rope_kv_f32",
             Self::LayerNorm => "layer_norm",
             Self::Sigmoid => "sigmoid",
             Self::Softmax => "softmax",

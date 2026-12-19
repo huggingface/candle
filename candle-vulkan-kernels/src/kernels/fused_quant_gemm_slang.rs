@@ -75,3 +75,45 @@ pub fn call_fused_quant_gemm_slang(
     cbb.dispatch([1, (n.div_ceil(cols_per_group)) as u32, z as u32]);
     Ok(())
 }
+
+/// Records a fused dequant+GEMM + greedy-argmax partial dispatch onto `cbb`
+/// for a single-row lhs: the same per-column dot product as
+/// [`call_fused_quant_gemm_slang`], but each 32-thread workgroup reduces its
+/// 32 columns to one `(partial_val, partial_idx)` entry instead of writing
+/// the full logits vector. `partial_val`/`partial_idx` must hold
+/// `n.div_ceil(32)` elements; `argmax_reduce_slang` reduces them to the
+/// winning index.
+#[allow(clippy::too_many_arguments)]
+pub fn call_fused_quant_gemm_argmax_slang(
+    cbb: &mut CommandRecorder<'_>,
+    kernels: &AshKernels,
+    source: Source,
+    name: KernelName,
+    lhs: &BufferView<f32>,
+    w: &BufferView<u8>,
+    partial_val: &BufferView<f32>,
+    partial_idx: &BufferView<u32>,
+    params: &FusedQuantGemmParams,
+    n: usize,
+) -> Result<(), VulkanKernelError> {
+    let entry = kernels.load_entry(source, name)?;
+    let info_lhs = buf_info(lhs);
+    let info_w = buf_info(w);
+    let info_val = buf_info(partial_val);
+    let info_idx = buf_info(partial_idx);
+    // Bindings 0..4: lhs, unused g_Out placeholder (weight buffer is a valid
+    // storage buffer), weight, partial values, partial indices.
+    let writes = [
+        (0, info_lhs),
+        (1, info_w),
+        (2, info_w),
+        (3, info_val),
+        (4, info_idx),
+    ];
+    let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
+    cbb.bind_pipeline_compute(&entry);
+    cbb.bind_descriptor_sets(entry.layout, set);
+    cbb.push_constants(entry.layout, params);
+    cbb.dispatch([1, n.div_ceil(32) as u32, 1]);
+    Ok(())
+}
