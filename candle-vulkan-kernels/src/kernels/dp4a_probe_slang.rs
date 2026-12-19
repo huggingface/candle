@@ -25,7 +25,7 @@ pub fn call_dp4a_probe_slang(
     let out_info = buf_info(out);
     let writes = [(0, a_info), (1, b_info), (2, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     // No push constants; the shader hardcodes one 256-thread workgroup.
     cbb.dispatch([1, 1, 1]);

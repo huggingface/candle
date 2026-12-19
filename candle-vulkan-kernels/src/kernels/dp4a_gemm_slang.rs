@@ -29,7 +29,7 @@ pub fn call_fused_q8_0_gemm_dp4a(
     let i3 = buf_info(out);
     let writes = [(0, i0), (1, i1), (2, i2), (3, i3)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([1, n.div_ceil(32) as u32, 1]);

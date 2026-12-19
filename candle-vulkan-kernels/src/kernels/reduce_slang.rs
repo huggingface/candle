@@ -30,11 +30,11 @@ pub fn call_reduce_slang<T>(
     // has no u32 output; argmin/argmax has no float output) is bound to the
     // input buffer so no descriptor is left null. The unused global is
     // eliminated by Slang DCE and never dereferenced.
-    let mut writes = vec![(0, in_info.clone())];
-    writes.push((1, out_f_info.as_ref().unwrap_or(&in_info).clone()));
-    writes.push((2, out_i_info.as_ref().unwrap_or(&in_info).clone()));
+    let mut writes = vec![(0, in_info)];
+    writes.push((1, *out_f_info.as_ref().unwrap_or(&in_info)));
+    writes.push((2, *out_i_info.as_ref().unwrap_or(&in_info)));
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([rows as u32, 1, 1]);

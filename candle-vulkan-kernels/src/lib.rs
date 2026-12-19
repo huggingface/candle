@@ -39,7 +39,8 @@ pub use push_constants::{
     ZeroFillParams,
 };
 pub use runtime::{
-    buffer_usage, BufferView, CommandPoolRing, CommandRecorder, DescriptorPoolRing, FenceRing,
-    GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
+    buffer_usage, BufferView, CommandPoolRing, CommandRecorder, DescriptorCacheStats,
+    DescriptorPoolRing, FenceRing, GpuAllocator, GpuBuffer, RecordStats, VulkanContext,
+    VulkanContextOptions,
 };
 pub use source::Source;

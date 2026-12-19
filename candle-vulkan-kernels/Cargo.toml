@@ -16,7 +16,7 @@ vulkan-debug = []
 
 [dependencies]
 thiserror = "2"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }
 half = "2.5.0"
 ash = { workspace = true }
 gpu-allocator = { workspace = true }
@@ -25,3 +25,10 @@ tracing = "0.1"
 
 [build-dependencies]
 shader-slang-dev = { version = "1", features = ["vendored"] }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "record_overhead"
+harness = false

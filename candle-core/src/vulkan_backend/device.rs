@@ -10,6 +10,8 @@ use candle_vulkan_kernels::{
     buffer_usage, AshKernels, BufferView, CommandPoolRing, DescriptorPoolRing, FenceRing,
     GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
 };
+#[cfg(feature = "vulkan-debug")]
+use candle_vulkan_kernels::{DescriptorCacheStats, RecordStats};
 use gpu_allocator::MemoryLocation;
 use half::f16;
 
@@ -87,6 +89,11 @@ struct DeviceInner {
     id_ring: Mutex<Option<Arc<GpuBuffer>>>,
     id_ring_next: AtomicUsize,
     batch_ns_per_encode: AtomicU64,
+    max_batch_ops: usize,
+    #[cfg(feature = "vulkan-debug")]
+    profile_batches_total: AtomicU64,
+    #[cfg(feature = "vulkan-debug")]
+    profile_batches_since_token: AtomicU64,
     atomic_f32: bool,
     atomic_f64: bool,
     atomic_f16: bool,
@@ -124,6 +131,15 @@ type Encode = Box<
         + Send,
 >;
 
+#[cfg(feature = "vulkan-debug")]
+struct BatchProfile {
+    stats: RecordStats,
+    descriptor: DescriptorCacheStats,
+    encode: std::time::Duration,
+    submit: std::time::Duration,
+    batches_total: u64,
+}
+
 /// A submitted batch and the fence slot that signals its completion.
 pub struct SubmittedBatch {
     pub slot: usize,
@@ -132,6 +148,21 @@ pub struct SubmittedBatch {
     retained: Mutex<Vec<Arc<GpuBuffer>>>,
     keepalive_f32: Mutex<Vec<BufferView<f32>>>,
     keepalive_u32: Mutex<Vec<BufferView<u32>>>,
+    #[cfg(feature = "vulkan-debug")]
+    profile: Option<BatchProfile>,
+}
+
+#[cfg(feature = "vulkan-debug")]
+fn descriptor_delta(
+    after: DescriptorCacheStats,
+    before: DescriptorCacheStats,
+) -> DescriptorCacheStats {
+    DescriptorCacheStats {
+        hits: after.hits.saturating_sub(before.hits),
+        misses: after.misses.saturating_sub(before.misses),
+        sets_allocated: after.sets_allocated.saturating_sub(before.sets_allocated),
+        pool_resets: after.pool_resets.saturating_sub(before.pool_resets),
+    }
 }
 
 /// A sampled token id that the GPU is copying (or has copied) into the
@@ -149,18 +180,38 @@ impl PipedId {
 }
 
 const FENCE_RING_SIZE: usize = 128;
-const BATCH_TIME_LIMIT_NS: u64 = 500_000_000;
+/// Conservative wall-clock budget per batch. The estimate below can lag a
+/// sudden workload change (for example model-load copies followed by heavy
+/// prompt-prefill GEMMs), and a too-large batch can hit the RADV/amdgpu
+/// watchdog (~2 s on integrated GPUs); 250 ms keeps ample margin while
+/// still fitting a full decode forward on faster GPUs.
+const BATCH_TIME_LIMIT_NS: u64 = 250_000_000;
 const BATCH_EMA_INIT_NS: u64 = 2_000_000_000;
-const MAX_BATCH_OPS: usize = 256;
+/// Decode closures per batch. The previous hard cap of 256 split a single
+/// decode forward (e.g. ~720 closures for a 4B model) across several
+/// command buffers and stalled mid-token; 1024 keeps a full decode forward in
+/// one command buffer while the time cap and the override below retain a
+/// conservative fallback.
+const DEFAULT_MAX_BATCH_OPS: usize = 1024;
+const MIN_BATCH_OPS: usize = 64;
+const MAX_BATCH_OPS_LIMIT: usize = 4096;
 const MAX_DISPATCHES_PER_ENCODE: u32 = 5;
 const MAX_STORAGE_BUFFERS_PER_DISPATCH: u32 = 5;
 const ID_RING_SLOTS: usize = 4;
 const ID_RING_SLOT_BYTES: u64 = 64;
 
 pub(crate) const POOL_MIN_BYTES: usize = 4096;
-const POOL_MAX_PER_SIZE: usize = MAX_BATCH_OPS;
+const POOL_MAX_PER_SIZE: usize = 256;
 const POOL_MAX_ENTRIES: usize = 512;
 const POOL_MAX_BYTES: usize = 2048 * 1024 * 1024;
+
+fn max_batch_ops_from_env() -> usize {
+    std::env::var("CANDLE_VULKAN_MAX_BATCH_OPS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(MIN_BATCH_OPS, MAX_BATCH_OPS_LIMIT))
+        .unwrap_or(DEFAULT_MAX_BATCH_OPS)
+}
 
 impl std::fmt::Debug for VulkanDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,6 +223,7 @@ impl VulkanDevice {
     pub fn new(gpu_id: usize) -> Result<Self> {
         let validation =
             cfg!(feature = "vulkan-debug") || std::env::var_os("VK_LAYER_PRINTF_ENABLE").is_some();
+        let max_batch_ops = max_batch_ops_from_env();
         let context = VulkanContext::new(VulkanContextOptions { gpu_id, validation })
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let allocator =
@@ -180,8 +232,8 @@ impl VulkanDevice {
             DescriptorPoolRing::new(
                 &context.device,
                 FENCE_RING_SIZE,
-                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE * 2,
-                MAX_BATCH_OPS as u32
+                max_batch_ops as u32 * MAX_DISPATCHES_PER_ENCODE * 2,
+                max_batch_ops as u32
                     * MAX_DISPATCHES_PER_ENCODE
                     * MAX_STORAGE_BUFFERS_PER_DISPATCH
                     * 2,
@@ -232,6 +284,11 @@ impl VulkanDevice {
                 id_ring: Mutex::new(None),
                 id_ring_next: AtomicUsize::new(0),
                 batch_ns_per_encode: AtomicU64::new(BATCH_EMA_INIT_NS),
+                max_batch_ops,
+                #[cfg(feature = "vulkan-debug")]
+                profile_batches_total: AtomicU64::new(0),
+                #[cfg(feature = "vulkan-debug")]
+                profile_batches_since_token: AtomicU64::new(0),
                 atomic_f32: caps.atomic_f32,
                 atomic_f64: caps.atomic_f64,
                 atomic_f16: caps.atomic_f16,
@@ -438,6 +495,13 @@ impl VulkanDevice {
         &self.inner.readback_lock
     }
 
+    pub(crate) fn reset_profile_token_batches(&self) {
+        #[cfg(feature = "vulkan-debug")]
+        self.inner
+            .profile_batches_since_token
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn pool_take(&self, dtype: DType, bytes: usize) -> Option<BufferView<u8>> {
         let mut free = self.inner.pool_free.lock().ok()?;
         let by_size = free.map.get_mut(&dtype)?;
@@ -567,7 +631,7 @@ impl VulkanDevice {
                     .batch_ns_per_encode
                     .load(std::sync::atomic::Ordering::Relaxed),
             );
-            n >= MAX_BATCH_OPS as u64 || est_ns > BATCH_TIME_LIMIT_NS
+            n >= self.inner.max_batch_ops as u64 || est_ns > BATCH_TIME_LIMIT_NS
         };
         if reached_cap {
             self.synchronize()?;
@@ -588,7 +652,7 @@ impl VulkanDevice {
             .pending
             .lock()
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
-        let encodes = std::mem::take(&mut *pending);
+        let mut encodes = std::mem::take(&mut *pending);
         drop(pending);
         if encodes.is_empty() {
             return Ok(None);
@@ -601,8 +665,6 @@ impl VulkanDevice {
             armed: true,
         };
         let n_encodes = encodes.len();
-        #[cfg(feature = "vulkan-debug")]
-        let t0 = Instant::now();
         let slot = self
             .inner
             .fence_next
@@ -630,18 +692,47 @@ impl VulkanDevice {
             .descriptor_pool
             .prepare(
                 slot,
-                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE,
-                MAX_BATCH_OPS as u32 * MAX_DISPATCHES_PER_ENCODE * MAX_STORAGE_BUFFERS_PER_DISPATCH,
+                self.inner.max_batch_ops as u32 * MAX_DISPATCHES_PER_ENCODE,
+                self.inner.max_batch_ops as u32
+                    * MAX_DISPATCHES_PER_ENCODE
+                    * MAX_STORAGE_BUFFERS_PER_DISPATCH,
             )
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        #[cfg(feature = "vulkan-debug")]
+        let t_record = Instant::now();
+        #[cfg(feature = "vulkan-debug")]
+        let desc_before = self.inner.descriptor_pool.slot_stats(slot).ok();
         let mut recorder = self
             .inner
             .command_pool
             .begin(slot)
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
-        for encode in encodes {
+        recorder
+            .reserve_retained(n_encodes.saturating_mul(MAX_STORAGE_BUFFERS_PER_DISPATCH as usize));
+        for encode in encodes.drain(..) {
             encode(&mut recorder).map_err(|e| Error::Vulkan(e.into()))?;
         }
+        {
+            let mut pending = self
+                .inner
+                .pending
+                .lock()
+                .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+            if pending.is_empty() {
+                *pending = encodes;
+            }
+        }
+        #[cfg(feature = "vulkan-debug")]
+        let record_stats = recorder.stats();
+        #[cfg(feature = "vulkan-debug")]
+        let desc_after = self.inner.descriptor_pool.slot_stats(slot).ok();
+        #[cfg(feature = "vulkan-debug")]
+        let descriptor_stats = match (desc_before, desc_after) {
+            (Some(before), Some(after)) => descriptor_delta(after, before),
+            _ => DescriptorCacheStats::default(),
+        };
+        #[cfg(feature = "vulkan-debug")]
+        let encode_elapsed = t_record.elapsed();
         let retained = recorder.take_retained();
         let keepalive_f32 = std::mem::take(
             &mut *self
@@ -682,6 +773,8 @@ impl VulkanDevice {
             .fences
             .fence(slot)
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        #[cfg(feature = "vulkan-debug")]
+        let t_submit = Instant::now();
         if let Err(e) = recorder.submit(queue, fence) {
             if let Ok(mut states) = self.inner.fence_state.lock() {
                 if let Some(state) = states.get_mut(slot) {
@@ -691,13 +784,23 @@ impl VulkanDevice {
             return Err(Error::Vulkan(e.to_string().into()));
         }
         #[cfg(feature = "vulkan-debug")]
-        {
-            tracing::debug!(
-                "vulkan profile: {} encodes, encode+build {:?}",
-                n_encodes,
-                t0.elapsed()
-            );
-        }
+        let batch_profile = {
+            let batches_total = self
+                .inner
+                .profile_batches_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            self.inner
+                .profile_batches_since_token
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(BatchProfile {
+                stats: record_stats,
+                descriptor: descriptor_stats,
+                encode: encode_elapsed,
+                submit: t_submit.elapsed(),
+                batches_total,
+            })
+        };
         in_flight_guard.armed = false;
 
         Ok(Some(SubmittedBatch {
@@ -707,6 +810,8 @@ impl VulkanDevice {
             retained: Mutex::new(retained),
             keepalive_f32: Mutex::new(keepalive_f32),
             keepalive_u32: Mutex::new(keepalive_u32),
+            #[cfg(feature = "vulkan-debug")]
+            profile: batch_profile,
         }))
     }
 
@@ -721,6 +826,8 @@ impl VulkanDevice {
         if !signaled {
             return Err(Error::Vulkan("timed out waiting for Vulkan batch".into()));
         }
+        #[cfg(feature = "vulkan-debug")]
+        let fence_wait = t_wait.elapsed();
         if batch.n_encodes > 0 {
             let submit_elapsed_ns = self
                 .inner
@@ -739,10 +846,14 @@ impl VulkanDevice {
                 .inner
                 .batch_ns_per_encode
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let new = if measured_ns < old {
+            // Rise immediately when work gets heavier (protecting against a
+            // slow prefill batch after light load-time copies), and decay
+            // gradually when it gets lighter so the estimate stays
+            // conservative across bursts.
+            let new = if measured_ns > old {
                 measured_ns
             } else {
-                (old.saturating_mul(3) + measured_ns) / 4
+                old.saturating_add(measured_ns) / 2
             };
             self.inner
                 .batch_ns_per_encode
@@ -803,8 +914,29 @@ impl VulkanDevice {
             }
         }
         #[cfg(feature = "vulkan-debug")]
-        {
-            tracing::debug!("vulkan profile: submit+wait {:?}", t_wait.elapsed());
+        if let Some(profile) = &batch.profile {
+            tracing::debug!(
+                "vulkan profile: batch={} slot={} encodes={} dispatches={} pipeline_binds={} pipeline_bind_skips={} descriptor_binds={} descriptor_bind_skips={} push_constants={} push_constant_skips={} barriers={} retained_buffers={} dscache_hits={} dscache_misses={} dscache_allocated={} dscache_resets={} encode={:?} submit={:?} fence_wait={:?}",
+                profile.batches_total,
+                batch.slot,
+                batch.n_encodes,
+                profile.stats.dispatches,
+                profile.stats.pipeline_binds,
+                profile.stats.pipeline_bind_skips,
+                profile.stats.descriptor_binds,
+                profile.stats.descriptor_bind_skips,
+                profile.stats.push_constants,
+                profile.stats.push_constant_skips,
+                profile.stats.barriers,
+                profile.stats.retained_buffers,
+                profile.descriptor.hits,
+                profile.descriptor.misses,
+                profile.descriptor.sets_allocated,
+                profile.descriptor.pool_resets,
+                profile.encode,
+                profile.submit,
+                fence_wait,
+            );
         }
         if let Ok(mut retained) = batch.retained.lock() {
             drop(std::mem::take(&mut *retained));
@@ -876,6 +1008,14 @@ impl VulkanDevice {
         let batch = self
             .submit_batch()?
             .ok_or_else(|| Error::Vulkan("submit_id_readback: no batch was submitted".into()))?;
+        #[cfg(feature = "vulkan-debug")]
+        {
+            let token_batches = self
+                .inner
+                .profile_batches_since_token
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
+            tracing::debug!("vulkan profile: token batches={token_batches}");
+        }
         Ok(PipedId {
             device: self.clone(),
             batch,

@@ -1,15 +1,25 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 
 use ash::vk;
-use ash::vk::Handle;
 
 use crate::err::VulkanKernelError;
 
 use super::descriptor::DescriptorSetLayout;
-use super::fx::FxBuildHasher;
+
+/// Descriptor bindings the shader may read / write, as bitmasks indexed by
+/// binding number. Inline in `ComputePipeline` so binding a pipeline never
+/// consults a global registry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineAccess {
+    /// Bindings the shader may read.
+    pub read: u64,
+    /// Bindings the shader may write.
+    pub write: u64,
+}
+
 /// A compute pipeline and its associated layouts.
 pub struct ComputePipeline {
     device: ash::Device,
@@ -18,26 +28,7 @@ pub struct ComputePipeline {
     pub set_layout: Arc<DescriptorSetLayout>,
     /// Descriptor bindings the shader may read / write (from SPIR-V
     /// `NonReadable` / `NonWritable` decorations).
-    pub read_bindings: Arc<[u32]>,
-    pub write_bindings: Arc<[u32]>,
-}
-type PipelineAccess = (Arc<[u32]>, Arc<[u32]>);
-type PipelineAccessMap = HashMap<u64, PipelineAccess, FxBuildHasher>;
-static PIPELINE_ACCESS: OnceLock<RwLock<PipelineAccessMap>> = OnceLock::new();
-
-fn access_registry() -> &'static RwLock<PipelineAccessMap> {
-    PIPELINE_ACCESS.get_or_init(|| RwLock::new(HashMap::with_hasher(FxBuildHasher)))
-}
-
-/// Read/write descriptor bindings for a pipeline created by
-/// `create_compute_pipeline`. Unknown pipelines are conservatively treated as
-/// having no descriptor accesses; all backend pipelines are registered.
-pub fn pipeline_access(pipeline: vk::Pipeline) -> PipelineAccess {
-    access_registry()
-        .read()
-        .ok()
-        .and_then(|registry| registry.get(&pipeline.as_raw()).cloned())
-        .unwrap_or_else(|| (Arc::from([]), Arc::from([])))
+    pub(crate) access: PipelineAccess,
 }
 
 impl ComputePipeline {
@@ -122,7 +113,7 @@ pub fn create_compute_pipeline(
     descriptor_bindings: &[u32],
     push_constant_size: u32,
 ) -> Result<ComputePipeline, VulkanKernelError> {
-    let (read_bindings, write_bindings) = reflect_access(words, descriptor_bindings.len() as u32);
+    let access = reflect_access(words, descriptor_bindings.len() as u32);
     let shader_info = vk::ShaderModuleCreateInfo::default().code(words);
     let shader = unsafe { device.create_shader_module(&shader_info, None) }
         .map_err(|e| VulkanKernelError::Runtime(format!("shader module: {e:?}")))?;
@@ -159,20 +150,12 @@ pub fn create_compute_pipeline(
             )));
         }
     };
-    access_registry()
-        .write()
-        .expect("pipeline access registry")
-        .insert(
-            pipeline.as_raw(),
-            (read_bindings.clone(), write_bindings.clone()),
-        );
     Ok(ComputePipeline {
         device: device.clone(),
         pipeline,
         layout,
         set_layout,
-        read_bindings,
-        write_bindings,
+        access,
     })
 }
 
@@ -180,7 +163,7 @@ pub fn create_compute_pipeline(
 /// recorder can insert barriers only for actual read-after-write, write-after-
 /// read and write-after-write hazards. Bindings that cannot be classified are
 /// conservatively treated as read-write.
-fn reflect_access(words: &[u32], binding_count: u32) -> (Arc<[u32]>, Arc<[u32]>) {
+fn reflect_access(words: &[u32], binding_count: u32) -> PipelineAccess {
     #[derive(Default, Clone, Copy)]
     struct Decoration {
         set: Option<u32>,
@@ -229,9 +212,12 @@ fn reflect_access(words: &[u32], binding_count: u32) -> (Arc<[u32]>, Arc<[u32]>)
         offset += word_count;
     }
 
-    let mut read = Vec::new();
-    let mut write = Vec::new();
+    let mut read = 0u64;
+    let mut write = 0u64;
     for binding in 0..binding_count {
+        let Some(bit) = 1u64.checked_shl(binding) else {
+            continue;
+        };
         let mut found = false;
         let mut readable = false;
         let mut writable = false;
@@ -247,11 +233,11 @@ fn reflect_access(words: &[u32], binding_count: u32) -> (Arc<[u32]>, Arc<[u32]>)
             writable = true;
         }
         if readable {
-            read.push(binding);
+            read |= bit;
         }
         if writable {
-            write.push(binding);
+            write |= bit;
         }
     }
-    (Arc::from(read), Arc::from(write))
+    PipelineAccess { read, write }
 }

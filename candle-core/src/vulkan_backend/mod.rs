@@ -682,6 +682,7 @@ impl VulkanStorage {
             Ok(())
         })?;
         device.synchronize()?;
+        device.reset_profile_token_batches();
         let raw = dst
             .buffer()
             .read_mapped(0, byte_len)

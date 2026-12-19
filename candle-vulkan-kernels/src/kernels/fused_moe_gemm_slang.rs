@@ -50,7 +50,7 @@ pub fn call_fused_moe_gemm_slang(
 
     let writes = [(0, info0), (1, info1), (2, info2), (3, info3)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([1, (n.div_ceil(TILE)) as u32, num_routes as u32]);

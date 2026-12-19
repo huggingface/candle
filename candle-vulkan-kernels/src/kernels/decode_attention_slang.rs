@@ -53,7 +53,7 @@ pub fn call_decode_attention_slang(
     // Pass 1: (head, chunk) online-softmax partials into `scratch`.
     let entry = kernels.load_entry(Source::DecodeAttention, KernelName::DecodeAttention)?;
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([1, num_heads as u32, num_chunks as u32]);
@@ -61,7 +61,7 @@ pub fn call_decode_attention_slang(
     // Pass 2: merge the per-head partials into `dst`.
     let entry = kernels.load_entry(Source::DecodeAttention, KernelName::DecodeAttentionCombine)?;
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([1, num_heads as u32, 1]);

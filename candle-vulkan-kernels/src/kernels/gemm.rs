@@ -46,7 +46,7 @@ pub fn call_gemm_slang<T>(
 
     let writes = [(0, info0), (1, info1), (2, info2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([
@@ -83,7 +83,7 @@ pub fn call_gemm_quant_coopmat(
     let info2 = buf_info(output);
     let writes = [(0, info0), (1, info1), (2, info2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([
@@ -118,7 +118,7 @@ pub fn call_gemm_fp8_coopmat(
     let info2 = buf_info(output);
     let writes = [(0, info0), (1, info1), (2, info2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([
@@ -151,7 +151,7 @@ pub fn call_gemm_wg_coopmat<T>(
     let info2 = buf_info(output);
     let writes = [(0, info0), (1, info1), (2, info2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([m.div_ceil(32) as u32, n.div_ceil(32) as u32, batch as u32]);
@@ -183,7 +183,7 @@ pub fn call_gemm_coopmat_f32_out<In>(
     let info2 = buf_info(output);
     let writes = [(0, info0), (1, info1), (2, info2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([

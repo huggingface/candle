@@ -34,7 +34,7 @@ pub fn call_index_add_slang<D, I>(
 
     let writes = [(0, dst_info), (1, src_info), (2, ids_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
