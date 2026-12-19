@@ -31,7 +31,7 @@ pub fn call_affine_slang<T, P: Copy>(
     let output_info = buf_info(output);
     let writes = [(0, input_info), (1, output_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = total.div_ceil(WORKGROUP_SIZE) as u32;
@@ -66,7 +66,7 @@ pub fn call_affine_wg_coopmat_slang<T>(
     let info3 = crate::kernels::dispatch::buf_info(output);
     let writes = [(0, info0), (1, info1), (2, info2), (3, info3)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([m.div_ceil(32) as u32, n.div_ceil(32) as u32, batch as u32]);
@@ -100,7 +100,7 @@ pub fn call_affine_coopmat_slang<T>(
     let info3 = crate::kernels::dispatch::buf_info(output);
     let writes = [(0, info0), (1, info1), (2, info2), (3, info3)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([

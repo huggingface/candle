@@ -26,7 +26,7 @@ pub fn call_softmax_slang(
 
     let writes = [(0, src_info), (1, dst_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([n_rows as u32, 1, 1]);

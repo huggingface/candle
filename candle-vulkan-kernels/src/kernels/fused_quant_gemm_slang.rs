@@ -45,7 +45,7 @@ pub fn call_fused_quant_gemm_slang(
 
     let writes = [(0, info0), (1, info1), (2, info2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     // The prefill (*GemmM) kernels are tiled 8 rows per workgroup (dequant-once

@@ -5,11 +5,28 @@ use ash::vk;
 use ash::vk::Handle;
 
 use super::buffer::{BufferView, GpuBuffer};
+use super::descriptor::{DescriptorBinding, MAX_DESCRIPTOR_BUFFERS};
 use super::fx::FxBuildHasher;
+use super::pipeline::ComputePipeline;
 use super::vk_ok;
 use crate::err::VulkanKernelError;
 
-const MAX_DESCRIPTOR_BUFFERS: usize = 8;
+const MAX_CACHED_PUSH_CONSTANTS: usize = 256;
+
+/// Per-command-buffer recording counters. Cheap to maintain and exposed for
+/// `CANDLE_VULKAN_PROFILE` and tests; no effect on recorded commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordStats {
+    pub dispatches: u64,
+    pub pipeline_binds: u64,
+    pub pipeline_bind_skips: u64,
+    pub descriptor_binds: u64,
+    pub descriptor_bind_skips: u64,
+    pub push_constants: u64,
+    pub push_constant_skips: u64,
+    pub barriers: u64,
+    pub retained_buffers: u64,
+}
 
 /// A ring of command pools. Each in-flight batch owns one slot and one
 /// preallocated command buffer; `vkBeginCommandBuffer` implicitly resets a
@@ -146,12 +163,18 @@ pub struct CommandRecorder<'a> {
     command_buffer: vk::CommandBuffer,
     descriptor_slot: usize,
     retained: Vec<Arc<GpuBuffer>>,
-    descriptor_buffers: [(u32, vk::Buffer); MAX_DESCRIPTOR_BUFFERS],
-    descriptor_buffers_len: usize,
-    read_bindings: Arc<[u32]>,
-    write_bindings: Arc<[u32]>,
+    descriptor_buffers: [vk::Buffer; MAX_DESCRIPTOR_BUFFERS],
+    read_mask: u64,
+    write_mask: u64,
+    last_pipeline: vk::Pipeline,
+    last_descriptor_layout: vk::PipelineLayout,
+    last_descriptor_set: vk::DescriptorSet,
+    last_push_layout: vk::PipelineLayout,
+    last_push_len: usize,
+    last_push_bytes: [u8; MAX_CACHED_PUSH_CONSTANTS],
     pending_reads: HashSet<u64, FxBuildHasher>,
     pending_writes: HashSet<u64, FxBuildHasher>,
+    stats: RecordStats,
 }
 
 impl<'a> CommandRecorder<'a> {
@@ -161,13 +184,24 @@ impl<'a> CommandRecorder<'a> {
             command_buffer,
             descriptor_slot: 0,
             retained: Vec::new(),
-            descriptor_buffers: [(0, vk::Buffer::null()); MAX_DESCRIPTOR_BUFFERS],
-            descriptor_buffers_len: 0,
-            read_bindings: Arc::from([]),
-            write_bindings: Arc::from([]),
+            descriptor_buffers: [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS],
+            read_mask: 0,
+            write_mask: 0,
+            last_pipeline: vk::Pipeline::null(),
+            last_descriptor_layout: vk::PipelineLayout::null(),
+            last_descriptor_set: vk::DescriptorSet::null(),
+            last_push_layout: vk::PipelineLayout::null(),
+            last_push_len: 0,
+            last_push_bytes: [0; MAX_CACHED_PUSH_CONSTANTS],
             pending_reads: HashSet::with_hasher(FxBuildHasher),
             pending_writes: HashSet::with_hasher(FxBuildHasher),
+            stats: RecordStats::default(),
         }
+    }
+
+    /// Recording counters accumulated so far.
+    pub fn stats(&self) -> RecordStats {
+        self.stats
     }
 
     pub fn command_buffer(&self) -> vk::CommandBuffer {
@@ -178,32 +212,46 @@ impl<'a> CommandRecorder<'a> {
         self.descriptor_slot
     }
     pub fn retain_buffer(&mut self, buffer: Arc<GpuBuffer>) {
+        self.stats.retained_buffers = self.stats.retained_buffers.saturating_add(1);
         self.retained.push(buffer);
+    }
+
+    /// Reserves keepalive storage for an expected number of buffers before
+    /// recording, avoiding repeated growth in large decode batches.
+    pub fn reserve_retained(&mut self, additional: usize) {
+        self.retained.reserve(additional);
     }
 
     pub fn take_retained(&mut self) -> Vec<Arc<GpuBuffer>> {
         std::mem::take(&mut self.retained)
     }
 
-    pub fn bind_pipeline_compute(&mut self, pipeline: vk::Pipeline) {
-        let (read_bindings, write_bindings) = super::pipeline::pipeline_access(pipeline);
-        self.read_bindings = read_bindings;
-        self.write_bindings = write_bindings;
+    pub fn bind_pipeline_compute(&mut self, pipeline: &ComputePipeline) {
+        let handle = pipeline.pipeline;
+        self.read_mask = pipeline.access.read;
+        self.write_mask = pipeline.access.write;
+        if self.last_pipeline == handle {
+            self.stats.pipeline_bind_skips = self.stats.pipeline_bind_skips.saturating_add(1);
+            return;
+        }
+        self.last_pipeline = handle;
+        self.stats.pipeline_binds = self.stats.pipeline_binds.saturating_add(1);
         unsafe {
             self.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                pipeline,
+                handle,
             )
         };
     }
 
-    pub fn set_descriptor_buffers(&mut self, buffers: &[(u32, Arc<GpuBuffer>, u64, u64)]) {
-        self.descriptor_buffers_len = buffers.len().min(MAX_DESCRIPTOR_BUFFERS);
-        for (index, (binding, buffer, _, _)) in
-            buffers.iter().take(MAX_DESCRIPTOR_BUFFERS).enumerate()
-        {
-            self.descriptor_buffers[index] = (*binding, buffer.buffer());
+    pub fn set_descriptor_buffers(&mut self, buffers: &[DescriptorBinding<'_>]) {
+        self.descriptor_buffers = [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS];
+        for (binding, buffer, _, _) in buffers.iter().take(MAX_DESCRIPTOR_BUFFERS) {
+            let binding = *binding as usize;
+            if binding < MAX_DESCRIPTOR_BUFFERS {
+                self.descriptor_buffers[binding] = buffer.buffer();
+            }
         }
     }
 
@@ -236,6 +284,13 @@ impl<'a> CommandRecorder<'a> {
     }
 
     pub fn bind_descriptor_sets(&mut self, layout: vk::PipelineLayout, set: vk::DescriptorSet) {
+        if self.last_descriptor_layout == layout && self.last_descriptor_set == set {
+            self.stats.descriptor_bind_skips = self.stats.descriptor_bind_skips.saturating_add(1);
+            return;
+        }
+        self.last_descriptor_layout = layout;
+        self.last_descriptor_set = set;
+        self.stats.descriptor_binds = self.stats.descriptor_binds.saturating_add(1);
         unsafe {
             self.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
@@ -252,6 +307,15 @@ impl<'a> CommandRecorder<'a> {
         let bytes = unsafe {
             std::slice::from_raw_parts(data as *const T as *const u8, std::mem::size_of::<T>())
         };
+        if bytes.len() <= MAX_CACHED_PUSH_CONSTANTS
+            && self.last_push_layout == layout
+            && self.last_push_len == bytes.len()
+            && &self.last_push_bytes[..bytes.len()] == bytes
+        {
+            self.stats.push_constant_skips = self.stats.push_constant_skips.saturating_add(1);
+            return;
+        }
+        self.stats.push_constants = self.stats.push_constants.saturating_add(1);
         unsafe {
             self.device.cmd_push_constants(
                 self.command_buffer,
@@ -261,6 +325,14 @@ impl<'a> CommandRecorder<'a> {
                 bytes,
             )
         };
+        if bytes.len() <= MAX_CACHED_PUSH_CONSTANTS {
+            self.last_push_bytes[..bytes.len()].copy_from_slice(bytes);
+            self.last_push_len = bytes.len();
+            self.last_push_layout = layout;
+        } else {
+            self.last_push_len = 0;
+            self.last_push_layout = vk::PipelineLayout::null();
+        }
     }
 
     pub fn dispatch(&mut self, groups: [u32; 3]) {
@@ -268,26 +340,32 @@ impl<'a> CommandRecorder<'a> {
         let mut writes = [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS];
         let mut read_count = 0;
         let mut write_count = 0;
-        let descriptor_buffers = &self.descriptor_buffers[..self.descriptor_buffers_len];
-        for binding in self.read_bindings.iter() {
-            if let Some((_, buffer)) = descriptor_buffers
-                .iter()
-                .find(|(candidate, _)| candidate == binding)
-            {
-                reads[read_count] = *buffer;
-                read_count += 1;
+        let mut mask = self.read_mask;
+        while mask != 0 {
+            let binding = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if binding < MAX_DESCRIPTOR_BUFFERS {
+                let buffer = self.descriptor_buffers[binding];
+                if buffer != vk::Buffer::null() {
+                    reads[read_count] = buffer;
+                    read_count += 1;
+                }
             }
         }
-        for binding in self.write_bindings.iter() {
-            if let Some((_, buffer)) = descriptor_buffers
-                .iter()
-                .find(|(candidate, _)| candidate == binding)
-            {
-                writes[write_count] = *buffer;
-                write_count += 1;
+        let mut mask = self.write_mask;
+        while mask != 0 {
+            let binding = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if binding < MAX_DESCRIPTOR_BUFFERS {
+                let buffer = self.descriptor_buffers[binding];
+                if buffer != vk::Buffer::null() {
+                    writes[write_count] = buffer;
+                    write_count += 1;
+                }
             }
         }
         self.access_barrier(&reads[..read_count], &writes[..write_count]);
+        self.stats.dispatches = self.stats.dispatches.saturating_add(1);
         unsafe {
             self.device
                 .cmd_dispatch(self.command_buffer, groups[0], groups[1], groups[2])
@@ -309,8 +387,8 @@ impl<'a> CommandRecorder<'a> {
         let src_buffer = src.buffer().buffer();
         let dst_buffer = dst.buffer().buffer();
         self.access_barrier(&[src_buffer], &[dst_buffer]);
-        self.retained.push(src.buffer().clone());
-        self.retained.push(dst.buffer().clone());
+        self.retain_buffer(src.buffer().clone());
+        self.retain_buffer(dst.buffer().clone());
         let region = vk::BufferCopy::default()
             .src_offset(src.offset())
             .dst_offset(dst.offset())
@@ -352,7 +430,7 @@ impl<'a> CommandRecorder<'a> {
             ));
         }
         self.access_barrier(&[], &[dst.buffer().buffer()]);
-        self.retained.push(dst.buffer().clone());
+        self.retain_buffer(dst.buffer().clone());
         unsafe {
             self.device.cmd_fill_buffer(
                 self.command_buffer,
@@ -382,7 +460,7 @@ impl<'a> CommandRecorder<'a> {
             ));
         }
         self.access_barrier(&[], &[dst.buffer().buffer()]);
-        self.retained.push(dst.buffer().clone());
+        self.retain_buffer(dst.buffer().clone());
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, len) };
         unsafe {
             self.device.cmd_update_buffer(
@@ -398,6 +476,7 @@ impl<'a> CommandRecorder<'a> {
     /// Full compute/transfer memory barrier, used for explicit barriers and
     /// by `access_barrier` when a hazard is detected.
     pub fn barrier_all(&mut self) {
+        self.stats.barriers = self.stats.barriers.saturating_add(1);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(
                 vk::AccessFlags::SHADER_READ
@@ -427,6 +506,7 @@ impl<'a> CommandRecorder<'a> {
     /// Makes transfer writes visible to the host. The caller must still wait
     /// on the batch fence before reading the mapped memory.
     pub fn host_barrier(&mut self) {
+        self.stats.barriers = self.stats.barriers.saturating_add(1);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ);

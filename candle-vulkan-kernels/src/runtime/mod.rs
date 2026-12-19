@@ -16,9 +16,12 @@ pub mod pipeline;
 
 pub use allocator::GpuAllocator;
 pub use buffer::{buffer_usage, BufferView, GpuBuffer};
-pub use command::{CommandPoolRing, CommandRecorder, FenceRing};
+pub use command::{CommandPoolRing, CommandRecorder, FenceRing, RecordStats};
 pub use context::{VulkanContext, VulkanContextOptions};
-pub use descriptor::{write_buffer_descriptors, DescriptorPoolRing, DescriptorSetLayout};
+pub use descriptor::{
+    write_buffer_descriptors, DescriptorBinding, DescriptorCacheStats, DescriptorPoolRing,
+    DescriptorSetLayout,
+};
 pub use pipeline::{create_compute_pipeline, ComputePipeline, PipelineCache};
 
 use ash::vk;

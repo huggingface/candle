@@ -28,7 +28,7 @@ pub fn call_gather_idx_slang<T>(
 
     let writes = [(0, src_info), (1, dst_info), (2, idx_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);

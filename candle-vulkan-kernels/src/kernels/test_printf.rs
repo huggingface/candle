@@ -25,7 +25,7 @@ pub fn call_test_printf<T>(
     let writes = [(0, in_info), (1, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
 
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.dispatch([1, 1, 1]);
     Ok(())

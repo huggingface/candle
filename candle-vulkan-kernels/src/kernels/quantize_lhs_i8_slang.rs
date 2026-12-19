@@ -25,7 +25,7 @@ pub fn call_quantize_lhs_i8(
     let i2 = buf_info(scale);
     let writes = [(0, i0), (1, i1), (2, i2)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     cbb.dispatch([1, 1, 1]);

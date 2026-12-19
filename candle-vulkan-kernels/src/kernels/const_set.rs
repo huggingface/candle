@@ -25,7 +25,7 @@ pub fn call_const_set_f32(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -48,7 +48,7 @@ pub fn call_const_set_f16<T>(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -71,7 +71,7 @@ pub fn call_const_set_bf16<T>(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -94,7 +94,7 @@ pub fn call_const_set_u32(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -117,7 +117,7 @@ pub fn call_const_set_i64(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -140,7 +140,7 @@ pub fn call_const_set_u8(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -163,7 +163,7 @@ pub fn call_const_set_f64(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);
@@ -186,7 +186,7 @@ pub fn call_const_set_f8e4m3<T>(
     let out_info = buf_info(out);
     let writes = [(0, out_info)];
     let set = descriptor_set(cbb, kernels, &entry.set_layout, &writes)?;
-    cbb.bind_pipeline_compute(entry.pipeline);
+    cbb.bind_pipeline_compute(&entry);
     cbb.bind_descriptor_sets(entry.layout, set);
     cbb.push_constants(entry.layout, params);
     let workgroups = (total as u64).div_ceil(256);

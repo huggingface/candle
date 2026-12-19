@@ -10,8 +10,8 @@ use crate::err::VulkanKernelError;
 use crate::kernel::{descriptor_bindings, trace_count, KernelName};
 use crate::runtime::fx::FxBuildHasher;
 use crate::runtime::{
-    buffer_usage, BufferView, CommandRecorder, ComputePipeline, DescriptorPoolRing,
-    DescriptorSetLayout, GpuAllocator, GpuBuffer, PipelineCache, VulkanContext,
+    buffer_usage, BufferView, CommandRecorder, ComputePipeline, DescriptorBinding,
+    DescriptorPoolRing, DescriptorSetLayout, GpuAllocator, GpuBuffer, PipelineCache, VulkanContext,
 };
 use crate::source::Source;
 
@@ -102,7 +102,7 @@ impl AshKernels {
         &self,
         slot: usize,
         layout: &DescriptorSetLayout,
-        buffers: &[(u32, Arc<GpuBuffer>, u64, u64)],
+        buffers: &[DescriptorBinding<'_>],
     ) -> Result<vk::DescriptorSet, VulkanKernelError> {
         self.descriptor_pool
             .allocate(slot, layout.handle(), buffers)
