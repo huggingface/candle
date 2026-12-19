@@ -150,6 +150,153 @@ impl KvCache {
     }
 }
 
+/// KV cache pre-allocated for `max_seq_len` rows on the target device.
+///
+/// The full `(b, num_kv_heads, max_seq_len, head_dim)` k and v tensors are
+/// allocated once in [`Self::new`]; every [`Self::append`] copies the
+/// incoming rows into the cache in place (a single one-row copy during
+/// decode) and returns `narrow` views of the accumulated k/v. Unlike
+/// [`KvCache`] there is no growing `Tensor::cat` and no per-token
+/// reallocation, so long decodes do not pay O(n^2) copy traffic or
+/// per-token pool churn.
+///
+/// The returned views keep the cache's row stride (`max_seq_len *
+/// head_dim`); the Vulkan `fused_decode_attention` kernel consumes that
+/// layout directly (via its `kv_stride`), other consumers may
+/// materialize the views with `contiguous()`.
+#[derive(Debug, Clone)]
+pub struct PreallocKvCache {
+    k: Tensor,
+    v: Tensor,
+    seq_len: usize,
+    max_seq_len: usize,
+}
+
+impl PreallocKvCache {
+    pub fn new(
+        b: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        let shape = (b, num_kv_heads, max_seq_len, head_dim);
+        Ok(Self {
+            k: Tensor::zeros(shape, dtype, device)?,
+            v: Tensor::zeros(shape, dtype, device)?,
+            seq_len: 0,
+            max_seq_len,
+        })
+    }
+
+    /// Append `l` rows (`k` and `v` have shape
+    /// `(b, num_kv_heads, l, head_dim)`) and return the accumulated
+    /// `(b, num_kv_heads, seq_len, head_dim)` views of the cache.
+    pub fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
+        let l = k.dim(2)?;
+        if self.seq_len + l > self.max_seq_len {
+            candle::bail!(
+                "PreallocKvCache overflow: seq_len {} plus {} exceeds max_seq_len {}",
+                self.seq_len,
+                l,
+                self.max_seq_len
+            );
+        }
+        // Vulkan f16 caches with f32 activations: fuse the f32 -> f16
+        // conversion into the row append (one dispatch for both caches,
+        // single- or multi-row). Other backends/dtypes (including CPU and
+        // non-f16 caches or non-f32 inputs) convert then slice_set.
+        let k_cache_dtype = self.k.dtype();
+        let v_cache_dtype = self.v.dtype();
+        let fused_vulkan = l > 0
+            && k.dim(0)? == 1
+            && self.k.dim(0)? == 1
+            && k.device().is_vulkan()
+            && k.dtype() == DType::F32
+            && v.dtype() == DType::F32
+            && k_cache_dtype == DType::F16
+            && v_cache_dtype == DType::F16;
+        if fused_vulkan {
+            let k_rows = k.squeeze(0)?;
+            let v_rows = v.squeeze(0)?;
+            let dst_k = self.k.squeeze(0)?;
+            let dst_v = self.v.squeeze(0)?;
+            k_rows.kv_cache_append_rows_batch(&v_rows, &dst_k, &dst_v, self.seq_len)?;
+        } else {
+            let k = k.to_dtype(k_cache_dtype)?;
+            let v = v.to_dtype(v_cache_dtype)?;
+            self.k.slice_set(&k.contiguous()?, 2, self.seq_len)?;
+            self.v.slice_set(&v.contiguous()?, 2, self.seq_len)?;
+        }
+        self.seq_len += l;
+        Ok((
+            self.k.narrow(2, 0, self.seq_len)?,
+            self.v.narrow(2, 0, self.seq_len)?,
+        ))
+    }
+
+    /// The underlying pre-allocated key cache tensor
+    /// (`(b, num_kv_heads, max_seq_len, head_dim)`).
+    pub fn k_tensor(&self) -> &Tensor {
+        &self.k
+    }
+
+    /// The underlying pre-allocated value cache tensor
+    /// (`(b, num_kv_heads, max_seq_len, head_dim)`).
+    pub fn v_tensor(&self) -> &Tensor {
+        &self.v
+    }
+
+    /// Advances the sequence length after a backend fused kernel has written
+    /// `l` rows directly into the cache tensors, returning the accumulated
+    /// `(b, num_kv_heads, seq_len, head_dim)` views (the same views as
+    /// [`Self::append`]).
+    pub fn advance_prewritten(&mut self, l: usize) -> Result<(Tensor, Tensor)> {
+        if self.seq_len + l > self.max_seq_len {
+            candle::bail!(
+                "PreallocKvCache overflow: seq_len {} plus {} exceeds max_seq_len {}",
+                self.seq_len,
+                l,
+                self.max_seq_len
+            );
+        }
+        self.seq_len += l;
+        Ok((
+            self.k.narrow(2, 0, self.seq_len)?,
+            self.v.narrow(2, 0, self.seq_len)?,
+        ))
+    }
+
+    /// Advances the host-side sequence length without materializing the
+    /// accumulated k/v views (used after a captured decode graph has already
+    /// written the row on the device).
+    pub fn advance_seq_len(&mut self, l: usize) -> Result<()> {
+        if self.seq_len + l > self.max_seq_len {
+            candle::bail!(
+                "PreallocKvCache overflow: seq_len {} plus {} exceeds max_seq_len {}",
+                self.seq_len,
+                l,
+                self.max_seq_len
+            );
+        }
+        self.seq_len += l;
+        Ok(())
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn reset(&mut self) {
+        self.seq_len = 0;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RotatingCache {
     all_data: Option<Tensor>,
