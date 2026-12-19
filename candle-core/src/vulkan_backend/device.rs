@@ -7,7 +7,7 @@ use std::time::Instant;
 use ash::vk;
 use candle_vulkan_kernels::runtime::fx::FxBuildHasher;
 use candle_vulkan_kernels::{
-    buffer_usage, AshKernels, BufferView, CommandPoolRing, DescriptorPoolRing, FenceRing,
+    buffer_usage, AshKernels, BufferView, CommandPoolRing, DescriptorResources, FenceRing,
     GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
 };
 #[cfg(feature = "vulkan-debug")]
@@ -72,7 +72,7 @@ struct DeviceInner {
     allocator: Arc<GpuAllocator>,
     kernels: Arc<AshKernels>,
     command_pool: Arc<CommandPoolRing>,
-    descriptor_pool: Arc<DescriptorPoolRing>,
+    descriptor_resources: Arc<DescriptorResources>,
     fences: Arc<FenceRing>,
     fence_state: Mutex<Vec<FenceState>>,
     fence_next: AtomicUsize,
@@ -227,13 +227,18 @@ impl VulkanDevice {
         let validation =
             cfg!(feature = "vulkan-debug") || std::env::var_os("VK_LAYER_PRINTF_ENABLE").is_some();
         let max_batch_ops = max_batch_ops_from_env();
-        let context = VulkanContext::new(VulkanContextOptions { gpu_id, validation })
-            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let context = VulkanContext::new(VulkanContextOptions {
+            gpu_id,
+            validation,
+            descriptor_buffer: None,
+        })
+        .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let allocator =
             Arc::new(GpuAllocator::new(&context).map_err(|e| Error::Vulkan(e.to_string().into()))?);
-        let descriptor_pool = Arc::new(
-            DescriptorPoolRing::new(
-                &context.device,
+        let descriptor_resources = Arc::new(
+            DescriptorResources::new(
+                &context,
+                allocator.clone(),
                 FENCE_RING_SIZE,
                 max_batch_ops as u32 * MAX_DISPATCHES_PER_ENCODE * 2,
                 max_batch_ops as u32
@@ -244,12 +249,21 @@ impl VulkanDevice {
             .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let kernels = Arc::new(
-            AshKernels::new(context.clone(), allocator.clone(), descriptor_pool.clone())
-                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            AshKernels::new(
+                context.clone(),
+                allocator.clone(),
+                descriptor_resources.clone(),
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let command_pool = Arc::new(
-            CommandPoolRing::new(&context.device, context.queue_family_index, FENCE_RING_SIZE)
-                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            CommandPoolRing::new(
+                &context.device,
+                context.queue_family_index,
+                FENCE_RING_SIZE,
+                context.descriptor_buffer_device().cloned(),
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let fences = Arc::new(
             FenceRing::new(&context.device, FENCE_RING_SIZE)
@@ -270,7 +284,7 @@ impl VulkanDevice {
                 allocator,
                 kernels,
                 command_pool,
-                descriptor_pool,
+                descriptor_resources,
                 fences,
                 fence_state: Mutex::new(fence_state),
                 fence_next: AtomicUsize::new(0),
@@ -692,7 +706,7 @@ impl VulkanDevice {
             .reset(slot)
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         self.inner
-            .descriptor_pool
+            .descriptor_resources
             .prepare(
                 slot,
                 self.inner.max_batch_ops as u32 * MAX_DISPATCHES_PER_ENCODE,
@@ -704,7 +718,7 @@ impl VulkanDevice {
         #[cfg(feature = "vulkan-debug")]
         let t_record = Instant::now();
         #[cfg(feature = "vulkan-debug")]
-        let desc_before = self.inner.descriptor_pool.slot_stats(slot).ok();
+        let desc_before = self.inner.descriptor_resources.slot_stats(slot).ok();
         let mut recorder = self
             .inner
             .command_pool
@@ -728,7 +742,7 @@ impl VulkanDevice {
         #[cfg(feature = "vulkan-debug")]
         let record_stats = recorder.stats();
         #[cfg(feature = "vulkan-debug")]
-        let desc_after = self.inner.descriptor_pool.slot_stats(slot).ok();
+        let desc_after = self.inner.descriptor_resources.slot_stats(slot).ok();
         #[cfg(feature = "vulkan-debug")]
         let descriptor_stats = match (desc_before, desc_after) {
             (Some(before), Some(after)) => descriptor_delta(after, before),

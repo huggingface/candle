@@ -11,7 +11,7 @@ use candle_vulkan_kernels::kernel_ash::AshKernels;
 use candle_vulkan_kernels::kernels::const_set::call_const_set_f32;
 use candle_vulkan_kernels::push_constants::ConstSetParams;
 use candle_vulkan_kernels::runtime::{
-    buffer_usage, BufferView, CommandPoolRing, DescriptorPoolRing, GpuAllocator, GpuBuffer,
+    buffer_usage, BufferView, CommandPoolRing, DescriptorResources, GpuAllocator, GpuBuffer,
     VulkanContext, VulkanContextOptions,
 };
 use candle_vulkan_kernels::{KernelName, Source};
@@ -19,7 +19,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use gpu_allocator::MemoryLocation;
 
 struct Bench {
-    descriptor_pool: Arc<DescriptorPoolRing>,
+    descriptors: Arc<DescriptorResources>,
     kernels: Arc<AshKernels>,
     command_pool: CommandPoolRing,
     output: BufferView<f32>,
@@ -35,14 +35,21 @@ fn setup() -> Option<Bench> {
     let context = VulkanContext::new(VulkanContextOptions {
         gpu_id,
         validation: false,
+        descriptor_buffer: None,
     })
     .ok()?;
     let allocator = Arc::new(GpuAllocator::new(&context).ok()?);
-    let descriptor_pool = Arc::new(DescriptorPoolRing::new(&context.device, 4, 4096, 16384).ok()?);
-    let kernels = Arc::new(
-        AshKernels::new(context.clone(), allocator.clone(), descriptor_pool.clone()).ok()?,
-    );
-    let command_pool = CommandPoolRing::new(&context.device, context.queue_family_index, 4).ok()?;
+    let descriptors =
+        Arc::new(DescriptorResources::new(&context, allocator.clone(), 4, 4096, 16384).ok()?);
+    let kernels =
+        Arc::new(AshKernels::new(context.clone(), allocator.clone(), descriptors.clone()).ok()?);
+    let command_pool = CommandPoolRing::new(
+        &context.device,
+        context.queue_family_index,
+        4,
+        context.descriptor_buffer_device().cloned(),
+    )
+    .ok()?;
     let buffer = GpuBuffer::new(
         allocator,
         256 * std::mem::size_of::<f32>() as u64,
@@ -53,7 +60,7 @@ fn setup() -> Option<Bench> {
     .ok()?;
     let output = BufferView::new(Arc::new(buffer), 0, 256);
     Some(Bench {
-        descriptor_pool,
+        descriptors,
         kernels,
         command_pool,
         output,
@@ -110,9 +117,9 @@ fn record_overhead(c: &mut Criterion) {
     group.bench_function("record_64_cold_descriptors", |b| {
         b.iter(|| {
             bench
-                .descriptor_pool
+                .descriptors
                 .reset(0)
-                .expect("reset descriptor pool");
+                .expect("reset descriptor resources");
             record_batch(&bench, 64, false);
         });
     });
