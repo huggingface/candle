@@ -1,0 +1,37 @@
+[package]
+name = "candle-vulkan-kernels"
+version = "0.11.1"
+edition = "2021"
+build = "build.rs"
+
+description = "Vulkan compute kernels for Candle"
+repository = "https://github.com/huggingface/candle"
+keywords = ["blas", "tensor", "machine-learning"]
+categories = ["science"]
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+
+[dependencies]
+thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2.5.0"
+ash = { workspace = true }
+gpu-allocator = { workspace = true }
+parking_lot = "0.12"
+tracing = "0.1"
+
+[build-dependencies]
+shader-slang-dev = { version = "1", features = ["vendored"] }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "record_overhead"
+harness = false
+
+[[bench]]
+name = "graph_replay"
+harness = false
