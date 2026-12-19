@@ -54,6 +54,11 @@ impl QMatMul {
         let _enter = self.span.enter();
         self.inner.forward_gate_up_silu(xs, inter)
     }
+
+    fn forward_argmax(&self, xs: &Tensor) -> Result<Tensor> {
+        let _enter = self.span.enter();
+        self.inner.forward_argmax(xs)
+    }
 }
 
 /// The Q/K/V projections: either one fused matmul over the concatenated
@@ -736,7 +741,7 @@ impl ModelWeights {
         })
     }
 
-    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+    fn forward_hidden(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
         let (b_sz, seq_len) = x.dims2()?;
         let _enter = self.span.enter();
 
@@ -769,13 +774,28 @@ impl ModelWeights {
 
             layer_in = x;
         }
+        Ok(layer_in)
+    }
 
+    pub fn forward(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let (_, seq_len) = x.dims2()?;
+        let layer_in = self.forward_hidden(x, index_pos)?;
         let _enter = self.span_output.enter();
-
         let x = layer_in.i((.., seq_len - 1, ..))?;
         let x = self.norm.forward(&x)?;
         let output = self.output.forward(&x)?;
-
         Ok(output)
+    }
+
+    /// Greedy decode forward: returns the argmax token id as a scalar u32
+    /// tensor using the fused Vulkan lm_head + argmax path when available
+    /// (falls back to logits + argmax on other backends/dtypes).
+    pub fn forward_greedy(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
+        let (_, seq_len) = x.dims2()?;
+        let layer_in = self.forward_hidden(x, index_pos)?;
+        let _enter = self.span_output.enter();
+        let x = layer_in.i((.., seq_len - 1, ..))?;
+        let x = self.norm.forward(&x)?;
+        self.output.forward_argmax(&x)?.squeeze(0)
     }
 }

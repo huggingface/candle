@@ -263,16 +263,24 @@ fn main() -> anyhow::Result<()> {
         let start_prompt_processing = std::time::Instant::now();
         let mut next_token = if !args.split_prompt {
             let input = Tensor::new(prompt_tokens.as_slice(), &device)?.unsqueeze(0)?;
-            let logits = model.forward(&input, 0)?;
-            let logits = logits.squeeze(0)?;
-            logits_processor.sample(&logits)?
+            if args.temperature <= 0. {
+                model.forward_greedy(&input, 0)?.to_scalar::<u32>()?
+            } else {
+                let logits = model.forward(&input, 0)?;
+                let logits = logits.squeeze(0)?;
+                logits_processor.sample(&logits)?
+            }
         } else {
             let mut next_token = 0;
             for (pos, token) in prompt_tokens.iter().enumerate() {
                 let input = Tensor::new(&[*token], &device)?.unsqueeze(0)?;
-                let logits = model.forward(&input, pos)?;
-                let logits = logits.squeeze(0)?;
-                next_token = logits_processor.sample(&logits)?
+                next_token = if args.temperature <= 0. {
+                    model.forward_greedy(&input, pos)?.to_scalar::<u32>()?
+                } else {
+                    let logits = model.forward(&input, pos)?;
+                    let logits = logits.squeeze(0)?;
+                    logits_processor.sample(&logits)?
+                };
             }
             next_token
         };
@@ -310,8 +318,7 @@ fn main() -> anyhow::Result<()> {
                 let mut input = Tensor::new(&[next_token], &device)?.unsqueeze(0)?;
                 let mut pending: Option<candle::PipedId> = None;
                 for index in 0..to_sample {
-                    let logits = model.forward(&input, prompt_tokens.len() + index)?;
-                    let id = logits.squeeze(0)?.argmax(candle::D::Minus1)?;
+                    let id = model.forward_greedy(&input, prompt_tokens.len() + index)?;
                     let (id_storage_ref, _) = id.storage_and_layout();
                     let id_storage = match &*id_storage_ref {
                         candle::Storage::Vulkan(s) => s,
@@ -354,19 +361,24 @@ fn main() -> anyhow::Result<()> {
         } else {
             for index in 0..to_sample {
                 let input = Tensor::new(&[next_token], &device)?.unsqueeze(0)?;
-                let logits = model.forward(&input, prompt_tokens.len() + index)?;
-                let logits = logits.squeeze(0)?;
-                let logits = if args.repeat_penalty == 1. {
-                    logits
+                let pos = prompt_tokens.len() + index;
+                next_token = if args.temperature <= 0. && args.repeat_penalty == 1. {
+                    model.forward_greedy(&input, pos)?.to_scalar::<u32>()?
                 } else {
-                    let start_at = all_tokens.len().saturating_sub(args.repeat_last_n);
-                    candle_transformers::utils::apply_repeat_penalty(
-                        &logits,
-                        args.repeat_penalty,
-                        &all_tokens[start_at..],
-                    )?
+                    let logits = model.forward(&input, pos)?;
+                    let logits = logits.squeeze(0)?;
+                    let logits = if args.repeat_penalty == 1. {
+                        logits
+                    } else {
+                        let start_at = all_tokens.len().saturating_sub(args.repeat_last_n);
+                        candle_transformers::utils::apply_repeat_penalty(
+                            &logits,
+                            args.repeat_penalty,
+                            &all_tokens[start_at..],
+                        )?
+                    };
+                    logits_processor.sample(&logits)?
                 };
-                next_token = logits_processor.sample(&logits)?;
                 all_tokens.push(next_token);
                 if let Some(t) = tos.next_token(next_token)? {
                     print!("{t}");

@@ -511,6 +511,172 @@ impl QVulkanStorage {
         Ok(out)
     }
 
+    /// Fused quantized lm_head + greedy argmax for a single-row lhs:
+    /// computes `argmax(lhs @ dequant(W[n, k])^T)` over the `n` output
+    /// columns without materializing the full logits vector. The decode
+    /// GEMM writes one `(max, index)` partial per 32-column workgroup and a
+    /// one-workgroup reduction picks the winning index (tie-breaking and
+    /// NaN handling match the Vulkan `reduce_ops.slang` argmax kernel).
+    /// Returns `Ok(None)` for dtypes/shapes without a fused argmax kernel so
+    /// the caller falls back to the logits-returning path.
+    pub fn fused_argmax_gemm(
+        &self,
+        lhs: &VulkanStorage,
+        lhs_offset: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Option<VulkanStorage>> {
+        if n == 0 || k == 0 {
+            return Ok(None);
+        }
+        let dp4a_q8_0 =
+            self.dtype == GgmlDType::Q8_0 && k.is_multiple_of(32) && self.device.supports_dp4a();
+        let (source, name) = if dp4a_q8_0 {
+            (
+                Source::FusedQ80GemmDp4aArgmax,
+                KernelName::FusedQ80GemmDp4aArgmaxF32,
+            )
+        } else {
+            match (self.dtype, k) {
+                (GgmlDType::Q4_0, k) if k.is_multiple_of(32) => (
+                    Source::FusedQ40GemmArgmax,
+                    KernelName::FusedQ40GemmArgmaxF32,
+                ),
+                (GgmlDType::Q4K, k) if k.is_multiple_of(256) => (
+                    Source::FusedQ4kGemmArgmax,
+                    KernelName::FusedQ4kGemmArgmaxF32,
+                ),
+                (GgmlDType::Q5_0, k) if k.is_multiple_of(32) => (
+                    Source::FusedQ50GemmArgmax,
+                    KernelName::FusedQ50GemmArgmaxF32,
+                ),
+                (GgmlDType::Q5_1, k) if k.is_multiple_of(32) => (
+                    Source::FusedQ51GemmArgmax,
+                    KernelName::FusedQ51GemmArgmaxF32,
+                ),
+                (GgmlDType::Q8_0, k) if k.is_multiple_of(32) => (
+                    Source::FusedQ80GemmArgmax,
+                    KernelName::FusedQ80GemmArgmaxF32,
+                ),
+                (GgmlDType::Q8_1, k) if k.is_multiple_of(32) => (
+                    Source::FusedQ81GemmArgmax,
+                    KernelName::FusedQ81GemmArgmaxF32,
+                ),
+                (GgmlDType::Q5K, k) if k.is_multiple_of(256) => (
+                    Source::FusedQ5kGemmArgmax,
+                    KernelName::FusedQ5kGemmArgmaxF32,
+                ),
+                (GgmlDType::Q6K, k) if k.is_multiple_of(256) => (
+                    Source::FusedQ6kGemmArgmax,
+                    KernelName::FusedQ6kGemmArgmaxF32,
+                ),
+                (GgmlDType::Q8K, k) if k.is_multiple_of(256) => (
+                    Source::FusedQ8kGemmArgmax,
+                    KernelName::FusedQ8kGemmArgmaxF32,
+                ),
+                _ => return Ok(None),
+            }
+        };
+        let lhs_buf = match lhs.buffer() {
+            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => {
+                b.clone().slice(lhs_offset as u64..(lhs_offset + k) as u64)
+            }
+            _ => crate::bail!("fused argmax gemm: lhs must be f32"),
+        };
+        let n_groups = n.div_ceil(32);
+        let partial_val = VulkanStorage::new(&self.device, n_groups, DType::F32)?;
+        let partial_idx = VulkanStorage::new(&self.device, n_groups, DType::U32)?;
+        let out = VulkanStorage::new(&self.device, 1, DType::U32)?;
+        let pval_buf = match partial_val.buffer() {
+            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => crate::bail!("fused argmax gemm: partial val was created as F32"),
+        };
+        let pidx_buf = match partial_idx.buffer() {
+            crate::vulkan_backend::VulkanStorageBuffer::U32(b) => b.clone(),
+            _ => crate::bail!("fused argmax gemm: partial idx was created as U32"),
+        };
+        let out_buf = match out.buffer() {
+            crate::vulkan_backend::VulkanStorageBuffer::U32(b) => b.clone(),
+            _ => crate::bail!("fused argmax gemm: out was created as U32"),
+        };
+        let src = self.src_bytes();
+        let gparams = candle_vulkan_kernels::push_constants::FusedQuantGemmParams {
+            m: 1,
+            n: n as u64,
+            k: k as u64,
+        };
+        let rparams = candle_vulkan_kernels::ArgmaxReduceParams { n: n_groups as u64 };
+        let kernels = self.device.kernels();
+        if dp4a_q8_0 {
+            let lhsq = VulkanStorage::new(&self.device, k, DType::U8)?;
+            let lhsq_buf = match lhsq.buffer() {
+                crate::vulkan_backend::VulkanStorageBuffer::U8(b) => b.clone(),
+                _ => crate::bail!("fused argmax gemm: lhsq was created as U8"),
+            };
+            let scale = VulkanStorage::new(&self.device, 1, DType::F32)?;
+            let scale_buf = match scale.buffer() {
+                crate::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
+                _ => crate::bail!("fused argmax gemm: scale was created as F32"),
+            };
+            let qparams = candle_vulkan_kernels::UnaryParams {
+                count: k as u64,
+                extra: 0.0,
+            };
+            self.device.execute(move |cbb| {
+                candle_vulkan_kernels::call_quantize_lhs_i8(
+                    cbb, &kernels, &lhs_buf, &lhsq_buf, &scale_buf, &qparams,
+                )
+                .map_err(|e| e.to_string())?;
+                candle_vulkan_kernels::call_fused_q8_0_gemm_dp4a_argmax(
+                    cbb, &kernels, &lhsq_buf, &src, &scale_buf, &pval_buf, &pidx_buf, &gparams, n,
+                )
+                .map_err(|e| e.to_string())?;
+                candle_vulkan_kernels::call_argmax_reduce_slang(
+                    cbb, &kernels, &pval_buf, &pidx_buf, &out_buf, &rparams,
+                )
+                .map_err(|e| e.to_string())
+            })?;
+        } else if matches!(name, KernelName::FusedQ6kGemmArgmaxF32) {
+            // Same RADV ordering workaround as `fused_quant_gemm`: the Q6_K
+            // dispatch must run in its own command buffer, isolated from
+            // buffer transfers. Keep the argmax reduction in a separate
+            // pending batch afterwards (merged with the id readback copy) so
+            // the GPU still overlaps it with the CPU recording the next
+            // token, matching the unfused logits + argmax schedule.
+            self.device.synchronize()?;
+            let lhs_p = lhs_buf.clone();
+            let src_p = src.clone();
+            let pval_p = pval_buf.clone();
+            let pidx_p = pidx_buf.clone();
+            let kernels_p = kernels.clone();
+            self.device.execute(move |cbb| {
+                candle_vulkan_kernels::call_fused_quant_gemm_argmax_slang(
+                    cbb, &kernels_p, source, name, &lhs_p, &src_p, &pval_p, &pidx_p, &gparams, n,
+                )
+                .map_err(|e| e.to_string())
+            })?;
+            self.device.synchronize()?;
+            self.device.execute(move |cbb| {
+                candle_vulkan_kernels::call_argmax_reduce_slang(
+                    cbb, &kernels, &pval_buf, &pidx_buf, &out_buf, &rparams,
+                )
+                .map_err(|e| e.to_string())
+            })?;
+        } else {
+            self.device.execute(move |cbb| {
+                candle_vulkan_kernels::call_fused_quant_gemm_argmax_slang(
+                    cbb, &kernels, source, name, &lhs_buf, &src, &pval_buf, &pidx_buf, &gparams, n,
+                )
+                .map_err(|e| e.to_string())?;
+                candle_vulkan_kernels::call_argmax_reduce_slang(
+                    cbb, &kernels, &pval_buf, &pidx_buf, &out_buf, &rparams,
+                )
+                .map_err(|e| e.to_string())
+            })?;
+        }
+        Ok(Some(out))
+    }
+
     /// Fused gate/up dequant+GEMM with a SiLU*mul epilogue for a single-row
     /// (decode) lhs: the weight holds the concatenated `(2 * n_out, k)` gate
     /// and up rows, and the output is `silu(lhs @ gate^T) * (lhs @ up^T)`

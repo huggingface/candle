@@ -131,6 +131,13 @@ impl QMatMul {
         let _enter = self.span.enter();
         self.inner.forward_gate_up_silu(xs, inter)
     }
+
+    /// Fused projection + greedy argmax (see
+    /// `candle::quantized::QMatMul::forward_argmax`).
+    pub fn forward_argmax(&self, xs: &Tensor) -> Result<Tensor> {
+        let _enter = self.span.enter();
+        self.inner.forward_argmax(xs)
+    }
 }
 
 impl Module for QMatMul {

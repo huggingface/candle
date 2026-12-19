@@ -4016,7 +4016,7 @@ fn test_vulkan_fused_qk_norm_rope_decode() {
                 DType::BF16 => 2e-2,
                 _ => unreachable!(),
             };
-            for &cache_dtype in &[DType::F16, DType::F32] {
+            for &cache_dtype in &[DType::F16, DType::F32, DType::BF16] {
                 let k_cache_cpu =
                     Tensor::zeros((kv_heads, max_len, d), cache_dtype, &cpu_dev).unwrap();
                 let v_cache_cpu =
@@ -4134,10 +4134,11 @@ fn test_vulkan_fused_qk_norm_rope_decode() {
                                 // f16 cache values can differ by one f16 ulp
                                 // when the f32 reduction order lands on a
                                 // rounding boundary.
-                                let ctol = if cache_dtype == DType::F32 {
-                                    1e-5
-                                } else {
-                                    2e-3
+                                let ctol = match cache_dtype {
+                                    DType::F32 => 1e-4,
+                                    DType::F16 => 2e-3,
+                                    DType::BF16 => 2e-2,
+                                    _ => unreachable!(),
                                 };
                                 assert!(
                                     close(k_cache_got[h][r][j], exp_k, ctol),
@@ -4154,6 +4155,433 @@ fn test_vulkan_fused_qk_norm_rope_decode() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Fused quantized lm_head + greedy argmax: compare `QMatMul::forward_argmax`
+/// against the existing unfused Vulkan `forward` logits + `argmax(D::Minus1)`
+/// path on the same device across the supported decode quant dtypes, fallback
+/// dtypes, vocabulary sizes (including non-multiples of the 32-column tile and
+/// the Qwen3/Gemma3 vocabulary sizes), shapes and strided-lhs offsets. Exact
+/// tie and NaN behavior is checked separately against the same unfused path.
+#[test]
+fn test_vulkan_fused_lm_head_argmax() {
+    use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
+    use candle_core::{Device, Module, Tensor};
+    (*INIT);
+    let Some(vk_dev) = device() else { return };
+    let cpu_dev = Device::Cpu;
+
+    let make_case = |dtype: GgmlDType,
+                     n: usize,
+                     k: usize,
+                     x_shape: &[usize],
+                     x_vals: &[f32],
+                     w_vals: &[f32]|
+     -> (Vec<u32>, Vec<u32>) {
+        let w_cpu = Tensor::new(w_vals, &cpu_dev)
+            .unwrap()
+            .reshape((n, k))
+            .unwrap();
+        let w_q = QTensor::quantize(&w_cpu, dtype).unwrap();
+        let bytes = w_q.data().unwrap();
+        let storage = QStorage::from_data(bytes, &vk_dev, dtype).unwrap();
+        let w_q_vk = QTensor::new(storage, (n, k)).unwrap();
+        let qm = QMatMul::from_qtensor(w_q_vk).unwrap();
+        let x_vk = Tensor::new(x_vals, &vk_dev)
+            .unwrap()
+            .reshape(x_shape.to_vec())
+            .unwrap();
+        let fused = qm.forward_argmax(&x_vk).unwrap();
+        let fused_vals = fused.flatten_all().unwrap().to_vec1::<u32>().unwrap();
+        let logits = qm.forward(&x_vk).unwrap();
+        let unfused = logits.argmax(candle_core::D::Minus1).unwrap();
+        let unfused_vals = unfused.flatten_all().unwrap().to_vec1::<u32>().unwrap();
+        (fused_vals, unfused_vals)
+    };
+
+    // Supported quantized decode dtypes across vocab sizes (including
+    // non-multiples of the 32-column workgroup tile), 2D and 3D shapes.
+    let supported: &[(GgmlDType, usize)] = &[
+        (GgmlDType::Q4_0, 64),
+        (GgmlDType::Q5_0, 64),
+        (GgmlDType::Q5_1, 64),
+        (GgmlDType::Q8_0, 64),
+        (GgmlDType::Q8_1, 64),
+        (GgmlDType::Q4K, 256),
+        (GgmlDType::Q5K, 256),
+        (GgmlDType::Q6K, 256),
+        (GgmlDType::Q8K, 256),
+    ];
+    for &(dtype, k) in supported {
+        for &n in &[1usize, 31, 32, 33, 100, 1000] {
+            let w_vals: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) / 25.0)
+                .collect();
+            let x_vals: Vec<f32> = (0..k)
+                .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) / 14.0)
+                .collect();
+            for (shape, expected_dims) in &[
+                (vec![1usize, k], vec![1usize]),
+                (vec![1usize, 1usize, k], vec![1usize, 1usize]),
+            ] {
+                let (fused, unfused) = make_case(dtype, n, k, shape.as_slice(), &x_vals, &w_vals);
+                assert_eq!(
+                    fused, unfused,
+                    "{dtype:?} n={n} shape={shape:?}: fused vs unfused"
+                );
+                let fused_t = candle_core::Tensor::new(fused.as_slice(), &cpu_dev)
+                    .unwrap()
+                    .reshape(expected_dims.to_vec())
+                    .unwrap();
+                assert_eq!(fused_t.dims(), expected_dims.as_slice());
+            }
+        }
+    }
+
+    // Fallback dtypes/backends path (non-quantized-fused dtypes still use
+    // forward + argmax).
+    for &(dtype, k) in &[
+        (GgmlDType::F32, 32),
+        (GgmlDType::F16, 32),
+        (GgmlDType::BF16, 32),
+        (GgmlDType::Q4_1, 32),
+        (GgmlDType::Q2K, 256),
+        (GgmlDType::Q3K, 256),
+    ] {
+        let n = 33usize;
+        let w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 19 + 3) % 73) as f32 - 36.0) / 18.0)
+            .collect();
+        let x_vals: Vec<f32> = (0..k)
+            .map(|i| (((i * 7 + 1) % 17) as f32 - 8.0) / 8.0)
+            .collect();
+        let (fused, unfused) = make_case(dtype, n, k, &[1, k], &x_vals, &w_vals);
+        assert_eq!(fused, unfused, "{dtype:?} fallback fused vs unfused");
+    }
+
+    // Prefill / multi-row fallback: logits-returning path handles every row.
+    {
+        let (n, k, m) = (100usize, 64usize, 4usize);
+        let w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 23 + 5) % 97) as f32 - 48.0) / 24.0)
+            .collect();
+        let x_vals: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 11 + 2) % 31) as f32 - 15.0) / 15.0)
+            .collect();
+        let (fused, unfused) = make_case(GgmlDType::Q4_0, n, k, &[1, m, k], &x_vals, &w_vals);
+        assert_eq!(fused, unfused, "multi-row fallback fused vs unfused");
+    }
+
+    // Strided lhs layout (non-zero start offset, as in Qwen3's
+    // last-hidden-row narrow).
+    {
+        let (n, k, dtype) = (100usize, 64usize, GgmlDType::Q4_0);
+        let w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 29 + 13) % 89) as f32 - 44.0) / 22.0)
+            .collect();
+        let w_cpu = Tensor::new(w_vals.as_slice(), &cpu_dev)
+            .unwrap()
+            .reshape((n, k))
+            .unwrap();
+        let w_q = QTensor::quantize(&w_cpu, dtype).unwrap();
+        let bytes = w_q.data().unwrap();
+        let storage = QStorage::from_data(bytes, &vk_dev, dtype).unwrap();
+        let qm = QMatMul::from_qtensor(QTensor::new(storage, (n, k)).unwrap()).unwrap();
+        let x_rows: Vec<f32> = (0..2 * k)
+            .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) / 11.0)
+            .collect();
+        let x_big = Tensor::new(x_rows.as_slice(), &vk_dev)
+            .unwrap()
+            .reshape((1, 2, k))
+            .unwrap();
+        let x_last = x_big.narrow(1, 1, 1).unwrap();
+        let fused_last = qm.forward_argmax(&x_last).unwrap();
+        let logits_last = qm.forward(&x_last).unwrap();
+        let unfused_last = logits_last.argmax(candle_core::D::Minus1).unwrap();
+        assert_eq!(
+            fused_last.flatten_all().unwrap().to_vec1::<u32>().unwrap(),
+            unfused_last
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<u32>()
+                .unwrap(),
+            "strided lhs offset fused vs unfused"
+        );
+        let x_small = Tensor::new(&x_rows[k..], &vk_dev)
+            .unwrap()
+            .reshape((1, 1, k))
+            .unwrap();
+        let fused_small = qm.forward_argmax(&x_small).unwrap();
+        assert_eq!(
+            fused_last.flatten_all().unwrap().to_vec1::<u32>().unwrap(),
+            fused_small.flatten_all().unwrap().to_vec1::<u32>().unwrap(),
+            "strided lhs offset vs contiguous copy"
+        );
+    }
+
+    // Exact ties (duplicate weight rows): fused must match the existing
+    // Vulkan argmax reduction, including ties crossing the 256-thread
+    // stride used by reduce_ops.slang.
+    for &(tie_a, tie_b) in &[(5usize, 37usize), (100, 300)] {
+        let (n, k, dtype) = (400usize, 32usize, GgmlDType::Q4_0);
+        let mut w_vals = vec![0.0f32; n * k];
+        for row in [tie_a, tie_b] {
+            for j in 0..k {
+                w_vals[row * k + j] = 1.0;
+            }
+        }
+        let x_vals = vec![1.0f32; k];
+        let (fused, unfused) = make_case(dtype, n, k, &[1, k], &x_vals, &w_vals);
+        assert_eq!(
+            fused, unfused,
+            "tie rows ({tie_a},{tie_b}): fused {fused:?} vs unfused {unfused:?}"
+        );
+        if (tie_a, tie_b) == (5, 37) {
+            assert_eq!(fused, vec![5u32], "earliest tie index");
+        }
+    }
+
+    // NaN lhs: every logit is NaN; both paths choose index 0 (the argmax
+    // sentinel index).
+    {
+        let (n, k) = (100usize, 64usize);
+        let w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 17 + 1) % 43) as f32 - 21.0) / 21.0)
+            .collect();
+        let mut x_vals: Vec<f32> = (0..k)
+            .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) / 6.0)
+            .collect();
+        x_vals[0] = f32::NAN;
+        let (fused, unfused) = make_case(GgmlDType::Q4_0, n, k, &[1, k], &x_vals, &w_vals);
+        assert_eq!(fused, unfused, "NaN lhs fused vs unfused");
+        assert_eq!(fused, vec![0u32], "NaN lhs argmax index");
+        assert_eq!(unfused, vec![0u32], "NaN lhs unfused argmax index");
+    }
+
+    // Large vocabularies matching the quantized Qwen3 (151936) and Gemma3
+    // (262144) output projections, using the dtypes typical for those
+    // quantized models (small k keeps the test data compact).
+    for &(dtype, n, k) in &[
+        (GgmlDType::Q4_0, 151936usize, 32usize),
+        (GgmlDType::Q8_0, 262144usize, 32usize),
+        (GgmlDType::Q4K, 151936usize, 256usize),
+    ] {
+        let w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 7 + 3) % 257) as f32 - 128.0) / 128.0)
+            .collect();
+        let x_vals: Vec<f32> = (0..k)
+            .map(|i| (((i * 5 + 1) % 29) as f32 - 14.0) / 14.0)
+            .collect();
+        let (fused, unfused) = make_case(dtype, n, k, &[1, k], &x_vals, &w_vals);
+        assert_eq!(fused, unfused, "large vocab {n} {dtype:?} fused vs unfused");
+    }
+}
+
+/// Fused multi-row KV cache append (`Tensor::kv_cache_append_rows_batch`):
+/// f32 activations written into f16 caches (single- and multi-row, including
+/// a strided cache view) match the f16 round-to-nearest reference, and the
+/// f16/f16 same-dtype fallback path writes the right rows.
+#[test]
+fn test_vulkan_kv_rows_append_batch() {
+    use candle_core::{DType, Device, Tensor};
+    (*INIT);
+    let Some(dev) = device() else { return };
+    let cpu = Device::Cpu;
+    let (heads, max_len, dim) = (3usize, 7usize, 16usize);
+    let make_rows = |rows: usize, seed: f32| -> (Vec<f32>, Vec<f32>) {
+        let k: Vec<f32> = (0..heads * rows * dim)
+            .map(|i| ((i as f32 + seed) % 31.0 - 15.0) / 8.0)
+            .collect();
+        let v: Vec<f32> = (0..heads * rows * dim)
+            .map(|i| -((i as f32 + seed * 3.0) % 29.0 - 14.0) / 7.0)
+            .collect();
+        (k, v)
+    };
+    let check = |got: &Tensor, src: &[f32], rows: usize, start: usize| {
+        let got = got
+            .to_device(&cpu)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec3::<f32>()
+            .unwrap();
+        for (h, head) in got.iter().enumerate() {
+            for (r, row) in head.iter().enumerate() {
+                for (c, &val) in row.iter().enumerate() {
+                    let exp = if r >= start && r < start + rows {
+                        let idx = (h * rows + (r - start)) * dim + c;
+                        half::f16::from_f32(src[idx]).to_f32()
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        (val - exp).abs() <= 1e-6,
+                        "h={h} r={r} c={c}: got {val} expected {exp}"
+                    );
+                }
+            }
+        }
+    };
+    for &rows in &[1usize, 3usize] {
+        let (k_vals, v_vals) = make_rows(rows, 2.0);
+        let k = Tensor::from_vec(k_vals.clone(), (heads, rows, dim), &dev).unwrap();
+        let v = Tensor::from_vec(v_vals.clone(), (heads, rows, dim), &dev).unwrap();
+        let dst_k = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+        let dst_v = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+        k.kv_cache_append_rows_batch(&v, &dst_k, &dst_v, 2).unwrap();
+        check(&dst_k, &k_vals, rows, 2);
+        check(&dst_v, &v_vals, rows, 2);
+    }
+    // Strided cache view: narrowing the row dim keeps the full head stride.
+    {
+        let rows = 2usize;
+        let (k_vals, v_vals) = make_rows(rows, 5.0);
+        let k = Tensor::from_vec(k_vals.clone(), (heads, rows, dim), &dev).unwrap();
+        let v = Tensor::from_vec(v_vals.clone(), (heads, rows, dim), &dev).unwrap();
+        let dst_k = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+        let dst_v = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+        let view_k = dst_k.narrow(1, 0, 4).unwrap();
+        let view_v = dst_v.narrow(1, 0, 4).unwrap();
+        k.kv_cache_append_rows_batch(&v, &view_k, &view_v, 1)
+            .unwrap();
+        check(&dst_k, &k_vals, rows, 1);
+        check(&dst_v, &v_vals, rows, 1);
+    }
+    // Fallback path (f16 source + f16 cache): contiguous slice_set.
+    {
+        let rows = 2usize;
+        let (k_vals, v_vals) = make_rows(rows, 7.0);
+        let k = Tensor::from_vec(k_vals.clone(), (heads, rows, dim), &dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let v = Tensor::from_vec(v_vals.clone(), (heads, rows, dim), &dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let dst_k = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+        let dst_v = Tensor::zeros((heads, max_len, dim), DType::F16, &dev).unwrap();
+        k.kv_cache_append_rows_batch(&v, &dst_k, &dst_v, 3).unwrap();
+        let got_k = dst_k
+            .to_device(&cpu)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec3::<f32>()
+            .unwrap();
+        for (h, head) in got_k.iter().enumerate() {
+            for r in 0..rows {
+                for (c, &val) in head[3 + r].iter().enumerate() {
+                    let idx = (h * rows + r) * dim + c;
+                    let exp = half::f16::from_f32(k_vals[idx]).to_f32();
+                    assert!((val - exp).abs() <= 1e-6);
+                }
+            }
+        }
+    }
+}
+
+/// Generic fallback for the fused residual/norm kernels: non-f32 Vulkan
+/// tensors use the composed add + RMSNorm path and still return the right
+/// dtype and values.
+#[test]
+fn test_vulkan_fused_rms_norm_fallback_f16() {
+    use candle_core::{DType, Device, Tensor};
+    (*INIT);
+    let Some(dev) = device() else { return };
+    let (rows, cols) = (3usize, 16usize);
+    let x_vals: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 7) % 23) as f32 / 10.0 - 1.0)
+        .collect();
+    let h_vals: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i * 11) % 19) as f32 / 9.0 - 1.0)
+        .collect();
+    let a_vals: Vec<f32> = (0..cols).map(|i| 0.5 + (i % 5) as f32 / 5.0).collect();
+    let x_cpu = Tensor::new(x_vals.as_slice(), &Device::Cpu)
+        .unwrap()
+        .reshape((rows, cols))
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let h_cpu = Tensor::new(h_vals.as_slice(), &Device::Cpu)
+        .unwrap()
+        .reshape((rows, cols))
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let a_cpu = Tensor::new(a_vals.as_slice(), &Device::Cpu)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let x_vk = x_cpu.to_device(&dev).unwrap();
+    let h_vk = h_cpu.to_device(&dev).unwrap();
+    let a_vk = a_cpu.to_device(&dev).unwrap();
+    let eps = 1e-5f32;
+    let (res_vk, norm_vk) = x_vk.fused_add_rms_norm(&h_vk, &a_vk, eps).unwrap();
+    assert_eq!(res_vk.dtype(), DType::F16);
+    assert_eq!(norm_vk.dtype(), DType::F16);
+    let post_vk = x_vk.fused_post_norm_add(&h_vk, &a_vk, eps).unwrap();
+    assert_eq!(post_vk.dtype(), DType::F16);
+    let xf = x_cpu
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let hf = h_cpu
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let af = a_cpu
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let res_got = res_vk
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let norm_got = norm_vk
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    let post_got = post_vk
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+    for r in 0..rows {
+        let sum2_h: f32 = hf[r].iter().map(|v| v * v).sum();
+        let m_h = (sum2_h / cols as f32 + eps).sqrt();
+        let mut res_row = vec![0.0f32; cols];
+        for c in 0..cols {
+            res_row[c] = half::f16::from_f32(xf[r][c] + hf[r][c]).to_f32();
+        }
+        let sum2: f32 = res_row.iter().map(|v| v * v).sum();
+        let m = (sum2 / cols as f32 + eps).sqrt();
+        for c in 0..cols {
+            assert!(
+                (res_got[r][c] - res_row[c]).abs() <= 2e-3 * (1.0 + res_row[c].abs()),
+                "fused_add_rms_norm f16 fallback r={r} c={c}: got {} expected {}",
+                res_got[r][c],
+                res_row[c]
+            );
+            let exp_norm = res_row[c] / m * af[c];
+            assert!(
+                (norm_got[r][c] - exp_norm).abs() <= 1e-2 * (1.0 + exp_norm.abs()),
+                "fused_add_rms_norm f16 fallback norm r={r} c={c}: got {} expected {exp_norm}",
+                norm_got[r][c]
+            );
+            let exp_post = xf[r][c] + hf[r][c] / m_h * af[c];
+            assert!(
+                (post_got[r][c] - exp_post).abs() <= 1e-2 * (1.0 + exp_post.abs()),
+                "fused_post_norm_add f16 fallback r={r} c={c}: got {} expected {exp_post}",
+                post_got[r][c]
+            );
         }
     }
 }

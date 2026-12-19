@@ -12742,6 +12742,52 @@ impl VulkanStorage {
         }
     }
 
+    /// Return an f32 subbuffer view of `s` with the same contract as
+    /// [`Self::f16_head_rows_view`] (f32 head rows for the f32-cache fused
+    /// Q/K norm+RoPE+KV kernel).
+    fn f32_head_rows_view(
+        &self,
+        s: &VulkanStorage,
+        l: &Layout,
+        kv_stride: usize,
+    ) -> Result<BufferView<f32>> {
+        if s.dtype != DType::F32 {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv: k/v cache must be f32"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let dims = l.dims();
+        if dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv: k/v cache must be 3-d"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (heads, rows, cols) = (dims[0], dims[1], dims[2]);
+        let strides = l.stride();
+        if strides[2] != 1
+            || strides[1] != cols
+            || strides[0] != kv_stride
+            || kv_stride < rows * cols
+        {
+            return Err(Error::Vulkan(
+                "fused_qk_norm_rope_kv: k/v cache must have contiguous rows \
+                 (strides (kv_stride, cols, 1))"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let start = l.start_offset();
+        let len = heads.saturating_sub(1) * kv_stride + rows * cols;
+        match &s.buffer {
+            VulkanStorageBuffer::F32(b) => Ok(b.clone().slice(start as u64..(start + len) as u64)),
+            _ => Err(Error::Vulkan("dtype is F32".to_string().into())),
+        }
+    }
+
     /// Last-axis argsort: returns the `u32` indices that stably sort
     /// each row in ascending (`asc`) or descending order. NaN values
     /// sort last in both directions, matching the CPU reference in
@@ -13148,16 +13194,114 @@ impl VulkanStorage {
         Ok(())
     }
 
+    /// Fused multi-row KV cache append: copies `rows` f32 rows from
+    /// `(n_kv, rows, head_dim)` activation storage into the f16 caches
+    /// `(n_kv, max_len, head_dim)` starting at `dst_row`, converting to f16
+    /// in the copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_rows_append(
+        &self,
+        l: &Layout,
+        h: &VulkanStorage,
+        h_l: &Layout,
+        dst_k: &VulkanStorage,
+        dst_k_l: &Layout,
+        dst_v: &VulkanStorage,
+        dst_v_l: &Layout,
+        dst_row: usize,
+    ) -> Result<()> {
+        use candle_vulkan_kernels::KvRowsCopyParams;
+        let dims = l.dims();
+        let h_dims = h_l.dims();
+        if dims.len() != 3 || h_dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "kv_rows_append: src must be 3-d (n_kv, rows, d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (n_kv, rows, head_dim) = (dims[0], dims[1], dims[2]);
+        if h_dims != dims
+            || n_kv == 0
+            || rows == 0
+            || head_dim == 0
+            || l.shape().elem_count() != n_kv * rows * head_dim
+            || !l.is_contiguous()
+            || !h_l.is_contiguous()
+        {
+            return Err(Error::Vulkan(
+                "kv_rows_append: src must be contiguous matching (n_kv, rows, d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (dst_k_dims, dst_k_strides) = (dst_k_l.dims(), dst_k_l.stride());
+        let (dst_v_dims, dst_v_strides) = (dst_v_l.dims(), dst_v_l.stride());
+        if dst_k_dims.len() != 3 || dst_v_dims.len() != 3 {
+            return Err(Error::Vulkan(
+                "kv_rows_append: dsts must be 3-d (n_kv, max_len, d)"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (dst_heads, max_len, dst_d) = (dst_k_dims[0], dst_k_dims[1], dst_k_dims[2]);
+        let stride = dst_k_strides[0];
+        if dst_k_strides[1] != dst_d
+            || dst_k_strides[2] != 1
+            || stride < max_len * dst_d
+            || dst_heads != n_kv
+            || dst_d != head_dim
+            || dst_v_dims != dst_k_dims
+            || dst_v_strides[0] != stride
+            || dst_v_strides[1] != dst_d
+            || dst_v_strides[2] != 1
+            || dst_row
+                .checked_add(rows)
+                .map(|e| e > max_len)
+                .unwrap_or(true)
+        {
+            return Err(Error::Vulkan(
+                "kv_rows_append: dsts must match with contiguous rows \
+                 (strides (stride, d, 1), stride >= max_len * d) and rows in range"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        let (src_k, keep_k) = self.f32_view(self, l)?;
+        let (src_v, keep_v) = h.f32_view(h, h_l)?;
+        let dst_k_buf = dst_k.f16_head_rows_view(dst_k, dst_k_l, stride)?;
+        let dst_v_buf = dst_v.f16_head_rows_view(dst_v, dst_v_l, stride)?;
+        let params = KvRowsCopyParams {
+            heads: n_kv as u64,
+            rows: rows as u64,
+            head_dim: head_dim as u64,
+            dst_row: dst_row as u64,
+            dst_stride: stride as u64,
+        };
+        let kernels = self.device.kernels();
+        let total = 2 * n_kv * rows * head_dim;
+        let (src_k, src_v, dst_k_buf, dst_v_buf) = (src_k, src_v, dst_k_buf, dst_v_buf);
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_kv_rows_copy_slang(
+                cbb, &kernels, &src_k, &src_v, &dst_k_buf, &dst_v_buf, &params, total,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        drop((keep_k, keep_v));
+        Ok(())
+    }
+
     /// Fused decode Q/K per-head RMSNorm + rotary embedding and KV-cache row
     /// write.
     ///
     /// `q_l` is `(q_heads, head_dim)`, `k_l`/`v_l` are `(kv_heads, head_dim)`
     /// (any of f32/f16/bf16; converted to f32 views for the kernel), the
     /// alphas are `(head_dim,)` RMSNorm weights, and `cos_l`/`sin_l` hold the
-    /// `(head_dim / 2)` cos/sin values for the current position. The f16
-    /// `k_cache`/`v_cache` are `(kv_heads, max_len, head_dim)` with contiguous
-    /// rows and a uniform head stride; row `cache_row` is written (K with the
-    /// normalized+roped values, V converted to f16). Returns the f32
+    /// `(head_dim / 2)` cos/sin values for the current position. The f16 or
+    /// f32 `k_cache`/`v_cache` are `(kv_heads, max_len, head_dim)` with
+    /// contiguous rows and a uniform head stride; row `cache_row` is written
+    /// (K with the normalized+roped values, V converted to the cache dtype).
+    /// Returns the f32
     /// `(q_heads, head_dim)` and `(kv_heads, head_dim)` outputs converted back
     /// to the input dtypes.
     #[allow(clippy::too_many_arguments)]
@@ -13226,9 +13370,9 @@ impl VulkanStorage {
                     .into(),
             ));
         }
-        if k_cache.dtype != DType::F16 || v_cache.dtype != DType::F16 {
+        if !matches!(k_cache.dtype, DType::F16 | DType::F32) || v_cache.dtype != k_cache.dtype {
             return Err(Error::Vulkan(
-                "fused_qk_norm_rope_kv: k/v caches must be f16"
+                "fused_qk_norm_rope_kv: k/v caches must both be f16 or both f32"
                     .to_string()
                     .into(),
             ));
@@ -13280,8 +13424,6 @@ impl VulkanStorage {
         let (ka_buf, keep_ka) = self.f32_view(k_alpha, k_alpha_l)?;
         let (cos_buf, keep_cos) = self.f32_view(cos, cos_l)?;
         let (sin_buf, keep_sin) = self.f32_view(sin, sin_l)?;
-        let k_cache_buf = k_cache.f16_head_rows_view(k_cache, k_cache_l, stride)?;
-        let v_cache_buf = v_cache.f16_head_rows_view(v_cache, v_cache_l, stride)?;
         let q_out = VulkanStorage::new(&self.device, q_heads * head_dim, DType::F32)?;
         let k_out = VulkanStorage::new(&self.device, kv_heads * head_dim, DType::F32)?;
         let q_out_buf = match &q_out.buffer {
@@ -13316,30 +13458,62 @@ impl VulkanStorage {
         let total_rows = q_heads + 2 * kv_heads;
         let (q_buf, k_buf, v_buf, qa_buf, ka_buf, cos_buf, sin_buf) =
             (q_buf, k_buf, v_buf, qa_buf, ka_buf, cos_buf, sin_buf);
-        let (q_out_buf, k_out_buf, k_cache_buf, v_cache_buf) =
-            (q_out_buf, k_out_buf, k_cache_buf, v_cache_buf);
-        self.device.execute(move |cbb| {
-            candle_vulkan_kernels::call_qk_norm_rope_kv_slang(
-                cbb,
-                &kernels,
-                Source::QkNormRopeKv,
-                KernelName::QkNormRopeKv,
-                &q_buf,
-                &k_buf,
-                &v_buf,
-                &qa_buf,
-                &ka_buf,
-                &cos_buf,
-                &sin_buf,
-                &q_out_buf,
-                &k_out_buf,
-                &k_cache_buf,
-                &v_cache_buf,
-                &params,
-                total_rows,
-            )
-            .map_err(|e| e.to_string())
-        })?;
+        let (q_out_buf, k_out_buf) = (q_out_buf, k_out_buf);
+        match k_cache.dtype {
+            DType::F16 => {
+                let k_cache_buf = k_cache.f16_head_rows_view(k_cache, k_cache_l, stride)?;
+                let v_cache_buf = v_cache.f16_head_rows_view(v_cache, v_cache_l, stride)?;
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_qk_norm_rope_kv_slang(
+                        cbb,
+                        &kernels,
+                        Source::QkNormRopeKv,
+                        KernelName::QkNormRopeKv,
+                        &q_buf,
+                        &k_buf,
+                        &v_buf,
+                        &qa_buf,
+                        &ka_buf,
+                        &cos_buf,
+                        &sin_buf,
+                        &q_out_buf,
+                        &k_out_buf,
+                        &k_cache_buf,
+                        &v_cache_buf,
+                        &params,
+                        total_rows,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            DType::F32 => {
+                let k_cache_buf = k_cache.f32_head_rows_view(k_cache, k_cache_l, stride)?;
+                let v_cache_buf = v_cache.f32_head_rows_view(v_cache, v_cache_l, stride)?;
+                self.device.execute(move |cbb| {
+                    candle_vulkan_kernels::call_qk_norm_rope_kv_slang(
+                        cbb,
+                        &kernels,
+                        Source::QkNormRopeKvF32,
+                        KernelName::QkNormRopeKvF32,
+                        &q_buf,
+                        &k_buf,
+                        &v_buf,
+                        &qa_buf,
+                        &ka_buf,
+                        &cos_buf,
+                        &sin_buf,
+                        &q_out_buf,
+                        &k_out_buf,
+                        &k_cache_buf,
+                        &v_cache_buf,
+                        &params,
+                        total_rows,
+                    )
+                    .map_err(|e| e.to_string())
+                })?;
+            }
+            _ => unreachable!("cache dtype checked above"),
+        }
         drop((keep_q, keep_k, keep_v, keep_qa, keep_ka, keep_cos, keep_sin));
         let q_dtype = self.dtype;
         let k_dtype = k.dtype;

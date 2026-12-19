@@ -1947,3 +1947,42 @@ fn indexed_moe_forward_matches_reference_cpu() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn qmatmul_forward_argmax_cpu() -> Result<()> {
+    let device = Device::Cpu;
+    let (n, k) = (100usize, 64usize);
+    for dtype in [GgmlDType::Q4_0, GgmlDType::Q8_0, GgmlDType::F32] {
+        let mut w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        // Duplicate two rows so the argmax sees an exact tie.
+        for j in 0..k {
+            w_vals[3 * k + j] = w_vals[7 * k + j];
+        }
+        let w = Tensor::new(w_vals.as_slice(), &device)?.reshape((n, k))?;
+        let qt = quantized::QTensor::quantize(&w, dtype)?;
+        let qm = quantized::QMatMul::from_qtensor(qt)?;
+        for (shape, rows) in [
+            (vec![1usize, k], 1usize),
+            (vec![1, 1, k], 1),
+            (vec![1, 3, k], 3),
+        ] {
+            let x_vals: Vec<f32> = (0..rows * k)
+                .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) / 14.0)
+                .collect();
+            let x = Tensor::new(x_vals.as_slice(), &device)?.reshape(shape.clone())?;
+            let fused = qm.forward_argmax(&x)?;
+            let logits = qm.forward(&x)?;
+            let unfused = logits.argmax(candle_core::D::Minus1)?;
+            assert_eq!(fused.dtype(), DType::U32);
+            assert_eq!(fused.dims(), unfused.dims());
+            assert_eq!(
+                fused.flatten_all()?.to_vec1::<u32>()?,
+                unfused.flatten_all()?.to_vec1::<u32>()?,
+                "{dtype:?} x shape {shape:?}"
+            );
+        }
+    }
+    Ok(())
+}

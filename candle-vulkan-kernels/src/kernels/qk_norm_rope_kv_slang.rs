@@ -19,7 +19,7 @@ use crate::source::Source;
 /// position, `q_out`/`k_out` are the f32 outputs, and `k_cache`/`v_cache` are
 /// f16 `(kv_heads, max_len, d)` caches whose `cache_row` row is written.
 #[allow(clippy::too_many_arguments)]
-pub fn call_qk_norm_rope_kv_slang(
+pub fn call_qk_norm_rope_kv_slang<C>(
     cbb: &mut CommandRecorder<'_>,
     kernels: &AshKernels,
     source: Source,
@@ -33,8 +33,8 @@ pub fn call_qk_norm_rope_kv_slang(
     sin: &BufferView<f32>,
     q_out: &BufferView<f32>,
     k_out: &BufferView<f32>,
-    k_cache: &BufferView<half::f16>,
-    v_cache: &BufferView<half::f16>,
+    k_cache: &BufferView<C>,
+    v_cache: &BufferView<C>,
     params: &QkNormRopeKvParams,
     total_rows: usize,
 ) -> Result<(), VulkanKernelError> {

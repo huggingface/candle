@@ -26,6 +26,16 @@ impl QVulkanStorage {
         Ok(None)
     }
 
+    pub fn fused_argmax_gemm(
+        &self,
+        _lhs: &VulkanStorage,
+        _lhs_offset: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<Option<VulkanStorage>> {
+        Ok(None)
+    }
+
     pub fn device(&self) -> &VulkanDevice {
         &self.device
     }

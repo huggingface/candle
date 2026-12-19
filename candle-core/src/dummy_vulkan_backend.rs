@@ -94,6 +94,21 @@ impl VulkanStorage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn kv_rows_append(
+        &self,
+        _l: &Layout,
+        _h: &VulkanStorage,
+        _h_l: &Layout,
+        _dst_k: &VulkanStorage,
+        _dst_k_l: &Layout,
+        _dst_v: &VulkanStorage,
+        _dst_v_l: &Layout,
+        _row: usize,
+    ) -> Result<()> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_append_rows(
         &self,
         _l: &Layout,

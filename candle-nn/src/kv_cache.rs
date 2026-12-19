@@ -203,23 +203,29 @@ impl PreallocKvCache {
                 self.max_seq_len
             );
         }
-        // Convert once, then use the converted tensors for both paths.
-        let k = k.to_dtype(self.k.dtype())?;
-        let v = v.to_dtype(self.v.dtype())?;
-        // The Vulkan fused append requires f32 rows; f16 caches use the
-        // generic slice_set path below.
-        let use_fused = l == 1
+        // Vulkan f16 caches with f32 activations: fuse the f32 -> f16
+        // conversion into the row append (one dispatch for both caches,
+        // single- or multi-row). Other backends/dtypes (including CPU and
+        // non-f16 caches or non-f32 inputs) convert then slice_set.
+        let k_cache_dtype = self.k.dtype();
+        let v_cache_dtype = self.v.dtype();
+        let fused_vulkan = l > 0
             && k.dim(0)? == 1
             && self.k.dim(0)? == 1
-            && (!k.device().is_vulkan() || k.dtype() == DType::F32);
-        if use_fused {
-            // Single-row decode: one method call appends both cache rows.
-            let k_row = k.squeeze(0)?.squeeze(1)?;
-            let v_row = v.squeeze(0)?.squeeze(1)?;
+            && k.device().is_vulkan()
+            && k.dtype() == DType::F32
+            && v.dtype() == DType::F32
+            && k_cache_dtype == DType::F16
+            && v_cache_dtype == DType::F16;
+        if fused_vulkan {
+            let k_rows = k.squeeze(0)?;
+            let v_rows = v.squeeze(0)?;
             let dst_k = self.k.squeeze(0)?;
             let dst_v = self.v.squeeze(0)?;
-            k_row.kv_cache_append_rows(&v_row, &dst_k, &dst_v, self.seq_len)?;
+            k_rows.kv_cache_append_rows_batch(&v_rows, &dst_k, &dst_v, self.seq_len)?;
         } else {
+            let k = k.to_dtype(k_cache_dtype)?;
+            let v = v.to_dtype(v_cache_dtype)?;
             self.k.slice_set(&k.contiguous()?, 2, self.seq_len)?;
             self.v.slice_set(&v.contiguous()?, 2, self.seq_len)?;
         }
