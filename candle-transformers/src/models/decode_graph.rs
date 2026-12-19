@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
 use candle::vulkan_backend::{DecodeGraph, GraphParams};
+use candle::DType;
 #[cfg(feature = "vulkan")]
-use candle::{DType, Result, Tensor};
+use candle::{Result, Tensor};
 
 /// Per-slot activation arena size reserved when capturing a decode graph.
 /// The decode forward's activations are bump-allocated once during capture;
