@@ -1,6 +1,7 @@
 // Gradient parity for the fused softmax over the last dim and layer_norm, on
-// every device: each is checked against the composed (autograd-by-construction)
-// formulation on the same input. Taken from #4059, where they were written.
+// every device (the f64 test on every device with f64): each is checked against
+// the composed (autograd-by-construction) formulation on the same input. Taken
+// from #4059, where they were written.
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;
 
@@ -128,9 +129,15 @@ test_device!(
     layer_norm_bwd_gpu,
     layer_norm_bwd_metal
 );
-test_device!(
-    softmax_bwd_f64,
-    softmax_bwd_f64_cpu,
-    softmax_bwd_f64_gpu,
-    softmax_bwd_f64_metal
-);
+// Metal has no f64, so `Var::randn` fails before the op is reached: CPU and
+// CUDA only, rather than a Metal test that would check nothing.
+#[test]
+fn softmax_bwd_f64_cpu() -> Result<()> {
+    softmax_bwd_f64(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn softmax_bwd_f64_gpu() -> Result<()> {
+    softmax_bwd_f64(&Device::new_cuda(0)?)
+}
