@@ -638,7 +638,8 @@ impl VulkanStorage {
                 .checked_mul(std::mem::size_of::<T>())
                 .ok_or_else(|| Error::Vulkan("graph activation size overflow".into()))?
                 as u64;
-            let alignment = std::mem::align_of::<T>() as u64;
+            let alignment = (std::mem::align_of::<T>() as u64)
+                .max(device.min_storage_buffer_offset_alignment());
             let raw = match candle_vulkan_kernels::runtime::graph::capture_alloc_bytes(
                 bytes, alignment,
             ) {

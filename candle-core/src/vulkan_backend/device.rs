@@ -1320,6 +1320,17 @@ impl VulkanDevice {
         self.inner.context.properties.vendor_id
     }
 
+    /// `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (clamped to
+    /// at least 1). Graph arena slices used as storage buffer descriptors are
+    /// aligned to this so descriptor-buffer addresses stay valid.
+    pub(crate) fn min_storage_buffer_offset_alignment(&self) -> u64 {
+        self.inner
+            .context
+            .limits
+            .min_storage_buffer_offset_alignment
+            .max(1) as u64
+    }
+
     /// Human-readable physical device name reported by the Vulkan driver.
     pub fn adapter_name(&self) -> String {
         let name = &self.inner.context.properties.device_name;
