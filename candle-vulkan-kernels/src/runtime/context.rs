@@ -18,6 +18,11 @@ pub struct VulkanContextOptions {
     /// and required features support descriptor buffers; `Some(false)` forces
     /// the classic descriptor-pool path.
     pub descriptor_buffer: Option<bool>,
+    /// Override timeline-semaphore usage. `None` follows
+    /// `CANDLE_VULKAN_TIMELINE_SEMAPHORE` (default enabled when supported);
+    /// `Some(false)` leaves the feature disabled so graphs can fall back to
+    /// per-slot fences.
+    pub timeline_semaphore: Option<bool>,
 }
 
 /// Device capabilities used by kernel selection.
@@ -48,6 +53,7 @@ pub struct VulkanCapabilities {
     pub descriptor_buffer: bool,
     pub descriptor_buffer_offset_alignment: u64,
     pub descriptor_buffer_storage_size: u64,
+    pub timeline_semaphore: bool,
 }
 
 /// The process-wide Vulkan instance. The NVIDIA proprietary driver fails
@@ -256,6 +262,8 @@ impl VulkanContext {
         let bda_supported = supported.buffer_device_address.buffer_device_address != 0;
         let descriptor_buffer_ext = has_ext(vk::EXT_DESCRIPTOR_BUFFER_NAME);
         let descriptor_buffer_feature = supported.descriptor_buffer.descriptor_buffer != 0;
+        let timeline_ext = has_ext(vk::KHR_TIMELINE_SEMAPHORE_NAME);
+        let timeline_supported = supported.timeline_semaphore.timeline_semaphore != 0;
 
         let fp8_ext = has_ext(vk::EXT_SHADER_FLOAT8_NAME);
         let fp8 = fp8_ext && float8.shader_float8 != 0;
@@ -313,6 +321,22 @@ impl VulkanContext {
             && db_storage_size > 0;
         let db_requested = options.descriptor_buffer.unwrap_or(true);
         let descriptor_buffer = db_requested && db_available;
+        let timeline_requested = match options.timeline_semaphore {
+            Some(enabled) => enabled,
+            None => match std::env::var("CANDLE_VULKAN_TIMELINE_SEMAPHORE") {
+                Ok(value) => !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                ),
+                Err(_) => true,
+            },
+        };
+        let timeline_semaphore = timeline_requested && timeline_supported;
+        if timeline_requested && !timeline_supported {
+            tracing::debug!(
+                "timeline semaphore requested but unavailable (ext={timeline_ext} feature=0)"
+            );
+        }
         if db_requested && !db_available {
             tracing::debug!(
                 "descriptor buffer requested but unavailable (ext={descriptor_buffer_ext} feature={descriptor_buffer_feature} buffer_device_address={bda_supported} storage_size={db_storage_size})"
@@ -345,6 +369,10 @@ impl VulkanContext {
         push_ext(vk::NV_COOPERATIVE_MATRIX2_NAME, cm2);
         push_ext(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME, dp4a_ext);
         push_ext(vk::EXT_DESCRIPTOR_BUFFER_NAME, descriptor_buffer);
+        push_ext(
+            vk::KHR_TIMELINE_SEMAPHORE_NAME,
+            timeline_semaphore && timeline_ext,
+        );
         let extension_ptrs: Vec<*const i8> = enabled_extensions
             .iter()
             .map(|name| name.as_ptr())
@@ -385,6 +413,7 @@ impl VulkanContext {
         enabled.vulkan_memory_model.vulkan_memory_model_device_scope = vmm_ds as u32;
         enabled.buffer_device_address.buffer_device_address = descriptor_buffer as u32;
         enabled.descriptor_buffer.descriptor_buffer = descriptor_buffer as u32;
+        enabled.timeline_semaphore.timeline_semaphore = timeline_semaphore as u32;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -455,9 +484,10 @@ impl VulkanContext {
             } else {
                 0
             },
+            timeline_semaphore,
         };
         tracing::debug!(
-            "Initializing vulkan device '{}' (f8e4m3_native={fp8} bf16_native={bf16} descriptor_buffer={descriptor_buffer})",
+            "Initializing vulkan device '{}' (f8e4m3_native={fp8} bf16_native={bf16} descriptor_buffer={descriptor_buffer} timeline_semaphore={timeline_semaphore})",
             options.gpu_id
         );
         drop(_creation_guard);
@@ -520,6 +550,7 @@ struct FeatureChain {
     buffer_device_address: vk::PhysicalDeviceBufferDeviceAddressFeatures<'static>,
     vulkan_memory_model: vk::PhysicalDeviceVulkanMemoryModelFeatures<'static>,
     descriptor_buffer: vk::PhysicalDeviceDescriptorBufferFeaturesEXT<'static>,
+    timeline_semaphore: vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>,
 }
 
 impl FeatureChain {
@@ -542,6 +573,7 @@ impl FeatureChain {
             .push(&mut self.buffer_device_address)
             .push(&mut self.vulkan_memory_model)
             .push(&mut self.descriptor_buffer)
+            .push(&mut self.timeline_semaphore)
     }
 }
 

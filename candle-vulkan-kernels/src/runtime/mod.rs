@@ -13,6 +13,7 @@ pub mod descriptor;
 pub mod descriptor_buffer;
 #[doc(hidden)]
 pub mod fx;
+pub mod graph;
 pub mod pipeline;
 
 pub use allocator::GpuAllocator;
@@ -24,6 +25,11 @@ pub use descriptor::{
     DescriptorResources, DescriptorSetLayout, DescriptorSetRef,
 };
 pub use descriptor_buffer::{DescriptorBufferDevice, DescriptorBufferRing};
+pub use graph::{
+    Graph, GraphArena, GraphArenaLocation, GraphArenaRegion, GraphBuffer, GraphCaptureContext,
+    GraphConfig, GraphDescriptorStats, GraphParams, GraphReplay, GraphSyncMode,
+    GRAPH_PARAM_BLOCK_BYTES,
+};
 pub use pipeline::{create_compute_pipeline, ComputePipeline, PipelineCache};
 
 use ash::vk;

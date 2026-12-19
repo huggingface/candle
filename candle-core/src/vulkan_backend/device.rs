@@ -231,6 +231,7 @@ impl VulkanDevice {
             gpu_id,
             validation,
             descriptor_buffer: None,
+            timeline_semaphore: None,
         })
         .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let allocator =
@@ -1202,6 +1203,11 @@ impl VulkanDevice {
 
     pub fn kernels(&self) -> Arc<AshKernels> {
         self.inner.kernels.clone()
+    }
+
+    /// Vulkan context and allocator used by graph capture.
+    pub(crate) fn graph_resources(&self) -> (Arc<VulkanContext>, Arc<GpuAllocator>) {
+        (self.inner.context.clone(), self.inner.allocator.clone())
     }
 
     fn probe_coopmat_f16(

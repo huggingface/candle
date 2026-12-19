@@ -6,12 +6,16 @@ use float8::F8E4M3;
 use gpu_allocator::MemoryLocation;
 
 pub use crate::vulkan_backend::device::{PipedId, VBuf, VulkanDevice};
+pub use crate::vulkan_backend::graph::{
+    Graph, GraphConfig, GraphParams, GraphSyncMode, VulkanGraph,
+};
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 
 mod device;
+mod graph;
 
 /// Errors from the Vulkan backend.
 #[derive(thiserror::Error, Debug)]

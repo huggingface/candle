@@ -8,6 +8,7 @@ use super::buffer::{BufferView, GpuBuffer};
 use super::descriptor::{DescriptorBinding, DescriptorSetRef, MAX_DESCRIPTOR_BUFFERS};
 use super::descriptor_buffer::DescriptorBufferDevice;
 use super::fx::FxBuildHasher;
+use super::graph::GraphDescriptorRegion;
 use super::pipeline::ComputePipeline;
 use super::vk_ok;
 use crate::err::VulkanKernelError;
@@ -168,6 +169,7 @@ pub struct CommandRecorder<'a> {
     command_buffer: vk::CommandBuffer,
     descriptor_buffer: Option<DescriptorBufferDevice>,
     descriptor_slot: usize,
+    capture_region: Option<Arc<GraphDescriptorRegion>>,
     retained: Vec<Arc<GpuBuffer>>,
     descriptor_buffers: [vk::Buffer; MAX_DESCRIPTOR_BUFFERS],
     read_mask: u64,
@@ -192,11 +194,40 @@ impl<'a> CommandRecorder<'a> {
         command_buffer: vk::CommandBuffer,
         descriptor_buffer: Option<DescriptorBufferDevice>,
     ) -> Self {
+        Self::new_inner(device, command_buffer, descriptor_buffer, None)
+    }
+
+    /// Creates a recorder in graph-capture mode. Descriptor sets allocated
+    /// through the kernel dispatch helpers go into the persistent
+    /// `capture_region` instead of the per-batch descriptor ring, and host
+    /// data upload commands that would be baked into the replay are
+    /// rejected.
+    pub(crate) fn new_capture(
+        device: &'a ash::Device,
+        command_buffer: vk::CommandBuffer,
+        descriptor_buffer: Option<DescriptorBufferDevice>,
+        capture_region: Arc<GraphDescriptorRegion>,
+    ) -> Self {
+        Self::new_inner(
+            device,
+            command_buffer,
+            descriptor_buffer,
+            Some(capture_region),
+        )
+    }
+
+    fn new_inner(
+        device: &'a ash::Device,
+        command_buffer: vk::CommandBuffer,
+        descriptor_buffer: Option<DescriptorBufferDevice>,
+        capture_region: Option<Arc<GraphDescriptorRegion>>,
+    ) -> Self {
         Self {
             device,
             command_buffer,
             descriptor_buffer,
             descriptor_slot: 0,
+            capture_region,
             retained: Vec::new(),
             descriptor_buffers: [vk::Buffer::null(); MAX_DESCRIPTOR_BUFFERS],
             read_mask: 0,
@@ -228,6 +259,16 @@ impl<'a> CommandRecorder<'a> {
     pub fn descriptor_slot(&self) -> usize {
         self.descriptor_slot
     }
+
+    /// Whether this recorder is recording a captured graph.
+    pub fn is_capturing(&self) -> bool {
+        self.capture_region.is_some()
+    }
+
+    pub(crate) fn capture_descriptor_region(&self) -> Option<&Arc<GraphDescriptorRegion>> {
+        self.capture_region.as_ref()
+    }
+
     pub fn retain_buffer(&mut self, buffer: Arc<GpuBuffer>) {
         self.stats.retained_buffers = self.stats.retained_buffers.saturating_add(1);
         self.retained.push(buffer);
@@ -492,6 +533,12 @@ impl<'a> CommandRecorder<'a> {
         dst: &BufferView<T>,
         data: &[U],
     ) -> Result<(), VulkanKernelError> {
+        if self.capture_region.is_some() {
+            return Err(VulkanKernelError::Runtime(
+                "graph capture does not support update_buffer: dynamic values must go through GraphParams or a mapped buffer written before replay"
+                    .into(),
+            ));
+        }
         let len = std::mem::size_of_val(data);
         if !dst.offset().is_multiple_of(4) || !len.is_multiple_of(4) || len > 65536 {
             return Err(VulkanKernelError::Runtime(
@@ -538,6 +585,33 @@ impl<'a> CommandRecorder<'a> {
             self.device.cmd_pipeline_barrier(
                 self.command_buffer,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
+    }
+
+    /// Orders host writes (for example to a mapped `GraphParams` buffer)
+    /// before subsequent compute/transfer device accesses. Recorded at the
+    /// start of a captured graph command buffer so every replay observes
+    /// the host's latest parameter block.
+    pub fn host_write_barrier(&mut self) {
+        self.stats.barriers = self.stats.barriers.saturating_add(1);
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            );
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.command_buffer,
+                vk::PipelineStageFlags::HOST,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[barrier],

@@ -22,6 +22,7 @@ fn const_set_f32_roundtrip() {
         gpu_id,
         validation: cfg!(feature = "vulkan-debug"),
         descriptor_buffer: None,
+        timeline_semaphore: None,
     })
     .expect("vulkan context");
     let allocator = Arc::new(GpuAllocator::new(&context).expect("gpu allocator"));
@@ -84,6 +85,7 @@ fn record_bind_dedup_and_descriptor_cache_stats() {
         gpu_id,
         validation: cfg!(feature = "vulkan-debug"),
         descriptor_buffer: None,
+        timeline_semaphore: None,
     })
     .expect("vulkan context");
     let allocator = Arc::new(GpuAllocator::new(&context).expect("gpu allocator"));
@@ -261,6 +263,7 @@ fn test_context(descriptor_buffer: Option<bool>) -> Arc<VulkanContext> {
         gpu_id: test_gpu_id(),
         validation: cfg!(feature = "vulkan-debug"),
         descriptor_buffer,
+        timeline_semaphore: None,
     })
     .expect("vulkan context")
 }

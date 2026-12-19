@@ -27,6 +27,18 @@ pub fn buf_info<T>(buf: &BufferView<T>) -> BufferInfo<'_> {
     }
 }
 
+fn allocate_descriptor_set(
+    cbb: &CommandRecorder<'_>,
+    kernels: &AshKernels,
+    layout: &DescriptorSetLayout,
+    buffers: &[DescriptorBinding<'_>],
+) -> Result<DescriptorSetRef, VulkanKernelError> {
+    match cbb.capture_descriptor_region() {
+        Some(region) => region.allocate(layout, buffers),
+        None => kernels.descriptor_set(cbb.descriptor_slot(), layout, buffers),
+    }
+}
+
 pub fn descriptor_set(
     cbb: &mut CommandRecorder<'_>,
     kernels: &AshKernels,
@@ -35,7 +47,7 @@ pub fn descriptor_set(
 ) -> Result<DescriptorSetRef, VulkanKernelError> {
     if writes.is_empty() {
         cbb.set_descriptor_buffers(&[]);
-        return kernels.descriptor_set(cbb.descriptor_slot(), layout, &[]);
+        return allocate_descriptor_set(cbb, kernels, layout, &[]);
     }
     for (_, info) in writes {
         cbb.retain_buffer(info.buffer.clone());
@@ -49,7 +61,7 @@ pub fn descriptor_set(
         }
         let buffers = &buffers[..len];
         cbb.set_descriptor_buffers(buffers);
-        return kernels.descriptor_set(cbb.descriptor_slot(), layout, buffers);
+        return allocate_descriptor_set(cbb, kernels, layout, buffers);
     }
     // Rare >12-binding fallback keeps the allocation-based path.
     let buffers: Vec<DescriptorBinding<'_>> = writes
@@ -57,7 +69,7 @@ pub fn descriptor_set(
         .map(|(binding, info)| (*binding, info.buffer, info.offset, info.range))
         .collect();
     cbb.set_descriptor_buffers(&buffers);
-    kernels.descriptor_set(cbb.descriptor_slot(), layout, &buffers)
+    allocate_descriptor_set(cbb, kernels, layout, &buffers)
 }
 
 /// Loads `source`/`name`, binds `out` at descriptor set binding 0, and
