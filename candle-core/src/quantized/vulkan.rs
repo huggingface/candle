@@ -29,6 +29,16 @@ impl std::fmt::Debug for QVulkanStorage {
     }
 }
 
+/// Whether the legacy DP4A Q8_0 decode kernel is explicitly requested.
+/// Default is off: the fused f32 Q8_0 kernel is faster on both RADV and
+/// NVIDIA (measured 2.9 us vs 79 us on R9700 and 8.3 us vs 26.8 us on
+/// Blackwell for 1024x1024 decode); keep the DP4A path opt-in for tests.
+pub(crate) fn q8_0_dp4a_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("CANDLE_VULKAN_DP4A_Q8_0").is_some());
+    *ENABLED
+}
+
 /// Maps a quantized dtype to the dequantize kernel (source + name).
 fn dequantize_kernel(dtype: GgmlDType) -> (Source, KernelName) {
     match dtype {
@@ -389,10 +399,11 @@ impl QVulkanStorage {
             }
             _ => None,
         };
-        // DP4A Q8_0 decode path: single-row lhs quantized to i8, then an
-        // integer-dot GEMM, when the device supports the integer dot-product
-        // extension. Falls back to the exact f32 fused Q8_0 kernel otherwise.
-        let dp4a_q8_0 = self.dtype == GgmlDType::Q8_0
+        // Legacy DP4A Q8_0 decode path is opt-in (off by default): the exact
+        // fused f32 Q8_0 kernel is substantially faster on both RADV and
+        // NVIDIA for single-row decode.
+        let dp4a_q8_0 = q8_0_dp4a_enabled()
+            && self.dtype == GgmlDType::Q8_0
             && m_total == 1
             && k.is_multiple_of(32)
             && self.device.supports_dp4a();
