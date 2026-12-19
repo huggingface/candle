@@ -7,6 +7,12 @@ use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 #[derive(Debug, Clone)]
 pub struct VulkanDevice;
 
+impl VulkanDevice {
+    pub fn supports_f64(&self) -> bool {
+        false
+    }
+}
+
 #[derive(Debug)]
 pub struct VulkanStorage;
 
