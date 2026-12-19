@@ -117,6 +117,16 @@ impl RmsNorm {
         Ok(Self { weight, eps, span })
     }
 
+    /// The RMSNorm weight tensor.
+    pub fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+
+    /// The RMSNorm epsilon.
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
     /// Fused add + RMSNorm: computes `(x + h, RMSNorm(x + h) * self.weight)`.
     /// Uses the backend's fused kernel when available; the default is the
     /// composed implementation.

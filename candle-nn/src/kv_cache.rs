@@ -230,6 +230,38 @@ impl PreallocKvCache {
         ))
     }
 
+    /// The underlying pre-allocated key cache tensor
+    /// (`(b, num_kv_heads, max_seq_len, head_dim)`).
+    pub fn k_tensor(&self) -> &Tensor {
+        &self.k
+    }
+
+    /// The underlying pre-allocated value cache tensor
+    /// (`(b, num_kv_heads, max_seq_len, head_dim)`).
+    pub fn v_tensor(&self) -> &Tensor {
+        &self.v
+    }
+
+    /// Advances the sequence length after a backend fused kernel has written
+    /// `l` rows directly into the cache tensors, returning the accumulated
+    /// `(b, num_kv_heads, seq_len, head_dim)` views (the same views as
+    /// [`Self::append`]).
+    pub fn advance_prewritten(&mut self, l: usize) -> Result<(Tensor, Tensor)> {
+        if self.seq_len + l > self.max_seq_len {
+            candle::bail!(
+                "PreallocKvCache overflow: seq_len {} plus {} exceeds max_seq_len {}",
+                self.seq_len,
+                l,
+                self.max_seq_len
+            );
+        }
+        self.seq_len += l;
+        Ok((
+            self.k.narrow(2, 0, self.seq_len)?,
+            self.v.narrow(2, 0, self.seq_len)?,
+        ))
+    }
+
     pub fn seq_len(&self) -> usize {
         self.seq_len
     }

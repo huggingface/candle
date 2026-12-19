@@ -1666,6 +1666,200 @@ impl Tensor {
         probs.matmul(&v)?.reshape((num_heads, head_dim))
     }
 
+    /// Compose per-head RMSNorm and non-interleaved RoPE on the last dim of
+    /// a `(heads, head_dim)` tensor in f32 (fallback for the fused decode
+    /// kernel).
+    fn norm_rope_last_dim_f32(
+        &self,
+        alpha: &Self,
+        eps: f32,
+        cos: &Self,
+        sin: &Self,
+    ) -> Result<Self> {
+        let (_, head_dim) = self.dims2()?;
+        let half = head_dim / 2;
+        let x = self.to_dtype(DType::F32)?;
+        let alpha = alpha.to_dtype(DType::F32)?;
+        let cos = cos.to_dtype(DType::F32)?.reshape((1, half))?.contiguous()?;
+        let sin = sin.to_dtype(DType::F32)?.reshape((1, half))?.contiguous()?;
+        let normed = x.rms_norm_last_dim(&alpha, eps)?;
+        let x1 = normed.narrow(D::Minus1, 0, half)?.contiguous()?;
+        let x2 = normed.narrow(D::Minus1, half, half)?.contiguous()?;
+        let y1 = (x1.broadcast_mul(&cos)? - x2.broadcast_mul(&sin)?)?;
+        let y2 = (x1.broadcast_mul(&sin)? + x2.broadcast_mul(&cos)?)?;
+        Self::cat(&[&y1, &y2], D::Minus1)
+    }
+
+    /// Fused decode Q/K per-head RMSNorm + RoPE + KV-cache row write.
+    ///
+    /// `self` is Q `(q_heads, head_dim)`, `k`/`v` are `(kv_heads, head_dim)`,
+    /// `q_alpha`/`k_alpha` the per-head RMSNorm weights `(head_dim,)`, and
+    /// `cos`/`sin` the `(head_dim / 2)` rotation factors for the current
+    /// position. `k_cache`/`v_cache` are `(kv_heads, max_len, head_dim)`
+    /// caches; row `cache_row` receives the normalized+roped K and the V row
+    /// (converted to the cache dtype). Returns `(q_out, k_out)`.
+    ///
+    /// On Vulkan with contiguous f32/f16/bf16 inputs and f16 caches this is
+    /// one fused kernel (plus f32 conversions for non-f32 inputs); every
+    /// other case (other backends/dtypes/layouts, f32 caches) falls back to
+    /// the composed RMSNorm + RoPE + row write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_qk_norm_rope_decode(
+        &self,
+        k: &Self,
+        v: &Self,
+        q_alpha: &Self,
+        k_alpha: &Self,
+        eps: f32,
+        cos: &Self,
+        sin: &Self,
+        k_cache: &Self,
+        v_cache: &Self,
+        cache_row: usize,
+    ) -> Result<(Self, Self)> {
+        let (q_heads, head_dim) = self.dims2()?;
+        let (kv_heads, k_dim) = k.dims2()?;
+        let (v_heads, v_dim) = v.dims2()?;
+        if k_dim != head_dim || v_dim != head_dim || v_heads != kv_heads {
+            bail!(
+                "fused_qk_norm_rope_decode: q {:?}, k {:?}, v {:?} shape mismatch",
+                self.dims(),
+                k.dims(),
+                v.dims()
+            );
+        }
+        if q_heads == 0 || kv_heads == 0 || head_dim < 2 || head_dim % 2 != 0 {
+            bail!(
+                "fused_qk_norm_rope_decode: invalid head counts/dim: q_heads {q_heads}, \
+                 kv_heads {kv_heads}, head_dim {head_dim}"
+            );
+        }
+        if q_alpha.dims1()? != head_dim || k_alpha.dims1()? != head_dim {
+            bail!(
+                "fused_qk_norm_rope_decode: norm weights must be ({head_dim},), got {:?} and {:?}",
+                q_alpha.dims(),
+                k_alpha.dims()
+            );
+        }
+        let half = head_dim / 2;
+        if cos.elem_count() != half || sin.elem_count() != half {
+            bail!(
+                "fused_qk_norm_rope_decode: cos/sin must have {half} elements, got {} and {}",
+                cos.elem_count(),
+                sin.elem_count()
+            );
+        }
+        let (ck_heads, max_len, ck_dim) = k_cache.dims3()?;
+        let (cv_heads, cv_len, cv_dim) = v_cache.dims3()?;
+        if ck_heads != kv_heads
+            || cv_heads != kv_heads
+            || ck_dim != head_dim
+            || cv_dim != head_dim
+            || cv_len != max_len
+        {
+            bail!(
+                "fused_qk_norm_rope_decode: cache shape mismatch: k {:?}, v {:?}",
+                k_cache.dims(),
+                v_cache.dims()
+            );
+        }
+        if cache_row >= max_len {
+            bail!("fused_qk_norm_rope_decode: row {cache_row} out of range for cache length {max_len}");
+        }
+        let fused_dtype = |dt: DType| matches!(dt, DType::F32 | DType::F16 | DType::BF16);
+        if self.device().is_vulkan()
+            && fused_dtype(self.dtype())
+            && fused_dtype(k.dtype())
+            && fused_dtype(v.dtype())
+            && fused_dtype(q_alpha.dtype())
+            && fused_dtype(k_alpha.dtype())
+            && fused_dtype(cos.dtype())
+            && fused_dtype(sin.dtype())
+            && k_cache.dtype() == DType::F16
+            && v_cache.dtype() == DType::F16
+            && self.is_contiguous()
+            && k.is_contiguous()
+            && v.is_contiguous()
+            && q_alpha.is_contiguous()
+            && k_alpha.is_contiguous()
+            && cos.is_contiguous()
+            && sin.is_contiguous()
+            && k_cache.is_contiguous()
+            && v_cache.is_contiguous()
+        {
+            let (qs, ql) = self.storage_and_layout();
+            let (ks, kl) = k.storage_and_layout();
+            let (vs, vl) = v.storage_and_layout();
+            let (qas, qal) = q_alpha.storage_and_layout();
+            let (kas, kal) = k_alpha.storage_and_layout();
+            let (cs, cl) = cos.storage_and_layout();
+            let (ss, sl) = sin.storage_and_layout();
+            let (kcs, kcl) = k_cache.storage_and_layout();
+            let (vcs, vcl) = v_cache.storage_and_layout();
+            if let (
+                Storage::Vulkan(qv),
+                Storage::Vulkan(kv),
+                Storage::Vulkan(vv),
+                Storage::Vulkan(qav),
+                Storage::Vulkan(kav),
+                Storage::Vulkan(cv),
+                Storage::Vulkan(sv),
+                Storage::Vulkan(kcv),
+                Storage::Vulkan(vcv),
+            ) = (&*qs, &*ks, &*vs, &*qas, &*kas, &*cs, &*ss, &*kcs, &*vcs)
+            {
+                let (q_out, k_out) = qv.fused_qk_norm_rope_kv(
+                    ql, kv, kl, vv, vl, qav, qal, kav, kal, cv, cl, sv, sl, kcv, kcl, vcv, vcl,
+                    cache_row, eps as f64,
+                )?;
+                let q_out = from_storage(
+                    Storage::Vulkan(q_out),
+                    (q_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                );
+                let k_out = from_storage(
+                    Storage::Vulkan(k_out),
+                    (kv_heads, head_dim),
+                    BackpropOp::none(),
+                    false,
+                );
+                return Ok((q_out, k_out));
+            }
+        }
+        let q_f32 = self.norm_rope_last_dim_f32(q_alpha, eps, cos, sin)?;
+        let k_f32 = k.norm_rope_last_dim_f32(k_alpha, eps, cos, sin)?;
+        let cache_dtype = k_cache.dtype();
+        if v_cache.dtype() != cache_dtype {
+            bail!(
+                "fused_qk_norm_rope_decode: k/v cache dtype mismatch: {:?} vs {:?}",
+                k_cache.dtype(),
+                v_cache.dtype()
+            );
+        }
+        let q_out = if self.dtype() == DType::F32 {
+            q_f32
+        } else {
+            q_f32.to_dtype(self.dtype())?
+        };
+        let k_out = if k.dtype() == DType::F32 {
+            k_f32.clone()
+        } else {
+            k_f32.to_dtype(k.dtype())?
+        };
+        // Write the cache row from the unrounded f32 K result (matching the
+        // fused kernel) and convert V to the cache dtype.
+        let k_row = if cache_dtype == DType::F32 {
+            k_f32.unsqueeze(1)?.contiguous()?
+        } else {
+            k_f32.unsqueeze(1)?.to_dtype(cache_dtype)?.contiguous()?
+        };
+        let v_row = v.unsqueeze(1)?.to_dtype(cache_dtype)?.contiguous()?;
+        k_cache.slice_set(&k_row, 1, cache_row)?;
+        v_cache.slice_set(&v_row, 1, cache_row)?;
+        Ok((q_out, k_out))
+    }
+
     /// Append rows to a pre-allocated key/value cache.
     ///
     /// `self` and `v` are the `(num_kv_heads, head_dim)` key/value rows,

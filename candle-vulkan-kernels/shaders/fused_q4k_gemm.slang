@@ -122,3 +122,79 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         g_Out[col] = a0 + a1 + a2 + a3;
     }
 }
+
+static groupshared float gate_up_res[32];
+
+// Fused gate/up Q4_K decode GEMM with SiLU*mul epilogue; see main_gate_up
+// in fused_q4_0_gemm.slang (two 16-lane halves, gate then up).
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void main_gate_up(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID)
+{
+    uint64_t n = g_Params.n;
+    uint64_t k = g_Params.k;
+    uint local = localID.x;
+    uint is_up = (local >> 4u) & 1u;
+    uint col = groupID.y * 16u + (local & 15u);
+    bool in_range = col < n;
+    uint kblocks = k / 256u;
+    uint row = col + is_up * uint(n);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint bb = 0u; bb < kblocks; ++bb)
+    {
+        uint lbase = bb * 256u;
+        for (uint j = 0u; j < 8u; ++j)
+        {
+            uint gidx = lbase + local * 8u + j;
+            lhs_l2s[local * 8u + j] = (gidx < k) ? g_Lhs[gidx] : 0.0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (in_range)
+        {
+            uint off = (row * kblocks + bb) * 144u;
+            float d =
+                f16_bits_to_f32(uint16_t(g_W[off]) | (uint16_t(g_W[off + 1u]) << 8u));
+            float mn =
+                f16_bits_to_f32(uint16_t(g_W[off + 2u]) | (uint16_t(g_W[off + 3u]) << 8u));
+            for (uint s = 0u; s < 8u; ++s)
+            {
+                uint2 sm = get_scale_min_k4(s, off);
+                float d1 = d * float(sm.x);
+                float m1 = mn * float(sm.y);
+                uint qbyte0 = off + 16u + 32u * (s / 2u);
+                uint k0 = s * 32u;
+                if ((s & 1u) == 0u)
+                {
+                    for (uint i = 0u; i < 32u; ++i)
+                    {
+                        float val = lhs_l2s[k0 + i] * (d1 * float(g_W[qbyte0 + i] & 0xFu) - m1);
+                        uint r = i & 3u;
+                        if (r == 0u) { a0 += val; }
+                        else if (r == 1u) { a1 += val; }
+                        else if (r == 2u) { a2 += val; }
+                        else { a3 += val; }
+                    }
+                }
+                else
+                {
+                    for (uint i = 0u; i < 32u; ++i)
+                    {
+                        float val = lhs_l2s[k0 + i] * (d1 * float((g_W[qbyte0 + i] >> 4) & 0xFu) - m1);
+                        uint r = i & 3u;
+                        if (r == 0u) { a0 += val; }
+                        else if (r == 1u) { a1 += val; }
+                        else if (r == 2u) { a2 += val; }
+                        else { a3 += val; }
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    gate_up_res[local] = a0 + a1 + a2 + a3;
+    GroupMemoryBarrierWithGroupSync();
+    if ((is_up == 0u) && in_range)
+    {
+        g_Out[col] = silu(gate_up_res[local]) * gate_up_res[local + 16u];
+    }
+}

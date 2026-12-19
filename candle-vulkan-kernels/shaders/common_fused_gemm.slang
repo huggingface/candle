@@ -11,3 +11,10 @@ public struct Params
     public uint64_t n;
     public uint64_t k;
 };
+
+// SiLU activation used by the fused gate/up+SiLU*mul epilogue; matches
+// the standalone `unary` silu entry point.
+public float silu(float x)
+{
+    return x / (1.0 + exp(-x));
+}

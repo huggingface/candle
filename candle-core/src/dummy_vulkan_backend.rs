@@ -68,6 +68,32 @@ impl VulkanStorage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn fused_qk_norm_rope_kv(
+        &self,
+        _q_l: &Layout,
+        _k: &VulkanStorage,
+        _k_l: &Layout,
+        _v: &VulkanStorage,
+        _v_l: &Layout,
+        _q_alpha: &VulkanStorage,
+        _q_alpha_l: &Layout,
+        _k_alpha: &VulkanStorage,
+        _k_alpha_l: &Layout,
+        _cos: &VulkanStorage,
+        _cos_l: &Layout,
+        _sin: &VulkanStorage,
+        _sin_l: &Layout,
+        _k_cache: &VulkanStorage,
+        _k_cache_l: &Layout,
+        _v_cache: &VulkanStorage,
+        _v_cache_l: &Layout,
+        _cache_row: usize,
+        _eps: f64,
+    ) -> Result<(Self, Self)> {
+        Err(Error::NotCompiledWithVulkanSupport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_append_rows(
         &self,
         _l: &Layout,

@@ -686,6 +686,7 @@ const POST_RMS_NORM_ADD_SPV: &[u8] =
 const DECODE_ATTENTION_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/decode_attention.spv"));
 const KV_ROW_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kv_row_copy.spv"));
+const QK_NORM_ROPE_KV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qk_norm_rope_kv.spv"));
 const LAYER_NORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm.spv"));
 const SIGMOID_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sigmoid.spv"));
 const SOFTMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softmax.spv"));
@@ -942,6 +943,7 @@ pub enum Source {
     AddRmsNorm,
     PostRmsNormAdd,
     KvRowCopy,
+    QkNormRopeKv,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1406,8 +1408,18 @@ impl Source {
             | KernelName::FusedQ5kGemmMF32
             | KernelName::FusedQ8kGemmMF32
             | KernelName::FusedQ6kGemmF32
-            | KernelName::FusedQ6kGemmMF32 => 24,
+            | KernelName::FusedQ6kGemmMF32
+            | KernelName::FusedQ40GemmGateUpF32
+            | KernelName::FusedQ4kGemmGateUpF32
+            | KernelName::FusedQ50GemmGateUpF32
+            | KernelName::FusedQ51GemmGateUpF32
+            | KernelName::FusedQ80GemmGateUpF32
+            | KernelName::FusedQ81GemmGateUpF32
+            | KernelName::FusedQ5kGemmGateUpF32
+            | KernelName::FusedQ6kGemmGateUpF32
+            | KernelName::FusedQ8kGemmGateUpF32 => 24,
             KernelName::FusedQ80GemmDp4aF32 => 24,
+            KernelName::QkNormRopeKv => 48,
             KernelName::FusedQ2kMoeGemmF32
             | KernelName::FusedQ3kMoeGemmF32
             | KernelName::FusedQ4kMoeGemmF32
@@ -1726,6 +1738,7 @@ impl Source {
             Self::AddRmsNorm => ADD_RMS_NORM_SPV,
             Self::PostRmsNormAdd => POST_RMS_NORM_ADD_SPV,
             Self::KvRowCopy => KV_ROW_COPY_SPV,
+            Self::QkNormRopeKv => QK_NORM_ROPE_KV_SPV,
             Self::LayerNorm => LAYER_NORM_SPV,
             Self::Sigmoid => SIGMOID_SPV,
             Self::Softmax => SOFTMAX_SPV,
@@ -2061,6 +2074,7 @@ impl AsRef<str> for Source {
             Self::AddRmsNorm => "add_rms_norm",
             Self::PostRmsNormAdd => "post_rms_norm_add",
             Self::KvRowCopy => "kv_row_copy",
+            Self::QkNormRopeKv => "qk_norm_rope_kv",
             Self::LayerNorm => "layer_norm",
             Self::Sigmoid => "sigmoid",
             Self::Softmax => "softmax",

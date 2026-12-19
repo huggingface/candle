@@ -124,6 +124,15 @@ impl QMatMul {
     }
 }
 
+impl QMatMul {
+    /// Fused gate/up projection + SiLU*mul (see
+    /// `candle::quantized::QMatMul::forward_gate_up_silu`).
+    pub fn forward_gate_up_silu(&self, xs: &Tensor, inter: usize) -> Result<Tensor> {
+        let _enter = self.span.enter();
+        self.inner.forward_gate_up_silu(xs, inter)
+    }
+}
+
 impl Module for QMatMul {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let _enter = self.span.enter();
