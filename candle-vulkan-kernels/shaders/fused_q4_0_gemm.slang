@@ -50,3 +50,51 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     }
     g_Out[col] = a0 + a1;
 }
+
+static groupshared float gate_up_res[32];
+
+// Fused gate/up Q4_0 decode GEMM with SiLU*mul epilogue:
+// out[col] = silu(gate[col]) * up[col], where gate uses weight row col and
+// up uses weight row col + n (n = gate/up output columns). The workgroup's
+// two 16-lane halves compute the gate rows (lanes 0..15) and the up rows
+// (lanes 16..31) for the same 16 output columns, so each half accesses
+// consecutive weight rows; a groupshared barrier combines them.
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void main_gate_up(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID)
+{
+    uint64_t n = g_Params.n;
+    uint64_t k = g_Params.k;
+    uint local = localID.x;
+    uint is_up = (local >> 4u) & 1u;
+    uint col = groupID.y * 16u + (local & 15u);
+    bool in_range = col < n;
+    uint kblocks = k / 32u;
+    float a0 = 0.0f, a1 = 0.0f;
+    if (in_range)
+    {
+        uint row = col + is_up * uint(n);
+        uint row_base = row * kblocks * 18u;
+        for (uint bb = 0u; bb < kblocks; ++bb)
+        {
+            uint off = row_base + bb * 18u;
+            float d =
+                f16_bits_to_f32(uint16_t(g_W[off]) | (uint16_t(g_W[off + 1u]) << 8u));
+            uint k0 = bb * 32u;
+            for (uint j = 0u; j < 16u; ++j)
+            {
+                uint q = g_W[off + 2u + j];
+                float x0 = float(int(q & 0x0Fu)) - 8.0;
+                float x1 = float(int((q >> 4u) & 0x0Fu)) - 8.0;
+                a0 += g_Lhs[k0 + j] * (x0 * d);
+                a1 += g_Lhs[k0 + 16u + j] * (x1 * d);
+            }
+        }
+    }
+    gate_up_res[local] = a0 + a1;
+    GroupMemoryBarrierWithGroupSync();
+    if ((is_up == 0u) && in_range)
+    {
+        g_Out[col] = silu(gate_up_res[local]) * gate_up_res[local + 16u];
+    }
+}

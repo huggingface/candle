@@ -511,6 +511,85 @@ impl QVulkanStorage {
         Ok(out)
     }
 
+    /// Fused gate/up dequant+GEMM with a SiLU*mul epilogue for a single-row
+    /// (decode) lhs: the weight holds the concatenated `(2 * n_out, k)` gate
+    /// and up rows, and the output is `silu(lhs @ gate^T) * (lhs @ up^T)`
+    /// of `n_out` elements. Returns `Ok(None)` for weight dtypes whose decode
+    /// kernel has no gate/up variant so the caller falls back to the unfused
+    /// path.
+    pub fn fused_gate_up_silu_gemm(
+        &self,
+        lhs: &VulkanStorage,
+        lhs_offset: usize,
+        n_out: usize,
+        k: usize,
+    ) -> Result<Option<VulkanStorage>> {
+        let (source, name) = match (self.dtype, k) {
+            (GgmlDType::Q4_0, k) if k.is_multiple_of(32) => {
+                (Source::FusedQ40Gemm, KernelName::FusedQ40GemmGateUpF32)
+            }
+            (GgmlDType::Q4K, k) if k.is_multiple_of(256) => {
+                (Source::FusedQ4kGemm, KernelName::FusedQ4kGemmGateUpF32)
+            }
+            (GgmlDType::Q5_0, k) if k.is_multiple_of(32) => {
+                (Source::FusedQ50Gemm, KernelName::FusedQ50GemmGateUpF32)
+            }
+            (GgmlDType::Q5_1, k) if k.is_multiple_of(32) => {
+                (Source::FusedQ51Gemm, KernelName::FusedQ51GemmGateUpF32)
+            }
+            (GgmlDType::Q8_0, k) if k.is_multiple_of(32) => {
+                (Source::FusedQ80Gemm, KernelName::FusedQ80GemmGateUpF32)
+            }
+            (GgmlDType::Q8_1, k) if k.is_multiple_of(32) => {
+                (Source::FusedQ81Gemm, KernelName::FusedQ81GemmGateUpF32)
+            }
+            (GgmlDType::Q5K, k) if k.is_multiple_of(256) => {
+                (Source::FusedQ5kGemm, KernelName::FusedQ5kGemmGateUpF32)
+            }
+            (GgmlDType::Q6K, k) if k.is_multiple_of(256) => {
+                (Source::FusedQ6kGemm, KernelName::FusedQ6kGemmGateUpF32)
+            }
+            (GgmlDType::Q8K, k) if k.is_multiple_of(256) => {
+                (Source::FusedQ8kGemm, KernelName::FusedQ8kGemmGateUpF32)
+            }
+            _ => return Ok(None),
+        };
+        let lhs_buf = match lhs.buffer() {
+            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => {
+                b.clone().slice(lhs_offset as u64..(lhs_offset + k) as u64)
+            }
+            _ => crate::bail!("fused gate-up gemm: lhs must be f32"),
+        };
+        let out = VulkanStorage::new(&self.device, n_out, DType::F32)?;
+        let dst = match out.buffer() {
+            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
+            _ => crate::bail!("fused gate-up gemm: out was created as F32"),
+        };
+        let src = self.src_bytes();
+        let params = candle_vulkan_kernels::push_constants::FusedQuantGemmParams {
+            m: 1,
+            n: n_out as u64,
+            k: k as u64,
+        };
+        let kernels = self.device.kernels();
+        // Isolate the Q6_K gate/up dispatch for the same RADV ordering bug as
+        // `fused_quant_gemm`.
+        let isolated = matches!(name, KernelName::FusedQ6kGemmGateUpF32);
+        if isolated {
+            self.device.synchronize()?;
+        }
+        self.device.execute(move |cbb| {
+            candle_vulkan_kernels::call_fused_quant_gemm_slang(
+                cbb, &kernels, source, name, &lhs_buf, &src, &dst, &params, 1, n_out,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        if isolated {
+            self.device.synchronize()?;
+        }
+        Ok(Some(out))
+    }
+
     /// Quantized prefill GEMM using VK_NV_cooperative_matrix2 block loads:
     /// the raw Q4_0/Q4_1/Q5_0/Q8_0/Q4K/Q5K/Q6K blocks are decoded
     /// in-register by the cooperative-matrix load, so the weights are never

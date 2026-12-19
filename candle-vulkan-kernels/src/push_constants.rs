@@ -418,6 +418,25 @@ pub struct ConvParams {
     pub dilation: u64,
 }
 
+/// `qk_norm_rope_kv` shader: `Params { uint64_t head_dim; uint64_t q_heads;
+/// uint64_t kv_heads; uint64_t cache_stride; uint64_t cache_row; float eps; }`.
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
+pub struct QkNormRopeKvParams {
+    /// Head dimension (last dim).
+    pub head_dim: u64,
+    /// Number of query heads.
+    pub q_heads: u64,
+    /// Number of key/value heads.
+    pub kv_heads: u64,
+    /// Element stride between consecutive cache heads.
+    pub cache_stride: u64,
+    /// Cache row written by the fused append.
+    pub cache_row: u64,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+}
+
 /// `rope` shader: `Params { uint64_t bh; uint64_t t; uint64_t d;
 /// uint64_t h; uint64_t cs_stride; }`.
 #[repr(C)]

@@ -3758,3 +3758,402 @@ fn test_vulkan_dp4a_q8_0_gemm() {
         &bads[..bads.len().min(8)]
     );
 }
+
+/// Fused quantized gate/up GEMM + SiLU*mul epilogue: for every supported
+/// decode dtype (and the fallback dtypes) quantize a concatenated
+/// `(2 * inter, k)` gate/up weight, run `forward_gate_up_silu` on Vulkan and
+/// compare against the dequantized CPU reference `silu(gate) * up`. Also
+/// checks the multi-row (prefill) fallback.
+#[test]
+fn test_vulkan_fused_gate_up_silu_gemm() {
+    use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
+    use candle_core::{DType, Device, Tensor};
+    (*INIT);
+    let Some(vk_dev) = device() else { return };
+    let cpu_dev = Device::Cpu;
+    let supported = [
+        GgmlDType::Q4_0,
+        GgmlDType::Q4K,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+        GgmlDType::Q8_0,
+        GgmlDType::Q8_1,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8K,
+    ];
+    let fallback = [
+        GgmlDType::F32,
+        GgmlDType::F16,
+        GgmlDType::BF16,
+        GgmlDType::Q4_1,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+    ];
+    let run_case = |dtype: GgmlDType, k: usize, inter: usize, m: usize, x_3d: bool| -> f32 {
+        let n = 2 * inter;
+        let w_vals: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let x_vals: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 13) % 29) as f32 - 14.0) / 14.0)
+            .collect();
+        let w_cpu = Tensor::new(w_vals.as_slice(), &cpu_dev)
+            .unwrap()
+            .reshape((n, k))
+            .unwrap();
+        let x_shape: candle_core::Shape = if x_3d {
+            (1, m, k).into()
+        } else {
+            (m, k).into()
+        };
+        let x_ref = Tensor::new(x_vals.as_slice(), &cpu_dev)
+            .unwrap()
+            .reshape((m, k))
+            .unwrap();
+        let w_q_cpu = QTensor::quantize(&w_cpu, dtype).unwrap();
+        let w_deq = w_q_cpu.dequantize(&cpu_dev).unwrap();
+        let gate_w = w_deq.narrow(0, 0, inter).unwrap();
+        let up_w = w_deq.narrow(0, inter, inter).unwrap();
+        let gate_ref = x_ref.matmul(&gate_w.t().unwrap()).unwrap();
+        let up_ref = x_ref.matmul(&up_w.t().unwrap()).unwrap();
+        let expected = gate_ref.silu().unwrap().mul(&up_ref).unwrap();
+        let expected_vals = expected
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let bytes = w_q_cpu.data().unwrap();
+        let storage = QStorage::from_data(bytes, &vk_dev, dtype).unwrap();
+        let w_q_vk = QTensor::new(storage, (n, k)).unwrap();
+        let qm = QMatMul::from_qtensor(w_q_vk).unwrap();
+        let x_vk = Tensor::new(x_vals.as_slice(), &vk_dev)
+            .unwrap()
+            .reshape(x_shape)
+            .unwrap();
+        let out = qm.forward_gate_up_silu(&x_vk, inter).unwrap();
+        let expected_dims: Vec<usize> = if x_3d {
+            vec![1, m, inter]
+        } else {
+            vec![m, inter]
+        };
+        assert_eq!(out.shape().dims(), expected_dims.as_slice());
+        let got_vals = out
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(got_vals.len(), expected_vals.len());
+        got_vals
+            .iter()
+            .zip(expected_vals.iter())
+            .map(|(a, b)| (a - b).abs() / (b.abs() + 1.0))
+            .fold(0.0f32, f32::max)
+    };
+    for &(k, inter) in &[(256usize, 64usize), (256, 100), (512, 96)] {
+        for dtype in supported.iter().chain(fallback.iter()).copied() {
+            let max_err = run_case(dtype, k, inter, 1, true);
+            let tol = 2e-3;
+            assert!(
+                max_err <= tol,
+                "fused gate-up {dtype:?} k={k} inter={inter} decode max_err {max_err} exceeds {tol}"
+            );
+            tracing::debug!(
+                "Vulkan device {} fused gate-up {dtype:?} k={k} inter={inter} decode OK (max_err={max_err})",
+                *GPU_ID
+            );
+        }
+    }
+    // Prefill (m > 1) and 2D decode fallbacks.
+    for dtype in [GgmlDType::Q4_0, GgmlDType::Q4K, GgmlDType::F32] {
+        let max_err = run_case(dtype, 256, 64, 4, false);
+        assert!(
+            max_err <= 2e-3,
+            "fused gate-up {dtype:?} prefill fallback max_err {max_err} exceeds 2e-3"
+        );
+        let max_err = run_case(dtype, 256, 64, 1, false);
+        assert!(
+            max_err <= 2e-3,
+            "fused gate-up {dtype:?} 2D decode max_err {max_err} exceeds 2e-3"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn norm_rope_ref(
+    rows: &[Vec<f32>],
+    alpha: &[f32],
+    eps: f32,
+    cos: &[f32],
+    sin: &[f32],
+) -> Vec<Vec<f32>> {
+    let d = alpha.len();
+    let half = d / 2;
+    rows.iter()
+        .map(|row| {
+            let sum2: f32 = row.iter().map(|v| v * v).sum();
+            let m = (sum2 / d as f32 + eps).sqrt();
+            let mut out = vec![0.0f32; d];
+            for j in 0..half {
+                let x1 = (row[j] / m) * alpha[j];
+                let x2 = (row[j + half] / m) * alpha[j + half];
+                out[j] = x1 * cos[j] - x2 * sin[j];
+                out[j + half] = x1 * sin[j] + x2 * cos[j];
+            }
+            out
+        })
+        .collect()
+}
+
+fn round_to_dtype(v: f32, dtype: DType) -> f32 {
+    match dtype {
+        DType::F16 => half::f16::from_f32(v).to_f32(),
+        DType::BF16 => half::bf16::from_f32(v).to_f32(),
+        _ => v,
+    }
+}
+
+/// Fused decode Q/K per-head RMSNorm + RoPE + F16 KV-cache row write: compare
+/// the fused Vulkan outputs/cache rows against the unfused reference over
+/// several head-count/head-dim configurations, positions/cache rows, input
+/// dtypes and cache dtypes (f16 fused, f32 fallback).
+#[test]
+fn test_vulkan_fused_qk_norm_rope_decode() {
+    use candle_core::{DType, Device, Tensor};
+    (*INIT);
+    let Some(vk_dev) = device() else { return };
+    let cpu_dev = Device::Cpu;
+    let eps = 1e-6f32;
+    let max_len = 8usize;
+    let positions = [(0usize, 0usize), (1, 2), (3, 4), (5, 6)];
+    for &(q_heads, kv_heads, d) in &[
+        (4usize, 2usize, 64usize),
+        (8, 4, 128),
+        (4, 4, 32),
+        (6, 1, 64),
+        (3, 2, 256),
+    ] {
+        let half = d / 2;
+        for &dtype in &[DType::F32, DType::F16, DType::BF16] {
+            let q_vals: Vec<f32> = (0..q_heads * d)
+                .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) / 11.0)
+                .collect();
+            let k_vals: Vec<f32> = (0..kv_heads * d)
+                .map(|i| (((i * 11 + 5) % 19) as f32 - 9.0) / 9.0)
+                .collect();
+            let v_vals: Vec<f32> = (0..kv_heads * d)
+                .map(|i| (((i * 7 + 1) % 17) as f32 - 8.0) / 8.0)
+                .collect();
+            let qa_vals: Vec<f32> = (0..d)
+                .map(|i| 0.5 + (((i * 5) % 13) as f32) / 13.0)
+                .collect();
+            let ka_vals: Vec<f32> = (0..d)
+                .map(|i| 0.75 + (((i * 3) % 11) as f32) / 11.0)
+                .collect();
+            let q_rounded = Tensor::new(q_vals.as_slice(), &cpu_dev)
+                .unwrap()
+                .reshape((q_heads, d))
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let k_rounded = Tensor::new(k_vals.as_slice(), &cpu_dev)
+                .unwrap()
+                .reshape((kv_heads, d))
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let v_rounded = Tensor::new(v_vals.as_slice(), &cpu_dev)
+                .unwrap()
+                .reshape((kv_heads, d))
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let qa_rounded = Tensor::new(qa_vals.as_slice(), &cpu_dev)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let ka_rounded = Tensor::new(ka_vals.as_slice(), &cpu_dev)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let q_f32 = q_rounded
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            let k_f32 = k_rounded
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            let v_f32 = v_rounded
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            let qa_f32 = qa_rounded
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let ka_f32 = ka_rounded
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let q_vk = q_rounded.to_device(&vk_dev).unwrap();
+            let k_vk = k_rounded.to_device(&vk_dev).unwrap();
+            let v_vk = v_rounded.to_device(&vk_dev).unwrap();
+            let qa_vk = qa_rounded.to_device(&vk_dev).unwrap();
+            let ka_vk = ka_rounded.to_device(&vk_dev).unwrap();
+            let tol = match dtype {
+                DType::F32 => 1e-4,
+                DType::F16 => 3e-3,
+                DType::BF16 => 2e-2,
+                _ => unreachable!(),
+            };
+            for &cache_dtype in &[DType::F16, DType::F32] {
+                let k_cache_cpu =
+                    Tensor::zeros((kv_heads, max_len, d), cache_dtype, &cpu_dev).unwrap();
+                let v_cache_cpu =
+                    Tensor::zeros((kv_heads, max_len, d), cache_dtype, &cpu_dev).unwrap();
+                let k_cache_vk = k_cache_cpu.to_device(&vk_dev).unwrap();
+                let v_cache_vk = v_cache_cpu.to_device(&vk_dev).unwrap();
+                let mut expected_k_rows: Vec<Vec<Vec<f32>>> =
+                    vec![vec![vec![0.0f32; d]; max_len]; kv_heads];
+                let mut expected_v_rows: Vec<Vec<Vec<f32>>> =
+                    vec![vec![vec![0.0f32; d]; max_len]; kv_heads];
+                for &(pos, cache_row) in &positions {
+                    let cos_vals: Vec<f32> = (0..half)
+                        .map(|j| (0.1 * ((pos + 1) as f32) * ((j + 1) as f32)).cos())
+                        .collect();
+                    let sin_vals: Vec<f32> = (0..half)
+                        .map(|j| (0.1 * ((pos + 1) as f32) * ((j + 1) as f32)).sin())
+                        .collect();
+                    let cos_rounded = Tensor::new(cos_vals.as_slice(), &cpu_dev)
+                        .unwrap()
+                        .reshape((1, half))
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                    let sin_rounded = Tensor::new(sin_vals.as_slice(), &cpu_dev)
+                        .unwrap()
+                        .reshape((1, half))
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                    let cos_f32 = cos_rounded
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec2::<f32>()
+                        .unwrap()
+                        .remove(0);
+                    let sin_f32 = sin_rounded
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec2::<f32>()
+                        .unwrap()
+                        .remove(0);
+                    let cos_vk = cos_rounded.to_device(&vk_dev).unwrap();
+                    let sin_vk = sin_rounded.to_device(&vk_dev).unwrap();
+                    let (q_out, k_out) = q_vk
+                        .fused_qk_norm_rope_decode(
+                            &k_vk,
+                            &v_vk,
+                            &qa_vk,
+                            &ka_vk,
+                            eps,
+                            &cos_vk,
+                            &sin_vk,
+                            &k_cache_vk,
+                            &v_cache_vk,
+                            cache_row,
+                        )
+                        .unwrap();
+                    assert_eq!(q_out.dtype(), dtype);
+                    assert_eq!(k_out.dtype(), dtype);
+                    let q_ref = norm_rope_ref(&q_f32, &qa_f32, eps, &cos_f32, &sin_f32);
+                    let k_ref = norm_rope_ref(&k_f32, &ka_f32, eps, &cos_f32, &sin_f32);
+                    let q_got = q_out
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec2::<f32>()
+                        .unwrap();
+                    let k_got = k_out
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec2::<f32>()
+                        .unwrap();
+                    for h in 0..q_heads {
+                        for j in 0..d {
+                            let exp = round_to_dtype(q_ref[h][j], dtype);
+                            assert!(
+                                close(q_got[h][j], exp, tol),
+                                "q_out {dtype:?}/{cache_dtype:?} ({q_heads},{kv_heads},{d}) pos {pos} head {h} col {j}: {} vs {exp}",
+                                q_got[h][j]
+                            );
+                        }
+                    }
+                    for h in 0..kv_heads {
+                        for j in 0..d {
+                            let exp = round_to_dtype(k_ref[h][j], dtype);
+                            assert!(
+                                close(k_got[h][j], exp, tol),
+                                "k_out {dtype:?}/{cache_dtype:?} ({q_heads},{kv_heads},{d}) pos {pos} head {h} col {j}: {} vs {exp}",
+                                k_got[h][j]
+                            );
+                            expected_k_rows[h][cache_row][j] =
+                                round_to_dtype(k_ref[h][j], cache_dtype);
+                            expected_v_rows[h][cache_row][j] =
+                                round_to_dtype(v_f32[h][j], cache_dtype);
+                        }
+                    }
+                    let k_cache_got = k_cache_vk
+                        .to_device(&cpu_dev)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec3::<f32>()
+                        .unwrap();
+                    let v_cache_got = v_cache_vk
+                        .to_device(&cpu_dev)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .to_vec3::<f32>()
+                        .unwrap();
+                    for h in 0..kv_heads {
+                        for r in 0..max_len {
+                            for j in 0..d {
+                                let exp_k = expected_k_rows[h][r][j];
+                                let exp_v = expected_v_rows[h][r][j];
+                                // f16 cache values can differ by one f16 ulp
+                                // when the f32 reduction order lands on a
+                                // rounding boundary.
+                                let ctol = if cache_dtype == DType::F32 {
+                                    1e-5
+                                } else {
+                                    2e-3
+                                };
+                                assert!(
+                                    close(k_cache_got[h][r][j], exp_k, ctol),
+                                    "k_cache {dtype:?}/{cache_dtype:?} ({q_heads},{kv_heads},{d}) row {r} head {h} col {j}: {} vs {exp_k}",
+                                    k_cache_got[h][r][j]
+                                );
+                                assert!(
+                                    close(v_cache_got[h][r][j], exp_v, ctol),
+                                    "v_cache {dtype:?}/{cache_dtype:?} ({q_heads},{kv_heads},{d}) row {r} head {h} col {j}: {} vs {exp_v}",
+                                    v_cache_got[h][r][j]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

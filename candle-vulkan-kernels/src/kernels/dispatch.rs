@@ -52,7 +52,7 @@ pub fn descriptor_set(
         cbb.set_descriptor_buffers(buffers);
         return kernels.descriptor_set(cbb.descriptor_slot(), layout, buffers);
     }
-    // Rare >8-binding fallback keeps the allocation-based path.
+    // Rare >12-binding fallback keeps the allocation-based path.
     let buffers: Vec<DescriptorBinding<'_>> = writes
         .iter()
         .map(|(binding, info)| (*binding, info.buffer, info.offset, info.range))

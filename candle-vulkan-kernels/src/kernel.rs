@@ -467,6 +467,15 @@ pub enum KernelName {
     FusedQ6kGemmF32,
     FusedQ6kGemmMF32,
     FusedQ8kGemmMF32,
+    FusedQ40GemmGateUpF32,
+    FusedQ4kGemmGateUpF32,
+    FusedQ50GemmGateUpF32,
+    FusedQ51GemmGateUpF32,
+    FusedQ80GemmGateUpF32,
+    FusedQ81GemmGateUpF32,
+    FusedQ5kGemmGateUpF32,
+    FusedQ6kGemmGateUpF32,
+    FusedQ8kGemmGateUpF32,
     FusedQ2kMoeGemmF32,
     FusedQ3kMoeGemmF32,
     FusedQ4kMoeGemmF32,
@@ -522,6 +531,7 @@ pub enum KernelName {
     AddRmsNorm,
     PostRmsNormAdd,
     KvRowCopy,
+    QkNormRopeKv,
     LayerNorm,
     Sigmoid,
     Softmax,
@@ -1022,8 +1032,18 @@ impl AsRef<str> for KernelName {
             | Self::Softmax
             | Self::Rope
             | Self::DecodeAttention
-            | Self::KvRowCopy => "main",
+            | Self::KvRowCopy
+            | Self::QkNormRopeKv => "main",
             Self::DecodeAttentionCombine => "decode_attention_combine",
+            Self::FusedQ40GemmGateUpF32
+            | Self::FusedQ4kGemmGateUpF32
+            | Self::FusedQ50GemmGateUpF32
+            | Self::FusedQ51GemmGateUpF32
+            | Self::FusedQ80GemmGateUpF32
+            | Self::FusedQ81GemmGateUpF32
+            | Self::FusedQ5kGemmGateUpF32
+            | Self::FusedQ6kGemmGateUpF32
+            | Self::FusedQ8kGemmGateUpF32 => "main_gate_up",
             Self::RopeBatched => "main_batched",
             Self::RopeThd => "main_thd",
             Self::AvgPool2dF32 | Self::AvgPool2dF16 | Self::AvgPool2dF64 => "main_avg_pool2d",
@@ -1507,7 +1527,16 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         | KernelName::FusedQ5kGemmMF32
         | KernelName::FusedQ6kGemmF32
         | KernelName::FusedQ6kGemmMF32
-        | KernelName::FusedQ8kGemmMF32 => 3,
+        | KernelName::FusedQ8kGemmMF32
+        | KernelName::FusedQ40GemmGateUpF32
+        | KernelName::FusedQ4kGemmGateUpF32
+        | KernelName::FusedQ50GemmGateUpF32
+        | KernelName::FusedQ51GemmGateUpF32
+        | KernelName::FusedQ80GemmGateUpF32
+        | KernelName::FusedQ81GemmGateUpF32
+        | KernelName::FusedQ5kGemmGateUpF32
+        | KernelName::FusedQ6kGemmGateUpF32
+        | KernelName::FusedQ8kGemmGateUpF32 => 3,
         KernelName::FusedQ80GemmDp4aF32 => 4,
         KernelName::FusedQ2kMoeGemmF32
         | KernelName::FusedQ3kMoeGemmF32
@@ -1565,6 +1594,9 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
         KernelName::RmsNorm => 3,
         KernelName::AddRmsNorm => 5,
         KernelName::PostRmsNormAdd | KernelName::LayerNorm | KernelName::KvRowCopy => 4,
+        // qk_norm_rope_kv: q/k/v, q_alpha/k_alpha, cos/sin, q_out/k_out,
+        // k_cache/v_cache.
+        KernelName::QkNormRopeKv => 11,
         // decode attention: q/k/v/scratch/out bindings (params are push
         // constants); both passes share the same five bindings.
         KernelName::DecodeAttention | KernelName::DecodeAttentionCombine => 5,

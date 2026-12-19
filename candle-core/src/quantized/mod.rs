@@ -1272,6 +1272,75 @@ impl QMatMul {
         }
     }
 
+    /// Fused gate/up projection + SiLU*mul for a concatenated `(2 * inter, k)`
+    /// quantized weight: returns `silu(x @ gate^T) * (x @ up^T)` with shape
+    /// `xs.shape()` with the last dim replaced by `inter`.
+    ///
+    /// On Vulkan, single-row (decode) inputs in f32 use a fused quantized
+    /// gate/up GEMM with a SiLU*mul epilogue (one dispatch, one output buffer)
+    /// for the supported quantized dtypes; every other case (prefill rows,
+    /// other dtypes/backends, and quant formats without a gate/up kernel)
+    /// falls back to the fused matmul over the concatenated weight followed by
+    /// the gate/up split, SiLU and multiply.
+    pub fn forward_gate_up_silu(&self, xs: &Tensor, inter: usize) -> Result<Tensor> {
+        let expected_n = inter
+            .checked_mul(2)
+            .ok_or_else(|| crate::Error::Msg("forward_gate_up_silu: inter overflow".to_string()))?;
+        let dims = xs.dims().to_vec();
+        if dims.len() < 2 {
+            crate::bail!(
+                "forward_gate_up_silu: input must have rank >= 2, got {:?}",
+                xs.shape()
+            );
+        }
+        let k = *dims.last().unwrap();
+        let m_total: usize = dims[..dims.len() - 1].iter().product();
+        if let Self::QTensor(t) = self {
+            let (n, wk) = t.shape.dims2()?;
+            if n != expected_n || wk != k {
+                crate::bail!(
+                    "forward_gate_up_silu: weight {:?} incompatible with input {:?} and inter {inter}",
+                    t.shape,
+                    xs.shape()
+                );
+            }
+            if xs.device().is_vulkan()
+                && xs.dtype() == DType::F32
+                && m_total == 1
+                && xs.is_contiguous()
+            {
+                if let QStorage::Vulkan(qv) = &t.storage {
+                    let (xs_storage, xs_layout) = xs.storage_and_layout();
+                    if let Storage::Vulkan(lhs) = &*xs_storage {
+                        let lhs_offset = xs_layout.start_offset();
+                        if let Some(out) = qv.fused_gate_up_silu_gemm(lhs, lhs_offset, inter, k)? {
+                            let mut out_dims = dims;
+                            *out_dims.last_mut().unwrap() = inter;
+                            let out_shape: Shape = out_dims.into();
+                            return Ok(crate::tensor::from_storage(
+                                Storage::Vulkan(out),
+                                out_shape,
+                                crate::op::BackpropOp::none(),
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let out = crate::Module::forward(self, xs)?;
+        let last = out.dim(D::Minus1)?;
+        if last != expected_n {
+            crate::bail!(
+                "forward_gate_up_silu: output last dim {last} does not match 2 * inter = {expected_n}"
+            );
+        }
+        let gate = out.narrow(D::Minus1, 0, inter)?.contiguous()?;
+        let up = out.narrow(D::Minus1, inter, inter)?.contiguous()?;
+        let gate = gate.silu()?;
+        gate.mul(&up)
+    }
+
     pub fn forward_via_f16(&self, xs: &Tensor) -> Result<Tensor> {
         let w = self.dequantize_f16()?;
         let in_dtype = xs.dtype();

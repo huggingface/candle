@@ -73,3 +73,56 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         g_Out[col] = a0 + a1 + a2 + a3;
     }
 }
+
+static groupshared float gate_up_res[32];
+
+// Fused gate/up Q8_K decode GEMM with SiLU*mul epilogue; see main_gate_up
+// in fused_q4_0_gemm.slang.
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void main_gate_up(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID)
+{
+    uint64_t n = g_Params.n;
+    uint64_t k = g_Params.k;
+    uint local = localID.x;
+    uint is_up = (local >> 4u) & 1u;
+    uint col = groupID.y * 16u + (local & 15u);
+    bool in_range = col < n;
+    uint kblocks = k / 256u;
+    uint row = col + is_up * uint(n);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint bb = 0u; bb < kblocks; ++bb)
+    {
+        uint lbase = bb * 256u;
+        for (uint j = 0u; j < 8u; ++j)
+        {
+            uint gidx = lbase + local * 8u + j;
+            lhs_l2s[local * 8u + j] = (gidx < k) ? g_Lhs[gidx] : 0.0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (in_range)
+        {
+            uint off = (row * kblocks + bb) * 292u;
+            uint32_t dbits = uint32_t(g_W[off]) | (uint32_t(g_W[off + 1u]) << 8)
+                | (uint32_t(g_W[off + 2u]) << 16) | (uint32_t(g_W[off + 3u]) << 24);
+            float d = asfloat(dbits);
+            for (uint j = 0u; j < 256u; ++j)
+            {
+                int q = sbyte(g_W[off + 4u + j]);
+                float val = lhs_l2s[j] * (float(q) * d);
+                uint r = j & 3u;
+                if (r == 0u) { a0 += val; }
+                else if (r == 1u) { a1 += val; }
+                else if (r == 2u) { a2 += val; }
+                else { a3 += val; }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    gate_up_res[local] = a0 + a1 + a2 + a3;
+    GroupMemoryBarrierWithGroupSync();
+    if ((is_up == 0u) && in_range)
+    {
+        g_Out[col] = silu(gate_up_res[local]) * gate_up_res[local + 16u];
+    }
+}

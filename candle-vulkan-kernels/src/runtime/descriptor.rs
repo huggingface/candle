@@ -11,8 +11,9 @@ use super::buffer::GpuBuffer;
 use super::fx::{FxBuildHasher, FxHasher};
 use super::vk_ok;
 
-/// Maximum buffer bindings tracked per descriptor set.
-pub(crate) const MAX_DESCRIPTOR_BUFFERS: usize = 8;
+/// Maximum buffer bindings tracked per descriptor set (covers the 11-binding
+/// fused Q/K norm+RoPE+KV kernel in the fixed-array descriptor fast path).
+pub(crate) const MAX_DESCRIPTOR_BUFFERS: usize = 12;
 
 /// A borrowed storage-buffer binding: `(binding, buffer, offset, range)`.
 pub type DescriptorBinding<'a> = (u32, &'a Arc<GpuBuffer>, u64, u64);
@@ -352,7 +353,7 @@ pub fn write_buffer_descriptors(
         unsafe { device.update_descriptor_sets(&writes[..buffers.len()], &[]) };
         return Ok(());
     }
-    // Rare >8-binding fallback keeps the previous allocation-based path.
+    // Rare >12-binding fallback keeps the previous allocation-based path.
     let infos: Vec<_> = buffers
         .iter()
         .map(|(_, buffer, offset, range)| {

@@ -58,6 +58,20 @@ pub fn call_fused_quant_gemm_slang(
         | Source::FusedQ8kGemmM => m.div_ceil(8),
         _ => m,
     };
-    cbb.dispatch([1, (n.div_ceil(TILE)) as u32, z as u32]);
+    // The gate/up variants use a 32-thread workgroup with two threads per
+    // output column (16 columns per workgroup).
+    let cols_per_group = match name {
+        KernelName::FusedQ40GemmGateUpF32
+        | KernelName::FusedQ4kGemmGateUpF32
+        | KernelName::FusedQ50GemmGateUpF32
+        | KernelName::FusedQ51GemmGateUpF32
+        | KernelName::FusedQ80GemmGateUpF32
+        | KernelName::FusedQ81GemmGateUpF32
+        | KernelName::FusedQ5kGemmGateUpF32
+        | KernelName::FusedQ6kGemmGateUpF32
+        | KernelName::FusedQ8kGemmGateUpF32 => 16,
+        _ => TILE,
+    };
+    cbb.dispatch([1, (n.div_ceil(cols_per_group)) as u32, z as u32]);
     Ok(())
 }

@@ -49,6 +49,11 @@ impl QMatMul {
         let _enter = self.span.enter();
         self.inner.forward(xs)
     }
+
+    fn forward_gate_up_silu(&self, xs: &Tensor, inter: usize) -> Result<Tensor> {
+        let _enter = self.span.enter();
+        self.inner.forward_gate_up_silu(xs, inter)
+    }
 }
 
 /// The Q/K/V projections: either one fused matmul over the concatenated
@@ -90,18 +95,17 @@ enum GateUpProj {
 }
 
 impl GateUpProj {
-    fn forward(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+    /// Gate/up projection with SiLU*mul fused into the projection where
+    /// supported: `silu(gate) * up`.
+    fn forward_silu_mul(&self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Fused(w, inter) => {
-                let out = w.forward(x)?;
-                // Make the strided narrow views contiguous so elementwise
-                // kernels see dense layouts.
-                Ok((
-                    out.narrow(2, 0, *inter)?.contiguous()?,
-                    out.narrow(2, *inter, *inter)?.contiguous()?,
-                ))
+            Self::Fused(w, inter) => w.forward_gate_up_silu(x, *inter),
+            Self::Separate(gate, up) => {
+                let gate = candle_nn::ops::silu(&gate.forward(x)?)?;
+                let up = up.forward(x)?;
+                let out = gate.mul(&up)?;
+                Ok(out)
             }
-            Self::Separate(gate, up) => Ok((gate.forward(x)?, up.forward(x)?)),
         }
     }
 }
@@ -114,9 +118,7 @@ struct Mlp {
 
 impl Module for Mlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (gate, up) = self.feed_forward_gate_up.forward(xs)?;
-        let silu = candle_nn::ops::silu(&gate)?;
-        let gated = (silu * up)?;
+        let gated = self.feed_forward_gate_up.forward_silu_mul(xs)?;
         self.feed_forward_down.forward(&gated)
     }
 }
@@ -235,18 +237,95 @@ impl LayerWeights {
             .to_dtype(dtype)
     }
 
+    /// Fused Vulkan decode path: Q/K per-head RMSNorm + RoPE and the f16 KV
+    /// cache row write in one dispatch, then fused decode attention.
+    /// Returns `None` when the shapes/dtypes/layouts do not match so the
+    /// caller runs the unfused path.
+    fn fused_decode_forward(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        index_pos: usize,
+        b_sz: usize,
+        seq_len: usize,
+    ) -> Result<Option<Tensor>> {
+        if !matches!(q.device(), Device::Vulkan(_))
+            || b_sz != 1
+            || seq_len != 1
+            || q.dtype() != DType::F32
+            || k.dtype() != DType::F32
+            || v.dtype() != DType::F32
+        {
+            return Ok(None);
+        }
+        if self.rotary_embedding.cos.dtype() != DType::F32
+            || self.rotary_embedding.sin.dtype() != DType::F32
+            || index_pos >= self.rotary_embedding.cos.dim(0)?
+        {
+            return Ok(None);
+        }
+        let cos = self.rotary_embedding.cos.narrow(0, index_pos, 1)?;
+        let sin = self.rotary_embedding.sin.narrow(0, index_pos, 1)?;
+        if self.kv_cache.k_tensor().dtype() != DType::F16
+            || self.kv_cache.v_tensor().dtype() != DType::F16
+        {
+            return Ok(None);
+        }
+        let q_weight = self.attention_q_norm.weight().clone();
+        let k_weight = self.attention_k_norm.weight().clone();
+        let eps = self.attention_q_norm.eps() as f32;
+        let q2 = q.reshape((self.n_head, self.head_dim))?;
+        let k2 = k.reshape((self.n_kv_head, self.head_dim))?;
+        let v2 = v.reshape((self.n_kv_head, self.head_dim))?;
+        let (q_out, k_view, v_view) = {
+            let k_dst = self.kv_cache.k_tensor().squeeze(0)?;
+            let v_dst = self.kv_cache.v_tensor().squeeze(0)?;
+            let (q_out, _k_out) = q2.fused_qk_norm_rope_decode(
+                &k2,
+                &v2,
+                &q_weight,
+                &k_weight,
+                eps,
+                &cos,
+                &sin,
+                &k_dst,
+                &v_dst,
+                self.kv_cache.seq_len(),
+            )?;
+            let (k_view, v_view) = self.kv_cache.advance_prewritten(1)?;
+            (q_out, k_view, v_view)
+        };
+        let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+        let ctx = q_out.fused_decode_attention(
+            &k_view.squeeze(0)?,
+            &v_view.squeeze(0)?,
+            scale,
+            self.n_kv_head,
+        )?;
+        let ctx = ctx.reshape((b_sz, seq_len, self.q_dim))?;
+        Ok(Some(self.attention_wo.forward(&ctx)?))
+    }
+
     fn forward_attn(
         &mut self,
         x: &Tensor,
         mask: Option<&Tensor>,
         index_pos: usize,
     ) -> Result<Tensor> {
-        let _enter = self.span_attn.enter();
+        let span_attn = self.span_attn.clone();
+        let _enter = span_attn.enter();
         let (b_sz, seq_len, _) = x.dims3()?;
 
         let (q, k, v) =
             self.attention_qkv
                 .forward(x, self.q_dim, self.n_kv_head * self.head_dim)?;
+
+        if mask.is_none() {
+            if let Some(out) = self.fused_decode_forward(&q, &k, &v, index_pos, b_sz, seq_len)? {
+                return Ok(out);
+            }
+        }
 
         let q = q
             .reshape((b_sz, seq_len, self.n_head, self.head_dim))?

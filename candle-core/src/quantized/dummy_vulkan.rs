@@ -16,6 +16,16 @@ impl QVulkanStorage {
         self.dtype
     }
 
+    pub fn fused_gate_up_silu_gemm(
+        &self,
+        _lhs: &VulkanStorage,
+        _lhs_offset: usize,
+        _n_out: usize,
+        _k: usize,
+    ) -> Result<Option<VulkanStorage>> {
+        Ok(None)
+    }
+
     pub fn device(&self) -> &VulkanDevice {
         &self.device
     }
