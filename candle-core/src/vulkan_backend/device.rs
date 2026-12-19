@@ -196,9 +196,12 @@ const ID_RING_SLOTS: usize = 4;
 const ID_RING_SLOT_BYTES: u64 = 64;
 
 pub(crate) const POOL_MIN_BYTES: usize = 4096;
-const POOL_MAX_PER_SIZE: usize = 256;
-const POOL_MAX_ENTRIES: usize = 512;
-const POOL_MAX_BYTES: usize = 2048 * 1024 * 1024;
+/// Buffer-pool limits must accommodate a full default batch; otherwise
+/// benchmark loops that allocate same-sized outputs force `pool_return` to
+/// synchronize mid-batch and reclaim buffers every batch.
+const POOL_MAX_PER_SIZE: usize = 1024;
+const POOL_MAX_ENTRIES: usize = 4096;
+const POOL_MAX_BYTES: usize = 8192 * 1024 * 1024;
 
 fn max_batch_ops_from_env() -> usize {
     std::env::var("CANDLE_VULKAN_MAX_BATCH_OPS")
