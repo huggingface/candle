@@ -2,14 +2,13 @@
 
 use std::sync::Arc;
 
-use ash::vk;
-
 use crate::err::VulkanKernelError;
 use crate::kernel::KernelName;
 use crate::kernel_ash::AshKernels;
 use crate::runtime::descriptor::MAX_DESCRIPTOR_BUFFERS;
 use crate::runtime::{
-    BufferView, CommandRecorder, DescriptorBinding, DescriptorSetLayout, GpuBuffer,
+    BufferView, CommandRecorder, DescriptorBinding, DescriptorSetLayout, DescriptorSetRef,
+    GpuBuffer,
 };
 use crate::source::Source;
 
@@ -33,7 +32,7 @@ pub fn descriptor_set(
     kernels: &AshKernels,
     layout: &DescriptorSetLayout,
     writes: &[(u32, BufferInfo<'_>)],
-) -> Result<vk::DescriptorSet, VulkanKernelError> {
+) -> Result<DescriptorSetRef, VulkanKernelError> {
     if writes.is_empty() {
         cbb.set_descriptor_buffers(&[]);
         return kernels.descriptor_set(cbb.descriptor_slot(), layout, &[]);

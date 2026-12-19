@@ -7,7 +7,10 @@ use ash::vk::Handle;
 
 use crate::err::VulkanKernelError;
 
+use super::allocator::GpuAllocator;
 use super::buffer::GpuBuffer;
+use super::context::VulkanContext;
+use super::descriptor_buffer::{DescriptorBufferDevice, DescriptorBufferRing};
 use super::fx::{FxBuildHasher, FxHasher};
 use super::vk_ok;
 
@@ -19,7 +22,7 @@ pub(crate) const MAX_DESCRIPTOR_BUFFERS: usize = 12;
 pub type DescriptorBinding<'a> = (u32, &'a Arc<GpuBuffer>, u64, u64);
 
 #[derive(Clone, Copy, Debug)]
-struct DescriptorKey {
+pub(crate) struct DescriptorKey {
     hash: u64,
     layout: u64,
     len: u8,
@@ -43,7 +46,10 @@ impl Hash for DescriptorKey {
 }
 
 impl DescriptorKey {
-    fn new(layout: vk::DescriptorSetLayout, buffers: &[DescriptorBinding<'_>]) -> Option<Self> {
+    pub(crate) fn new(
+        layout: vk::DescriptorSetLayout,
+        buffers: &[DescriptorBinding<'_>],
+    ) -> Option<Self> {
         if buffers.len() > MAX_DESCRIPTOR_BUFFERS {
             return None;
         }
@@ -93,15 +99,51 @@ pub struct DescriptorCacheStats {
     pub pool_resets: u64,
 }
 
+/// A descriptor set reference used by the command recorder: either a classic
+/// `VkDescriptorSet` or an offset into a bound descriptor buffer.
+#[derive(Clone, Copy, Debug)]
+pub enum DescriptorSetRef {
+    Classic(vk::DescriptorSet),
+    Buffer {
+        address: vk::DeviceAddress,
+        offset: vk::DeviceSize,
+    },
+}
+
+/// Precomputed descriptor-buffer layout metadata: total set size and each
+/// binding's byte offset from the start of a descriptor set.
+#[derive(Clone, Debug)]
+pub(crate) struct DescriptorBufferLayout {
+    size: vk::DeviceSize,
+    offsets: Vec<vk::DeviceSize>,
+}
+
+impl DescriptorBufferLayout {
+    #[inline]
+    pub(crate) fn size(&self) -> vk::DeviceSize {
+        self.size
+    }
+
+    #[inline]
+    pub(crate) fn binding_offset(&self, binding: u32) -> Option<vk::DeviceSize> {
+        self.offsets.get(binding as usize).copied()
+    }
+}
+
 /// A compute descriptor set layout with one storage-buffer binding per entry.
 pub struct DescriptorSetLayout {
     device: ash::Device,
     layout: vk::DescriptorSetLayout,
+    db: Option<DescriptorBufferLayout>,
 }
 
 impl DescriptorSetLayout {
-    pub fn new(device: &ash::Device, bindings: &[u32]) -> Result<Self, VulkanKernelError> {
-        let bindings: Vec<_> = bindings
+    pub fn new(
+        device: &ash::Device,
+        bindings: &[u32],
+        descriptor_buffer: Option<&DescriptorBufferDevice>,
+    ) -> Result<Self, VulkanKernelError> {
+        let layout_bindings: Vec<_> = bindings
             .iter()
             .map(|&binding| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -111,17 +153,43 @@ impl DescriptorSetLayout {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let mut info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
+        if descriptor_buffer.is_some() {
+            info = info.flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT);
+        }
         let layout = unsafe { device.create_descriptor_set_layout(&info, None) }
             .map_err(|e| VulkanKernelError::Runtime(format!("descriptor set layout: {e:?}")))?;
+        let db = match descriptor_buffer {
+            Some(db) => {
+                let size = db.layout_size(layout);
+                let max_binding = bindings
+                    .iter()
+                    .copied()
+                    .max()
+                    .map(|binding| binding as usize + 1)
+                    .unwrap_or(0);
+                let mut offsets = vec![0; max_binding];
+                for &binding in bindings {
+                    offsets[binding as usize] = db.binding_offset(layout, binding);
+                }
+                Some(DescriptorBufferLayout { size, offsets })
+            }
+            None => None,
+        };
         Ok(Self {
             device: device.clone(),
             layout,
+            db,
         })
     }
 
     pub fn handle(&self) -> vk::DescriptorSetLayout {
         self.layout
+    }
+
+    #[inline]
+    pub(crate) fn descriptor_buffer_layout(&self) -> Option<&DescriptorBufferLayout> {
+        self.db.as_ref()
     }
 }
 
@@ -376,4 +444,96 @@ pub fn write_buffer_descriptors(
         .collect();
     unsafe { device.update_descriptor_sets(&writes, &[]) };
     Ok(())
+}
+
+/// Owns either the classic descriptor-pool ring or the descriptor-buffer slab
+/// ring, selected from the device capabilities.
+pub enum DescriptorResources {
+    Classic(Arc<DescriptorPoolRing>),
+    Buffer(Arc<DescriptorBufferRing>),
+}
+
+impl DescriptorResources {
+    pub fn new(
+        context: &VulkanContext,
+        allocator: Arc<GpuAllocator>,
+        slot_count: usize,
+        max_sets: u32,
+        max_storage_buffers: u32,
+    ) -> Result<Self, VulkanKernelError> {
+        if let Some(device) = context.descriptor_buffer_device() {
+            Ok(Self::Buffer(Arc::new(DescriptorBufferRing::new(
+                device.clone(),
+                allocator,
+                slot_count,
+            ))))
+        } else {
+            Ok(Self::Classic(Arc::new(DescriptorPoolRing::new(
+                &context.device,
+                slot_count,
+                max_sets,
+                max_storage_buffers,
+            )?)))
+        }
+    }
+
+    pub fn descriptor_buffer_device(&self) -> Option<&DescriptorBufferDevice> {
+        match self {
+            Self::Classic(_) => None,
+            Self::Buffer(ring) => Some(ring.device()),
+        }
+    }
+
+    pub fn is_descriptor_buffer(&self) -> bool {
+        matches!(self, Self::Buffer(_))
+    }
+
+    pub fn prepare(
+        &self,
+        slot: usize,
+        sets_needed: u32,
+        storage_buffers_needed: u32,
+    ) -> Result<(), VulkanKernelError> {
+        match self {
+            Self::Classic(pool) => pool.prepare(slot, sets_needed, storage_buffers_needed),
+            Self::Buffer(ring) => ring.prepare(slot),
+        }
+    }
+
+    pub fn allocate(
+        &self,
+        slot: usize,
+        layout: &DescriptorSetLayout,
+        buffers: &[DescriptorBinding<'_>],
+    ) -> Result<DescriptorSetRef, VulkanKernelError> {
+        match self {
+            Self::Classic(pool) => Ok(DescriptorSetRef::Classic(pool.allocate(
+                slot,
+                layout.handle(),
+                buffers,
+            )?)),
+            Self::Buffer(ring) => ring.allocate(slot, layout, buffers),
+        }
+    }
+
+    pub fn stats(&self) -> Result<DescriptorCacheStats, VulkanKernelError> {
+        match self {
+            Self::Classic(pool) => pool.stats(),
+            Self::Buffer(ring) => ring.stats(),
+        }
+    }
+
+    pub fn slot_stats(&self, slot: usize) -> Result<DescriptorCacheStats, VulkanKernelError> {
+        match self {
+            Self::Classic(pool) => pool.slot_stats(slot),
+            Self::Buffer(ring) => ring.slot_stats(slot),
+        }
+    }
+
+    pub fn reset(&self, slot: usize) -> Result<(), VulkanKernelError> {
+        match self {
+            Self::Classic(pool) => pool.reset(slot),
+            Self::Buffer(ring) => ring.reset(slot),
+        }
+    }
 }

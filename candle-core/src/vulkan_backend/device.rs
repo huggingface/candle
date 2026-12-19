@@ -8,7 +8,7 @@ use ash::vk;
 use candle_vulkan_kernels::runtime::fx::FxBuildHasher;
 use candle_vulkan_kernels::{
     buffer_usage, AshKernels, BufferView, CommandPoolRing, DescriptorCacheStats,
-    DescriptorPoolRing, FenceRing, GpuAllocator, GpuBuffer, RecordStats, VulkanContext,
+    DescriptorResources, FenceRing, GpuAllocator, GpuBuffer, RecordStats, VulkanContext,
     VulkanContextOptions,
 };
 use gpu_allocator::MemoryLocation;
@@ -71,7 +71,7 @@ struct DeviceInner {
     allocator: Arc<GpuAllocator>,
     kernels: Arc<AshKernels>,
     command_pool: Arc<CommandPoolRing>,
-    descriptor_pool: Arc<DescriptorPoolRing>,
+    descriptor_resources: Arc<DescriptorResources>,
     fences: Arc<FenceRing>,
     fence_state: Mutex<Vec<FenceState>>,
     fence_next: AtomicUsize,
@@ -223,13 +223,18 @@ impl VulkanDevice {
             || std::env::var("VK_LAYER_PRINTF_ENABLE").is_ok();
         let max_batch_ops = max_batch_ops_from_env();
         let profile = std::env::var_os("CANDLE_VULKAN_PROFILE").is_some();
-        let context = VulkanContext::new(VulkanContextOptions { gpu_id, validation })
-            .map_err(|e| Error::Vulkan(e.to_string().into()))?;
+        let context = VulkanContext::new(VulkanContextOptions {
+            gpu_id,
+            validation,
+            descriptor_buffer: None,
+        })
+        .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let allocator =
             Arc::new(GpuAllocator::new(&context).map_err(|e| Error::Vulkan(e.to_string().into()))?);
-        let descriptor_pool = Arc::new(
-            DescriptorPoolRing::new(
-                &context.device,
+        let descriptor_resources = Arc::new(
+            DescriptorResources::new(
+                &context,
+                allocator.clone(),
                 FENCE_RING_SIZE,
                 max_batch_ops as u32 * MAX_DISPATCHES_PER_ENCODE * 2,
                 max_batch_ops as u32
@@ -240,12 +245,21 @@ impl VulkanDevice {
             .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let kernels = Arc::new(
-            AshKernels::new(context.clone(), allocator.clone(), descriptor_pool.clone())
-                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            AshKernels::new(
+                context.clone(),
+                allocator.clone(),
+                descriptor_resources.clone(),
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let command_pool = Arc::new(
-            CommandPoolRing::new(&context.device, context.queue_family_index, FENCE_RING_SIZE)
-                .map_err(|e| Error::Vulkan(e.to_string().into()))?,
+            CommandPoolRing::new(
+                &context.device,
+                context.queue_family_index,
+                FENCE_RING_SIZE,
+                context.descriptor_buffer_device().cloned(),
+            )
+            .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let fences = Arc::new(
             FenceRing::new(&context.device, FENCE_RING_SIZE)
@@ -266,7 +280,7 @@ impl VulkanDevice {
                 allocator,
                 kernels,
                 command_pool,
-                descriptor_pool,
+                descriptor_resources,
                 fences,
                 fence_state: Mutex::new(fence_state),
                 fence_next: AtomicUsize::new(0),
@@ -689,7 +703,7 @@ impl VulkanDevice {
             .reset(slot)
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         self.inner
-            .descriptor_pool
+            .descriptor_resources
             .prepare(
                 slot,
                 self.inner.max_batch_ops as u32 * MAX_DISPATCHES_PER_ENCODE,
@@ -700,7 +714,7 @@ impl VulkanDevice {
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let t_record = profile.then(Instant::now);
         let desc_before = if profile {
-            self.inner.descriptor_pool.slot_stats(slot).ok()
+            self.inner.descriptor_resources.slot_stats(slot).ok()
         } else {
             None
         };
@@ -726,7 +740,7 @@ impl VulkanDevice {
         }
         let record_stats = recorder.stats();
         let desc_after = if profile {
-            self.inner.descriptor_pool.slot_stats(slot).ok()
+            self.inner.descriptor_resources.slot_stats(slot).ok()
         } else {
             None
         };
@@ -764,7 +778,9 @@ impl VulkanDevice {
             state.submit_time = Instant::now();
             state.generation
         };
-        let queue = *self
+        // VkQueue external synchronization requires all submissions to be
+        // serialized; keep the queue lock held through vkQueueSubmit.
+        let queue = self
             .inner
             .context
             .queue
@@ -776,7 +792,8 @@ impl VulkanDevice {
             .fence(slot)
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let t_submit = profile.then(Instant::now);
-        if let Err(e) = recorder.submit(queue, fence) {
+        if let Err(e) = recorder.submit(*queue, fence) {
+            drop(queue);
             if let Ok(mut states) = self.inner.fence_state.lock() {
                 if let Some(state) = states.get_mut(slot) {
                     state.in_use = false;
@@ -784,6 +801,7 @@ impl VulkanDevice {
             }
             return Err(Error::Vulkan(e.to_string().into()));
         }
+        drop(queue);
         let submit_elapsed = t_submit.map(|t| t.elapsed()).unwrap_or_default();
         let batch_profile = if profile {
             let batches_total = self
