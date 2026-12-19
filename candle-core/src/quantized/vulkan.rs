@@ -549,8 +549,10 @@ impl QVulkanStorage {
         if n == 0 || k == 0 {
             return Ok(None);
         }
-        let dp4a_q8_0 =
-            self.dtype == GgmlDType::Q8_0 && k.is_multiple_of(32) && self.device.supports_dp4a();
+        let dp4a_q8_0 = q8_0_dp4a_enabled()
+            && self.dtype == GgmlDType::Q8_0
+            && k.is_multiple_of(32)
+            && self.device.supports_dp4a();
         let (source, name) = if dp4a_q8_0 {
             (
                 Source::FusedQ80GemmDp4aArgmax,
