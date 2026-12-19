@@ -40,7 +40,9 @@ pub use push_constants::{
 pub use runtime::{
     buffer_usage, BufferView, CommandPoolRing, CommandRecorder, DescriptorBufferDevice,
     DescriptorBufferRing, DescriptorCacheStats, DescriptorPoolRing, DescriptorResources,
-    DescriptorSetRef, FenceRing, GpuAllocator, GpuBuffer, RecordStats, VulkanContext,
-    VulkanContextOptions,
+    DescriptorSetRef, FenceRing, GpuAllocator, GpuBuffer, Graph, GraphArena, GraphArenaLocation,
+    GraphArenaRegion, GraphBuffer, GraphCaptureContext, GraphConfig, GraphDescriptorStats,
+    GraphParams, GraphReplay, GraphSyncMode, RecordStats, VulkanContext, VulkanContextOptions,
+    GRAPH_PARAM_BLOCK_BYTES,
 };
 pub use source::Source;

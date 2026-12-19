@@ -36,6 +36,7 @@ fn setup() -> Option<Bench> {
         gpu_id,
         validation: false,
         descriptor_buffer: None,
+        timeline_semaphore: None,
     })
     .ok()?;
     let allocator = Arc::new(GpuAllocator::new(&context).ok()?);

@@ -31,3 +31,7 @@ criterion = { workspace = true }
 [[bench]]
 name = "record_overhead"
 harness = false
+
+[[bench]]
+name = "graph_replay"
+harness = false

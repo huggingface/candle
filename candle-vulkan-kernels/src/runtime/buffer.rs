@@ -10,6 +10,7 @@ use gpu_allocator::MemoryLocation;
 use crate::err::VulkanKernelError;
 
 use super::allocator::GpuAllocator;
+use super::vk_ok;
 
 /// A raw pointer into host-visible memory. The allocation owner guarantees
 /// the mapping stays valid for the lifetime of the `GpuBuffer`.
@@ -143,6 +144,92 @@ impl GpuBuffer {
             )
         };
         Ok(())
+    }
+
+    /// Whether the backing allocation is host-coherent (`HOST_COHERENT`), so
+    /// mapped writes need no explicit flush.
+    pub fn is_host_coherent(&self) -> bool {
+        self.allocation
+            .as_ref()
+            .map(|allocation| {
+                allocation
+                    .memory_properties()
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Flushes `offset..offset+len` mapped host writes to the device when the
+    /// backing memory is not host-coherent. On coherent memory this is a
+    /// no-op. The range is validated against the buffer size, and the whole
+    /// underlying allocation is flushed because `gpu-allocator` suballocates
+    /// chunks shared by multiple buffers.
+    pub fn flush_mapped_range(&self, offset: u64, len: u64) -> Result<(), VulkanKernelError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| VulkanKernelError::Runtime("mapped flush range overflow".into()))?;
+        if end > self.size {
+            return Err(VulkanKernelError::Runtime(
+                "mapped flush range out of bounds".into(),
+            ));
+        }
+        if self.mapped.is_none() {
+            return Err(VulkanKernelError::Runtime(
+                "buffer is not host visible".into(),
+            ));
+        }
+        let Some(allocation) = self.allocation.as_ref() else {
+            return Ok(());
+        };
+        if allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            return Ok(());
+        }
+        let memory = unsafe { allocation.memory() };
+        let range = vk::MappedMemoryRange::default()
+            .memory(memory)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        vk_ok(unsafe { self.allocator.device().flush_mapped_memory_ranges(&[range]) })
+    }
+
+    /// Invalidates an `offset..offset+len` host-visible mapping range after
+    /// device writes when the memory is not host-coherent.
+    pub fn invalidate_mapped_range(&self, offset: u64, len: u64) -> Result<(), VulkanKernelError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| VulkanKernelError::Runtime("mapped invalidate range overflow".into()))?;
+        if end > self.size {
+            return Err(VulkanKernelError::Runtime(
+                "mapped invalidate range out of bounds".into(),
+            ));
+        }
+        if self.mapped.is_none() {
+            return Err(VulkanKernelError::Runtime(
+                "buffer is not host visible".into(),
+            ));
+        }
+        let Some(allocation) = self.allocation.as_ref() else {
+            return Ok(());
+        };
+        if allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+        {
+            return Ok(());
+        }
+        let memory = unsafe { allocation.memory() };
+        let range = vk::MappedMemoryRange::default()
+            .memory(memory)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        vk_ok(unsafe {
+            self.allocator
+                .device()
+                .invalidate_mapped_memory_ranges(&[range])
+        })
     }
 
     /// Copies bytes out of a host-visible allocation. The caller must ensure
