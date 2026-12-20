@@ -2285,3 +2285,24 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+#[test]
+fn gelu_erf_negative_tail() -> Result<()> {
+    // 1 + erf(x) cancels in the negative tail and gelu_erf used to return zero
+    // there, although the result is still representable: gelu_erf(-7) is about
+    // -8.96e-12 in f32 and -7.9e-38 at -13.
+    let device = &Device::Cpu;
+    let t = Tensor::new(&[-7f32, -10f32, -13f32], device)?.gelu_erf()?;
+    let v = t.to_vec1::<f32>()?;
+    assert!(
+        v.iter().all(|x| *x < 0.),
+        "gelu_erf collapsed to zero in the tail: {v:?}"
+    );
+    let t = Tensor::new(&[-9f64, -14f64, -20f64], device)?.gelu_erf()?;
+    let v = t.to_vec1::<f64>()?;
+    assert!(
+        v.iter().all(|x| *x < 0.),
+        "gelu_erf collapsed to zero in the tail: {v:?}"
+    );
+    Ok(())
+}
