@@ -4,6 +4,16 @@ use criterion::{criterion_group, Criterion, Throughput};
 use std::hint::black_box;
 use std::time::Instant;
 
+/// F16/BF16 shapes for the cooperative-matrix path. All dimensions are
+/// multiples of 16, which the coopmat dispatch requires; `gemv` is excluded
+/// because m = 1 falls back to the classic kernel.
+const MATMUL_SHAPES_F16: &[(&str, &[usize], &[usize])] = &[
+    ("attn_4d_large", &[121, 24, 144, 32], &[121, 24, 32, 144]),
+    ("square_512", &[512, 512], &[512, 512]),
+    ("square_1024", &[1024, 1024], &[1024, 1024]),
+    ("linear_large", &[17424, 768], &[768, 3072]),
+];
+
 /// Matmul benchmark shapes covering common GEMM scenarios
 const MATMUL_SHAPES: &[(&str, &[usize], &[usize])] = &[
     // Original GEMV test
@@ -36,14 +46,25 @@ fn calculate_flops(shape_a: &[usize], shape_b: &[usize]) -> usize {
     2 * batch * m * k * n
 }
 
-fn run_bench(c: &mut Criterion, device: &Device, name: &str, shape_a: &[usize], shape_b: &[usize]) {
-    let dtype = DType::F32;
+fn run_bench(
+    c: &mut Criterion,
+    device: &Device,
+    name: &str,
+    shape_a: &[usize],
+    shape_b: &[usize],
+    dtype: DType,
+) {
     let lhs = Tensor::zeros(shape_a, dtype, device).unwrap();
     let rhs = Tensor::zeros(shape_b, dtype, device).unwrap();
 
     let flops = calculate_flops(shape_a, shape_b);
 
-    let mut group = c.benchmark_group(device.bench_name(format!("matmul_{name}")));
+    let label = if dtype == DType::F32 {
+        format!("matmul_{name}")
+    } else {
+        format!("matmul_{name}_{dtype:?}")
+    };
+    let mut group = c.benchmark_group(device.bench_name(label));
     group.throughput(Throughput::Bytes(flops as u64));
     group.bench_function("iter", move |b| {
         b.iter_custom(|iters| {
@@ -62,7 +83,11 @@ fn criterion_benchmark(c: &mut Criterion) {
     let handler = BenchDeviceHandler::new().unwrap();
     for device in handler.devices {
         for (name, shape_a, shape_b) in MATMUL_SHAPES {
-            run_bench(c, &device, name, shape_a, shape_b);
+            run_bench(c, &device, name, shape_a, shape_b, DType::F32);
+        }
+        for (name, shape_a, shape_b) in MATMUL_SHAPES_F16 {
+            run_bench(c, &device, name, shape_a, shape_b, DType::F16);
+            run_bench(c, &device, name, shape_a, shape_b, DType::BF16);
         }
     }
 }
