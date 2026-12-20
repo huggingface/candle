@@ -739,15 +739,9 @@ impl candle::CustomOp3 for LayerNorm {
             src.par_chunks(dim_m1)
                 .zip(dst.par_chunks_mut(dim_m1))
                 .for_each(|(src, dst)| {
-                    let mut sum = 0f32;
-                    let mut sum2 = 0f32;
-                    for v in src {
-                        let v = v.as_();
-                        sum += v;
-                        sum2 += v * v;
-                    }
-                    let mean = sum / dim_m1 as f32;
-                    let var = sum2 / dim_m1 as f32 - mean * mean;
+                    let pivot: f32 = src[0].as_();
+                    let mean = pivot + sum_lanes(src, |v| v - pivot) / dim_m1 as f32;
+                    let var = sum_lanes(src, |v| (v - mean) * (v - mean)) / dim_m1 as f32;
                     let inv_std = (var + eps).sqrt().recip();
                     for ((d, s), (alpha, beta)) in
                         dst.iter_mut().zip(src.iter()).zip(alpha.iter().zip(beta))
@@ -1324,4 +1318,16 @@ pub fn sdpa(
             do_causal,
         },
     )
+}
+
+fn sum_lanes<T: num_traits::AsPrimitive<f32>>(src: &[T], f: impl Fn(f32) -> f32) -> f32 {
+    const LANES: usize = 16;
+    let mut acc = [0f32; LANES];
+    let (chunks, rem) = src.as_chunks::<LANES>();
+    for chunk in chunks {
+        for (a, v) in acc.iter_mut().zip(chunk) {
+            *a += f(v.as_());
+        }
+    }
+    acc.iter().sum::<f32>() + rem.iter().map(|v| f(v.as_())).sum::<f32>()
 }
