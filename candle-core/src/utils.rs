@@ -4,7 +4,7 @@ use std::cell::UnsafeCell;
 use std::hint::spin_loop;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
 const DEFAULT_BARRIER_POOL_SPIN_LIMIT: u32 = 25_000;
@@ -43,7 +43,7 @@ unsafe impl Send for BarrierPoolInner {}
 /// slice. On-completion reduction mirrors the fan-out: followers -> leader -> main.
 /// Main drains only n_cluster slots instead of n_worker slots on completion.
 pub struct BarrierPool {
-    inner: Box<BarrierPoolInner>,
+    inner: Arc<BarrierPoolInner>,
     threads: Vec<std::thread::JoinHandle<()>>,
     /// Workers that main signals directly
     root_workers: Vec<usize>,
@@ -113,7 +113,7 @@ fn barrier_pool_spin_limit() -> u32 {
 
 impl BarrierPool {
     fn new(n_workers: usize) -> Self {
-        let inner = Box::new(BarrierPoolInner {
+        let inner = Arc::new(BarrierPoolInner {
             slots: (0..n_workers)
                 .map(|_| Slot {
                     go: AtomicUsize::new(0),
@@ -130,20 +130,19 @@ impl BarrierPool {
             panic_payload: Mutex::new(None),
         });
 
-        let inner_ptr = &*inner as *const BarrierPoolInner as usize;
         let cluster_size = get_cluster_size();
         let (children, root_workers) = compute_tree(n_workers, cluster_size);
         let spin_limit = barrier_pool_spin_limit();
 
         let threads: Vec<_> = (0..n_workers)
             .map(|tid| {
+                let inner = Arc::clone(&inner);
                 let children = children[tid].clone();
                 std::thread::Builder::new()
                     .name(format!("candle-bp-{tid}"))
                     .spawn(move || {
                         IN_BARRIER_POOL.with(|f| f.set(true));
                         set_thread_affinity();
-                        let inner = unsafe { &*(inner_ptr as *const BarrierPoolInner) };
                         let slot = &inner.slots[tid];
                         let mut gen = 0usize;
 
@@ -638,5 +637,43 @@ mod tests {
         assert_eq!(linux_parse_cpu_list(""), None);
         assert_eq!(linux_parse_cpu_list("9-5"), None);
         assert_eq!(linux_parse_cpu_list("5,a"), None);
+    }
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::BarrierPool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn barrier_pool_execute_and_chunked() {
+        let pool = BarrierPool::new(2);
+        assert_eq!(pool.n_workers(), 2);
+
+        let seen = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+        pool.execute(|tid| {
+            seen[tid].fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(
+            seen.iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+
+        let n_items = 64usize;
+        let sum = AtomicUsize::new(0);
+        pool.execute_chunked(n_items, |range| {
+            for i in range {
+                sum.fetch_add(i, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), n_items * (n_items - 1) / 2);
+
+        drop(pool);
     }
 }
