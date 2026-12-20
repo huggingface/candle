@@ -296,6 +296,10 @@ impl<T: TryFrom<Object, Error = Object>> TryFrom<Object> for Vec<T> {
 pub struct Stack {
     stack: Vec<Object>,
     memo: HashMap<u32, Object>,
+    // (stack index, memo id) for memoized objects that are still on the stack. Pickle memoizes
+    // containers while they are empty and fills them afterwards, so these memo entries have to
+    // be refreshed when the object they point to is mutated in place.
+    memo_slots: Vec<(usize, u32)>,
 }
 
 impl Stack {
@@ -303,6 +307,7 @@ impl Stack {
         Self {
             stack: Vec::with_capacity(512),
             memo: HashMap::new(),
+            memo_slots: vec![],
         }
     }
 
@@ -330,15 +335,19 @@ impl Stack {
     fn pop(&mut self) -> Result<Object> {
         match self.stack.pop() {
             None => crate::bail!("unexpected empty stack"),
-            Some(obj) => Ok(obj),
+            Some(obj) => {
+                self.drop_stale_memo_slots();
+                Ok(obj)
+            }
         }
     }
 
     // https://docs.juliahub.com/Pickle/LAUNc/0.1.0/opcode/#Pickle.OpCodes.BUILD
     fn build(&mut self) -> Result<()> {
         let args = self.pop()?;
-        let obj = self.pop()?;
-        let obj = match (obj, args) {
+        // Update the object in place so that memo entries bound to it stay attached.
+        let obj = self.last()?;
+        let built = match (std::mem::replace(obj, Object::None), args) {
             (Object::Dict(mut obj), Object::Dict(mut args)) => {
                 obj.append(&mut args);
                 Object::Dict(obj)
@@ -348,8 +357,8 @@ impl Stack {
                 args: Box::new(args),
             },
         };
-        self.push(obj);
-        Ok(())
+        *obj = built;
+        self.refresh_memo_for_last()
     }
 
     fn reduce(&mut self) -> Result<()> {
@@ -400,6 +409,31 @@ impl Stack {
     fn memo_put(&mut self, id: u32) -> Result<()> {
         let obj = self.last()?.clone();
         self.memo.insert(id, obj);
+        self.memo_slots.push((self.stack.len() - 1, id));
+        Ok(())
+    }
+
+    // Forget the stack bindings of memoized objects that have been removed from the stack.
+    fn drop_stale_memo_slots(&mut self) {
+        while let Some(&(idx, _)) = self.memo_slots.last() {
+            if idx < self.stack.len() {
+                break;
+            }
+            self.memo_slots.pop();
+        }
+    }
+
+    // Called after the object at the top of the stack has been mutated in place.
+    fn refresh_memo_for_last(&mut self) -> Result<()> {
+        let Some(last_idx) = self.stack.len().checked_sub(1) else {
+            crate::bail!("unexpected empty stack")
+        };
+        for &(idx, id) in self.memo_slots.iter().rev() {
+            if idx != last_idx {
+                break;
+            }
+            self.memo.insert(id, self.stack[idx].clone());
+        }
         Ok(())
     }
 
@@ -426,6 +460,7 @@ impl Stack {
             Some(mark_idx) => {
                 let objs = self.stack.split_off(mark_idx + 1);
                 self.stack.pop();
+                self.drop_stale_memo_slots();
                 Ok(objs)
             }
             None => {
@@ -520,6 +555,7 @@ impl Stack {
                 } else {
                     crate::bail!("expected a list, got {pylist:?}")
                 }
+                self.refresh_memo_for_last()?
             }
             OpCode::Appends => {
                 let objs = self.pop_to_marker()?;
@@ -529,6 +565,7 @@ impl Stack {
                 } else {
                     crate::bail!("expected a list, got {pylist:?}")
                 }
+                self.refresh_memo_for_last()?
             }
             OpCode::SetItem => {
                 let value = self.pop()?;
@@ -539,6 +576,7 @@ impl Stack {
                 } else {
                     crate::bail!("expected a dict, got {pydict:?}")
                 }
+                self.refresh_memo_for_last()?
             }
             OpCode::SetItems => {
                 let mut objs = self.pop_to_marker()?;
@@ -554,6 +592,7 @@ impl Stack {
                 } else {
                     crate::bail!("expected a dict, got {pydict:?}")
                 }
+                self.refresh_memo_for_last()?
             }
             OpCode::None => self.push(Object::None),
             OpCode::Stop => {
