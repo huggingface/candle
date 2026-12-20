@@ -529,53 +529,44 @@ impl QVulkanStorage {
         if n == 0 || k == 0 {
             return Ok(None);
         }
-        let dp4a_q8_0 =
-            self.dtype == GgmlDType::Q8_0 && k.is_multiple_of(32) && self.device.supports_dp4a();
-        let (source, name) = if dp4a_q8_0 {
-            (
-                Source::FusedQ80GemmDp4aArgmax,
-                KernelName::FusedQ80GemmDp4aArgmaxF32,
-            )
-        } else {
-            match (self.dtype, k) {
-                (GgmlDType::Q4_0, k) if k.is_multiple_of(32) => (
-                    Source::FusedQ40GemmArgmax,
-                    KernelName::FusedQ40GemmArgmaxF32,
-                ),
-                (GgmlDType::Q4K, k) if k.is_multiple_of(256) => (
-                    Source::FusedQ4kGemmArgmax,
-                    KernelName::FusedQ4kGemmArgmaxF32,
-                ),
-                (GgmlDType::Q5_0, k) if k.is_multiple_of(32) => (
-                    Source::FusedQ50GemmArgmax,
-                    KernelName::FusedQ50GemmArgmaxF32,
-                ),
-                (GgmlDType::Q5_1, k) if k.is_multiple_of(32) => (
-                    Source::FusedQ51GemmArgmax,
-                    KernelName::FusedQ51GemmArgmaxF32,
-                ),
-                (GgmlDType::Q8_0, k) if k.is_multiple_of(32) => (
-                    Source::FusedQ80GemmArgmax,
-                    KernelName::FusedQ80GemmArgmaxF32,
-                ),
-                (GgmlDType::Q8_1, k) if k.is_multiple_of(32) => (
-                    Source::FusedQ81GemmArgmax,
-                    KernelName::FusedQ81GemmArgmaxF32,
-                ),
-                (GgmlDType::Q5K, k) if k.is_multiple_of(256) => (
-                    Source::FusedQ5kGemmArgmax,
-                    KernelName::FusedQ5kGemmArgmaxF32,
-                ),
-                (GgmlDType::Q6K, k) if k.is_multiple_of(256) => (
-                    Source::FusedQ6kGemmArgmax,
-                    KernelName::FusedQ6kGemmArgmaxF32,
-                ),
-                (GgmlDType::Q8K, k) if k.is_multiple_of(256) => (
-                    Source::FusedQ8kGemmArgmax,
-                    KernelName::FusedQ8kGemmArgmaxF32,
-                ),
-                _ => return Ok(None),
-            }
+        let (source, name) = match (self.dtype, k) {
+            (GgmlDType::Q4_0, k) if k.is_multiple_of(32) => (
+                Source::FusedQ40GemmArgmax,
+                KernelName::FusedQ40GemmArgmaxF32,
+            ),
+            (GgmlDType::Q4K, k) if k.is_multiple_of(256) => (
+                Source::FusedQ4kGemmArgmax,
+                KernelName::FusedQ4kGemmArgmaxF32,
+            ),
+            (GgmlDType::Q5_0, k) if k.is_multiple_of(32) => (
+                Source::FusedQ50GemmArgmax,
+                KernelName::FusedQ50GemmArgmaxF32,
+            ),
+            (GgmlDType::Q5_1, k) if k.is_multiple_of(32) => (
+                Source::FusedQ51GemmArgmax,
+                KernelName::FusedQ51GemmArgmaxF32,
+            ),
+            (GgmlDType::Q8_0, k) if k.is_multiple_of(32) => (
+                Source::FusedQ80GemmArgmax,
+                KernelName::FusedQ80GemmArgmaxF32,
+            ),
+            (GgmlDType::Q8_1, k) if k.is_multiple_of(32) => (
+                Source::FusedQ81GemmArgmax,
+                KernelName::FusedQ81GemmArgmaxF32,
+            ),
+            (GgmlDType::Q5K, k) if k.is_multiple_of(256) => (
+                Source::FusedQ5kGemmArgmax,
+                KernelName::FusedQ5kGemmArgmaxF32,
+            ),
+            (GgmlDType::Q6K, k) if k.is_multiple_of(256) => (
+                Source::FusedQ6kGemmArgmax,
+                KernelName::FusedQ6kGemmArgmaxF32,
+            ),
+            (GgmlDType::Q8K, k) if k.is_multiple_of(256) => (
+                Source::FusedQ8kGemmArgmax,
+                KernelName::FusedQ8kGemmArgmaxF32,
+            ),
+            _ => return Ok(None),
         };
         let lhs_buf = match lhs.buffer() {
             crate::vulkan_backend::VulkanStorageBuffer::F32(b) => {
@@ -607,36 +598,7 @@ impl QVulkanStorage {
         };
         let rparams = candle_vulkan_kernels::ArgmaxReduceParams { n: n_groups as u64 };
         let kernels = self.device.kernels();
-        if dp4a_q8_0 {
-            let lhsq = VulkanStorage::new(&self.device, k, DType::U8)?;
-            let lhsq_buf = match lhsq.buffer() {
-                crate::vulkan_backend::VulkanStorageBuffer::U8(b) => b.clone(),
-                _ => crate::bail!("fused argmax gemm: lhsq was created as U8"),
-            };
-            let scale = VulkanStorage::new(&self.device, 1, DType::F32)?;
-            let scale_buf = match scale.buffer() {
-                crate::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
-                _ => crate::bail!("fused argmax gemm: scale was created as F32"),
-            };
-            let qparams = candle_vulkan_kernels::UnaryParams {
-                count: k as u64,
-                extra: 0.0,
-            };
-            self.device.execute(move |cbb| {
-                candle_vulkan_kernels::call_quantize_lhs_i8(
-                    cbb, &kernels, &lhs_buf, &lhsq_buf, &scale_buf, &qparams,
-                )
-                .map_err(|e| e.to_string())?;
-                candle_vulkan_kernels::call_fused_q8_0_gemm_dp4a_argmax(
-                    cbb, &kernels, &lhsq_buf, &src, &scale_buf, &pval_buf, &pidx_buf, &gparams, n,
-                )
-                .map_err(|e| e.to_string())?;
-                candle_vulkan_kernels::call_argmax_reduce_slang(
-                    cbb, &kernels, &pval_buf, &pidx_buf, &out_buf, &rparams,
-                )
-                .map_err(|e| e.to_string())
-            })?;
-        } else if matches!(name, KernelName::FusedQ6kGemmArgmaxF32) {
+        if matches!(name, KernelName::FusedQ6kGemmArgmaxF32) {
             // Same RADV ordering workaround as `fused_quant_gemm`: the Q6_K
             // dispatch must run in its own command buffer, isolated from
             // buffer transfers. Keep the argmax reduction in a separate
