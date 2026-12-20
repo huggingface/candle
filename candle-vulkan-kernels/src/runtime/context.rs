@@ -18,10 +18,9 @@ pub struct VulkanContextOptions {
     /// and required features support descriptor buffers; `Some(false)` forces
     /// the classic descriptor-pool path.
     pub descriptor_buffer: Option<bool>,
-    /// Override timeline-semaphore usage. `None` follows
-    /// `CANDLE_VULKAN_TIMELINE_SEMAPHORE` (default enabled when supported);
-    /// `Some(false)` leaves the feature disabled so graphs can fall back to
-    /// per-slot fences.
+    /// Override timeline-semaphore usage. `None` enables it when the device
+    /// supports timeline semaphores; `Some(false)` leaves the feature disabled
+    /// so graphs can fall back to per-slot fences.
     pub timeline_semaphore: Option<bool>,
 }
 
@@ -321,16 +320,7 @@ impl VulkanContext {
             && db_storage_size > 0;
         let db_requested = options.descriptor_buffer.unwrap_or(true);
         let descriptor_buffer = db_requested && db_available;
-        let timeline_requested = match options.timeline_semaphore {
-            Some(enabled) => enabled,
-            None => match std::env::var("CANDLE_VULKAN_TIMELINE_SEMAPHORE") {
-                Ok(value) => !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                ),
-                Err(_) => true,
-            },
-        };
+        let timeline_requested = options.timeline_semaphore.unwrap_or(true);
         let timeline_semaphore = timeline_requested && timeline_supported;
         if timeline_requested && !timeline_supported {
             tracing::debug!(
