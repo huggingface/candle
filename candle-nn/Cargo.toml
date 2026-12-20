@@ -41,6 +41,7 @@ mkl = ["dep:intel-mkl-src", "candle/mkl"]
 metal = ["candle/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
 metal-debug-labels = ["metal", "candle/metal-debug-labels"]
 vulkan = ["candle/vulkan"]
+vulkan-debug = ["vulkan", "candle/vulkan-debug"]
 
 [[bench]]
 name = "bench_main"

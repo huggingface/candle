@@ -7,7 +7,9 @@ use ash::vk;
 use parking_lot::RwLock;
 
 use crate::err::VulkanKernelError;
-use crate::kernel::{descriptor_bindings, trace_count, KernelName};
+#[cfg(feature = "vulkan-debug")]
+use crate::kernel::trace_count;
+use crate::kernel::{descriptor_bindings, KernelName};
 use crate::runtime::fx::FxBuildHasher;
 use crate::runtime::{
     ComputePipeline, DescriptorPoolRing, DescriptorSetLayout, GpuAllocator, GpuBuffer,
@@ -24,7 +26,6 @@ pub struct AshKernels {
     descriptor_pool: Arc<DescriptorPoolRing>,
     pipeline_cache: Arc<PipelineCache>,
     pipelines: RwLock<Pipelines>,
-    trace: bool,
     native_bf16: bool,
     native_fp8: bool,
 }
@@ -50,7 +51,6 @@ impl AshKernels {
             descriptor_pool,
             pipeline_cache,
             pipelines: RwLock::new(HashMap::with_hasher(FxBuildHasher)),
-            trace: std::env::var("CANDLE_VULKAN_TRACE").is_ok(),
         })
     }
 
@@ -93,9 +93,8 @@ impl AshKernels {
         source: Source,
         name: KernelName,
     ) -> Result<Arc<ComputePipeline>, VulkanKernelError> {
-        if self.trace {
-            trace_count(source, name);
-        }
+        #[cfg(feature = "vulkan-debug")]
+        trace_count(source, name);
         if let Some(entry) = self.pipelines.read().get(&(source, name)) {
             return Ok(entry.clone());
         }

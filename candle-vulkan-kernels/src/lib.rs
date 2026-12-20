@@ -9,7 +9,9 @@ pub mod runtime;
 pub mod source;
 
 pub use err::VulkanKernelError;
-pub use kernel::{trace_counts, KernelName};
+#[cfg(feature = "vulkan-debug")]
+pub use kernel::trace_counts;
+pub use kernel::KernelName;
 pub use kernel_ash::AshKernels;
 pub use kernels::{
     call_affine_slang, call_binary_slang, call_cmp_slang, call_const_fill_bytes,

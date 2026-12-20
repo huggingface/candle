@@ -170,8 +170,8 @@ pub struct VulkanContext {
 impl VulkanContext {
     pub fn new(options: VulkanContextOptions) -> Result<Arc<Self>, VulkanKernelError> {
         let validation = options.validation
-            || std::env::var("CANDLE_VULKAN_VALIDATION").is_ok()
-            || std::env::var("VK_LAYER_PRINTF_ENABLE").is_ok();
+            || cfg!(feature = "vulkan-debug")
+            || std::env::var_os("VK_LAYER_PRINTF_ENABLE").is_some();
         let instance = shared_instance(validation)?;
         Self::create(options, instance, validation)
     }

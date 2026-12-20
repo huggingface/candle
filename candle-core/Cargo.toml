@@ -64,6 +64,7 @@ metal = [
 ]
 metal-debug-labels = ["metal", "candle-metal-kernels/debug-labels"]
 vulkan = ["dep:candle-vulkan-kernels", "dep:ash", "dep:gpu-allocator", "dep:tracing"]
+vulkan-debug = ["vulkan", "candle-vulkan-kernels/vulkan-debug"]
 
 [[bench]]
 name = "bench_main"

@@ -1,7 +1,9 @@
 //! Kernel names and descriptor metadata.
 
+#[cfg(feature = "vulkan-debug")]
 use std::sync::Mutex;
 
+#[cfg(feature = "vulkan-debug")]
 use crate::source::Source;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1272,19 +1274,23 @@ pub(crate) fn descriptor_bindings(name: KernelName) -> u32 {
     }
 }
 
+#[cfg(feature = "vulkan-debug")]
 static TRACE: Mutex<Option<std::collections::HashMap<(Source, KernelName), u64>>> =
     Mutex::new(None);
+#[cfg(feature = "vulkan-debug")]
 pub(crate) fn trace_count(source: Source, name: KernelName) {
     let mut g = TRACE.lock().unwrap();
     let m = g.get_or_insert_with(std::collections::HashMap::new);
     *m.entry((source, name)).or_insert(0) += 1;
 }
-/// Drain the per-kernel dispatch counters (CANDLE_VULKAN_TRACE only).
+/// Drain the per-kernel dispatch counters (`vulkan-debug` feature only).
+#[cfg(feature = "vulkan-debug")]
 pub fn trace_counts() -> Vec<((Source, KernelName), u64)> {
     let mut g = TRACE.lock().unwrap();
     let m = g.take().unwrap_or_default();
     m.into_iter().collect()
 }
+#[cfg(feature = "vulkan-debug")]
 pub fn trace_reset() {
     *TRACE.lock().unwrap() = None;
 }

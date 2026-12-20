@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
+vulkan-debug = []
 
 [dependencies]
 thiserror = "2"

@@ -154,8 +154,8 @@ impl std::fmt::Debug for VulkanDevice {
 
 impl VulkanDevice {
     pub fn new(gpu_id: usize) -> Result<Self> {
-        let validation = std::env::var("CANDLE_VULKAN_VALIDATION").is_ok()
-            || std::env::var("VK_LAYER_PRINTF_ENABLE").is_ok();
+        let validation =
+            cfg!(feature = "vulkan-debug") || std::env::var_os("VK_LAYER_PRINTF_ENABLE").is_some();
         let context = VulkanContext::new(VulkanContextOptions { gpu_id, validation })
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let allocator =
@@ -457,6 +457,7 @@ impl VulkanDevice {
             armed: true,
         };
         let n_encodes = encodes.len();
+        #[cfg(feature = "vulkan-debug")]
         let t0 = Instant::now();
         let slot = self
             .inner
@@ -545,7 +546,8 @@ impl VulkanDevice {
             }
             return Err(Error::Vulkan(e.to_string().into()));
         }
-        if std::env::var("CANDLE_VULKAN_PROFILE").is_ok() {
+        #[cfg(feature = "vulkan-debug")]
+        {
             tracing::debug!(
                 "vulkan profile: {} encodes, encode+build {:?}",
                 n_encodes,
@@ -565,6 +567,7 @@ impl VulkanDevice {
     }
 
     pub fn finish_batch(&self, batch: &SubmittedBatch) -> Result<()> {
+        #[cfg(feature = "vulkan-debug")]
         let t_wait = Instant::now();
         let signaled = self
             .inner
@@ -655,7 +658,8 @@ impl VulkanDevice {
                 }
             }
         }
-        if std::env::var("CANDLE_VULKAN_PROFILE").is_ok() {
+        #[cfg(feature = "vulkan-debug")]
+        {
             tracing::debug!("vulkan profile: submit+wait {:?}", t_wait.elapsed());
         }
         if let Ok(mut retained) = batch.retained.lock() {
