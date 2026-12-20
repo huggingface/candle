@@ -10,6 +10,7 @@ pub mod buffer;
 pub mod command;
 pub mod context;
 pub mod descriptor;
+pub mod descriptor_buffer;
 #[doc(hidden)]
 pub mod fx;
 pub mod pipeline;
@@ -20,8 +21,9 @@ pub use command::{CommandPoolRing, CommandRecorder, FenceRing, RecordStats};
 pub use context::{VulkanContext, VulkanContextOptions};
 pub use descriptor::{
     write_buffer_descriptors, DescriptorBinding, DescriptorCacheStats, DescriptorPoolRing,
-    DescriptorSetLayout,
+    DescriptorResources, DescriptorSetLayout, DescriptorSetRef,
 };
+pub use descriptor_buffer::{DescriptorBufferDevice, DescriptorBufferRing};
 pub use pipeline::{create_compute_pipeline, ComputePipeline, PipelineCache};
 
 use ash::vk;

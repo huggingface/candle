@@ -6,12 +6,18 @@ use ash::vk::TaggedStructure;
 
 use crate::err::VulkanKernelError;
 
+use super::descriptor_buffer::DescriptorBufferDevice;
+
 /// Options for creating a [`VulkanContext`].
 #[derive(Clone, Debug, Default)]
 pub struct VulkanContextOptions {
     pub gpu_id: usize,
     /// Enable `VK_LAYER_KHRONOS_validation` and a debug messenger.
     pub validation: bool,
+    /// Override descriptor-buffer usage. `None` enables it when the device
+    /// and required features support descriptor buffers; `Some(false)` forces
+    /// the classic descriptor-pool path.
+    pub descriptor_buffer: Option<bool>,
 }
 
 /// Device capabilities used by kernel selection.
@@ -39,6 +45,9 @@ pub struct VulkanCapabilities {
     pub atomic_f16: bool,
     pub subgroup_size: u32,
     pub vulkan_memory_model: bool,
+    pub descriptor_buffer: bool,
+    pub descriptor_buffer_offset_alignment: u64,
+    pub descriptor_buffer_storage_size: u64,
 }
 
 /// The process-wide Vulkan instance. The NVIDIA proprietary driver fails
@@ -164,6 +173,7 @@ pub struct VulkanContext {
     pub properties: vk::PhysicalDeviceProperties,
     pub capabilities: VulkanCapabilities,
     pub extension_names: Vec<String>,
+    descriptor_buffer_device: Option<DescriptorBufferDevice>,
     _instance: Arc<SharedInstance>,
 }
 
@@ -243,7 +253,9 @@ impl VulkanContext {
         let int_dot = supported.int_dot;
         let atomic_float = supported.atomic_float;
         let atomic_float2 = supported.atomic_float2;
-        let vulkan12 = supported.vulkan12;
+        let bda_supported = supported.buffer_device_address.buffer_device_address != 0;
+        let descriptor_buffer_ext = has_ext(vk::EXT_DESCRIPTOR_BUFFER_NAME);
+        let descriptor_buffer_feature = supported.descriptor_buffer.descriptor_buffer != 0;
 
         let fp8_ext = has_ext(vk::EXT_SHADER_FLOAT8_NAME);
         let fp8 = fp8_ext && float8.shader_float8 != 0;
@@ -271,8 +283,41 @@ impl VulkanContext {
         let atomic_f16 = atomic_float2.shader_buffer_float16_atomic_add != 0;
         let atomic_ext = has_ext(vk::EXT_SHADER_ATOMIC_FLOAT_NAME);
         let atomic2_ext = has_ext(vk::EXT_SHADER_ATOMIC_FLOAT2_NAME);
-        let vmm = vulkan12.vulkan_memory_model != 0;
-        let vmm_ds = vmm && vulkan12.vulkan_memory_model_device_scope != 0;
+        let vmm = supported.vulkan_memory_model.vulkan_memory_model != 0;
+        let vmm_ds = vmm
+            && supported
+                .vulkan_memory_model
+                .vulkan_memory_model_device_scope
+                != 0;
+
+        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut descriptor_buffer_props =
+            vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push(&mut subgroup_props);
+        if descriptor_buffer_ext {
+            props2 = props2.push(&mut descriptor_buffer_props);
+        }
+        unsafe {
+            instance
+                .instance
+                .get_physical_device_properties2(physical_device, &mut props2)
+        };
+        let subgroup_size = subgroup_props.subgroup_size;
+        let db_alignment = descriptor_buffer_props
+            .descriptor_buffer_offset_alignment
+            .max(1);
+        let db_storage_size = descriptor_buffer_props.storage_buffer_descriptor_size as u64;
+        let db_available = descriptor_buffer_ext
+            && descriptor_buffer_feature
+            && bda_supported
+            && db_storage_size > 0;
+        let db_requested = options.descriptor_buffer.unwrap_or(true);
+        let descriptor_buffer = db_requested && db_available;
+        if db_requested && !db_available {
+            tracing::debug!(
+                "descriptor buffer requested but unavailable (ext={descriptor_buffer_ext} feature={descriptor_buffer_feature} buffer_device_address={bda_supported} storage_size={db_storage_size})"
+            );
+        }
 
         let mut enabled_extensions: Vec<CString> = Vec::new();
         let mut push_ext = |name: &CStr, enabled: bool| {
@@ -299,6 +344,7 @@ impl VulkanContext {
         push_ext(vk::KHR_COOPERATIVE_MATRIX_NAME, cm_ext);
         push_ext(vk::NV_COOPERATIVE_MATRIX2_NAME, cm2);
         push_ext(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME, dp4a_ext);
+        push_ext(vk::EXT_DESCRIPTOR_BUFFER_NAME, descriptor_buffer);
         let extension_ptrs: Vec<*const i8> = enabled_extensions
             .iter()
             .map(|name| name.as_ptr())
@@ -335,8 +381,10 @@ impl VulkanContext {
         enabled.atomic_float.shader_buffer_float32_atomic_add = atomic_f32 as u32;
         enabled.atomic_float.shader_buffer_float64_atomic_add = atomic_f64 as u32;
         enabled.atomic_float2.shader_buffer_float16_atomic_add = atomic_f16 as u32;
-        enabled.vulkan12.vulkan_memory_model = vmm as u32;
-        enabled.vulkan12.vulkan_memory_model_device_scope = vmm_ds as u32;
+        enabled.vulkan_memory_model.vulkan_memory_model = vmm as u32;
+        enabled.vulkan_memory_model.vulkan_memory_model_device_scope = vmm_ds as u32;
+        enabled.buffer_device_address.buffer_device_address = descriptor_buffer as u32;
+        enabled.descriptor_buffer.descriptor_buffer = descriptor_buffer as u32;
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
@@ -366,14 +414,16 @@ impl VulkanContext {
                 .get_physical_device_properties(physical_device)
         };
         let limits = properties.limits;
-        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push(&mut subgroup_props);
-        unsafe {
-            instance
-                .instance
-                .get_physical_device_properties2(physical_device, &mut props2)
+        let descriptor_buffer_device = if descriptor_buffer {
+            Some(DescriptorBufferDevice::new(
+                &instance.instance,
+                &device,
+                db_alignment,
+                db_storage_size,
+            ))
+        } else {
+            None
         };
-        let subgroup_size = subgroup_props.subgroup_size;
 
         let capabilities = VulkanCapabilities {
             f8e4m3: fp8,
@@ -398,9 +448,16 @@ impl VulkanContext {
             atomic_f16,
             subgroup_size,
             vulkan_memory_model: vmm,
+            descriptor_buffer,
+            descriptor_buffer_offset_alignment: if descriptor_buffer { db_alignment } else { 0 },
+            descriptor_buffer_storage_size: if descriptor_buffer {
+                db_storage_size
+            } else {
+                0
+            },
         };
         tracing::debug!(
-            "Initializing vulkan device '{}' (f8e4m3_native={fp8} bf16_native={bf16})",
+            "Initializing vulkan device '{}' (f8e4m3_native={fp8} bf16_native={bf16} descriptor_buffer={descriptor_buffer})",
             options.gpu_id
         );
         drop(_creation_guard);
@@ -417,6 +474,7 @@ impl VulkanContext {
             properties,
             capabilities,
             extension_names,
+            descriptor_buffer_device,
             _instance: instance,
         }))
     }
@@ -431,6 +489,10 @@ impl VulkanContext {
 
     pub fn queue_family_index(&self) -> u32 {
         self.queue_family_index
+    }
+
+    pub fn descriptor_buffer_device(&self) -> Option<&DescriptorBufferDevice> {
+        self.descriptor_buffer_device.as_ref()
     }
 }
 
@@ -455,7 +517,9 @@ struct FeatureChain {
     int_dot: vk::PhysicalDeviceShaderIntegerDotProductFeatures<'static>,
     atomic_float: vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT<'static>,
     atomic_float2: vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT<'static>,
-    vulkan12: vk::PhysicalDeviceVulkan12Features<'static>,
+    buffer_device_address: vk::PhysicalDeviceBufferDeviceAddressFeatures<'static>,
+    vulkan_memory_model: vk::PhysicalDeviceVulkanMemoryModelFeatures<'static>,
+    descriptor_buffer: vk::PhysicalDeviceDescriptorBufferFeaturesEXT<'static>,
 }
 
 impl FeatureChain {
@@ -475,7 +539,9 @@ impl FeatureChain {
             .push(&mut self.int_dot)
             .push(&mut self.atomic_float)
             .push(&mut self.atomic_float2)
-            .push(&mut self.vulkan12)
+            .push(&mut self.buffer_device_address)
+            .push(&mut self.vulkan_memory_model)
+            .push(&mut self.descriptor_buffer)
     }
 }
 
