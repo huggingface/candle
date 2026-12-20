@@ -14,9 +14,9 @@ pub struct VulkanContextOptions {
     pub gpu_id: usize,
     /// Enable `VK_LAYER_KHRONOS_validation` and a debug messenger.
     pub validation: bool,
-    /// Override descriptor-buffer usage. `None` follows
-    /// `CANDLE_VULKAN_DESCRIPTOR_BUFFER` (default enabled when supported);
-    /// `Some(false)` forces the classic descriptor-pool path.
+    /// Override descriptor-buffer usage. `None` enables it when the device
+    /// and required features support descriptor buffers; `Some(false)` forces
+    /// the classic descriptor-pool path.
     pub descriptor_buffer: Option<bool>,
 }
 
@@ -311,16 +311,7 @@ impl VulkanContext {
             && descriptor_buffer_feature
             && bda_supported
             && db_storage_size > 0;
-        let db_requested = match options.descriptor_buffer {
-            Some(enabled) => enabled,
-            None => match std::env::var("CANDLE_VULKAN_DESCRIPTOR_BUFFER") {
-                Ok(value) => !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                ),
-                Err(_) => true,
-            },
-        };
+        let db_requested = options.descriptor_buffer.unwrap_or(true);
         let descriptor_buffer = db_requested && db_available;
         if db_requested && !db_available {
             tracing::debug!(
