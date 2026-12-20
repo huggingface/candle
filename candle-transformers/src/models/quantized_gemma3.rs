@@ -862,7 +862,10 @@ impl ModelWeights {
     }
 
     #[cfg(feature = "vulkan")]
-    fn decode_graph_signature(&self) -> Option<crate::models::decode_graph::DecodeGraphSignature> {
+    fn decode_graph_signature(
+        &self,
+        slots: usize,
+    ) -> Option<crate::models::decode_graph::DecodeGraphSignature> {
         use crate::models::decode_graph as dg;
         let Device::Vulkan(device) = self.tok_embeddings.embeddings().device() else {
             return None;
@@ -882,7 +885,7 @@ impl ModelWeights {
             num_kv_heads: first.n_kv_head,
             head_dim: first.head_dim,
             hidden_size: self.embedding_length,
-            slots: dg::graph_slots(),
+            slots,
         })
     }
 
@@ -959,7 +962,14 @@ impl ModelWeights {
     #[cfg(feature = "vulkan")]
     fn try_graph_greedy(&mut self, input: &Tensor, offset: usize) -> Result<Option<Tensor>> {
         use crate::models::decode_graph as dg;
-        if !dg::graph_enabled() {
+        let device = match input.device() {
+            Device::Vulkan(device) => device.clone(),
+            _ => return Ok(None),
+        };
+        let policy = self
+            .decode_graph
+            .policy(&device, dg::DecodeGraphModel::Gemma3);
+        if !policy.enabled {
             if self.decode_graph.graph.is_some() || self.decode_graph.failed.is_some() {
                 self.decode_graph.clear();
             }
@@ -972,17 +982,7 @@ impl ModelWeights {
         if b != 1 || l != 1 || input.dtype() != DType::U32 {
             return Ok(None);
         }
-        let device = match input.device() {
-            Device::Vulkan(device) => device.clone(),
-            _ => return Ok(None),
-        };
-        if !dg::gemma3_graph_supported(&device) {
-            if self.decode_graph.graph.is_some() || self.decode_graph.failed.is_some() {
-                self.decode_graph.clear();
-            }
-            return Ok(None);
-        }
-        let Some(signature) = self.decode_graph_signature() else {
+        let Some(signature) = self.decode_graph_signature(policy.slots) else {
             return Ok(None);
         };
         if self.decode_graph.failed == Some(signature) {
@@ -1077,7 +1077,7 @@ impl ModelWeights {
 
     /// Greedy decode forward: returns the argmax token id as a scalar u32
     /// tensor using the captured Vulkan decode graph when enabled
-    /// (`CANDLE_VULKAN_GRAPH=1`) and supported, or the fused Vulkan
+    /// (automatically enabled by the decoded-graph policy) and supported, or the fused Vulkan
     /// lm_head + argmax path otherwise (falls back to logits + argmax on
     /// other backends/dtypes).
     pub fn forward_greedy(&mut self, x: &Tensor, index_pos: usize) -> Result<Tensor> {
@@ -1101,6 +1101,12 @@ impl ModelWeights {
     #[cfg(feature = "vulkan")]
     pub fn decode_graph_captured(&self) -> bool {
         self.decode_graph.graph.is_some()
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[doc(hidden)]
+    pub fn set_decode_graph_policy_for_test(&mut self, enabled: bool, slots: usize) {
+        self.decode_graph.set_policy_for_test(enabled, slots);
     }
 
     /// Number of captured-graph replays submitted by this model.

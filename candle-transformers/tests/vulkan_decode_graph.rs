@@ -10,28 +10,6 @@ use candle_transformers::models::quantized_qwen3::ModelWeights as Qwen3;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-struct EnvGuard {
-    key: &'static str,
-    previous: Option<String>,
-}
-
-impl EnvGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
 fn find_file(dir: &Path, filename: &str, depth: usize) -> Option<PathBuf> {
     if depth == 0 {
         return None;
@@ -260,8 +238,8 @@ fn qwen3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn std
         (prompt_ids(131), 4),
     ];
 
-    // Reference non-graph run with the feature gate disabled.
-    let _off = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
+    // Reference non-graph run with the cached policy forced off.
+    model.set_decode_graph_policy_for_test(false, 2);
     let mut references = Vec::new();
     for (prompt, max_tokens) in &cases {
         model.clear_kv_cache();
@@ -270,12 +248,10 @@ fn qwen3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn std
         assert_eq!(model.decode_graph_replay_count(), 0);
         references.push(generated);
     }
-    drop(_off);
 
     // Graph-enabled: same tokens for blocking decoding; cache reset keeps the
     // captured graph valid while dynamic KV/RoPE offsets advance.
-    let _on = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
-    let _slots = EnvGuard::set("CANDLE_VULKAN_GRAPH_SLOTS", "2");
+    model.set_decode_graph_policy_for_test(true, 2);
     for ((prompt, max_tokens), reference) in cases.iter().zip(references.iter()) {
         model.clear_kv_cache();
         let generated = run_greedy_qwen(&mut model, &device, prompt, *max_tokens, None)?;
@@ -295,29 +271,27 @@ fn qwen3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn std
     let reference = run_greedy_qwen(&mut model, &device, &prompt, 12, None)?;
     // Reference above ran with the graph enabled; compare against a graph-off
     // run of the same prompt to stay independent of the cache state.
-    let _off2 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
+    model.set_decode_graph_policy_for_test(false, 2);
     model.clear_kv_cache();
     let reference_off = run_greedy_qwen(&mut model, &device, &prompt, 12, None)?;
     assert_eq!(reference, reference_off);
-    drop(_off2);
-    let _on2 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
+    model.set_decode_graph_policy_for_test(true, 2);
     model.clear_kv_cache();
     let pipelined = run_pipelined_qwen(&mut model, &device, &prompt, 12, None)?;
     assert_eq!(pipelined, reference, "qwen3 pipelined graph mismatch");
 
     // EOS stop behavior: stop on the second generated token.
     let eos = reference.get(1).copied();
-    let _off3 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
+    model.set_decode_graph_policy_for_test(false, 2);
     model.clear_kv_cache();
     let eos_ref = run_greedy_qwen(&mut model, &device, &prompt, 12, eos)?;
-    drop(_off3);
-    let _on3 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
+    model.set_decode_graph_policy_for_test(true, 2);
     model.clear_kv_cache();
     let eos_graph = run_pipelined_qwen(&mut model, &device, &prompt, 12, eos)?;
     assert_eq!(eos_graph, eos_ref, "qwen3 EOS graph mismatch");
 
     // Slot-ring change (4 slots) re-captures and wraps around correctly.
-    let _slots4 = EnvGuard::set("CANDLE_VULKAN_GRAPH_SLOTS", "4");
+    model.set_decode_graph_policy_for_test(true, 4);
     model.clear_kv_cache();
     let pipelined4 = run_pipelined_qwen(&mut model, &device, &prompt, 12, None)?;
     assert_eq!(
@@ -325,16 +299,15 @@ fn qwen3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn std
         "qwen3 4-slot pipelined graph mismatch"
     );
 
-    // Stress capture/drop lifetime: toggling the gate off drops the graph;
+    // Stress capture/drop lifetime: toggling the policy off drops the graph;
     // toggling it back on re-captures and reproduces the same tokens.
-    let _slots2 = EnvGuard::set("CANDLE_VULKAN_GRAPH_SLOTS", "2");
+    model.set_decode_graph_policy_for_test(true, 2);
     for _ in 0..2 {
-        let _cycle_off = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
+        model.set_decode_graph_policy_for_test(false, 2);
         model.clear_kv_cache();
         let off = run_greedy_qwen(&mut model, &device, &prompt_ids(3), 3, None)?;
         assert!(!model.decode_graph_captured());
-        drop(_cycle_off);
-        let _cycle_on = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
+        model.set_decode_graph_policy_for_test(true, 2);
         model.clear_kv_cache();
         let on = run_greedy_qwen(&mut model, &device, &prompt_ids(3), 3, None)?;
         assert_eq!(on, off, "capture/drop cycle mismatch");
@@ -360,8 +333,7 @@ fn gemma3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn st
     let cases: Vec<(Vec<u32>, usize)> =
         vec![(prompt_ids(1), 5), (prompt_ids(9), 6), (prompt_ids(40), 4)];
 
-    let _off = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
-    let _slots = EnvGuard::set("CANDLE_VULKAN_GRAPH_SLOTS", "2");
+    model.set_decode_graph_policy_for_test(false, 2);
     let mut references = Vec::new();
     for (prompt, max_tokens) in &cases {
         model.clear_kv_cache();
@@ -369,9 +341,8 @@ fn gemma3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn st
         assert!(!model.decode_graph_captured());
         references.push(generated);
     }
-    drop(_off);
 
-    let _on = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
+    model.set_decode_graph_policy_for_test(expect_capture, 2);
     for ((prompt, max_tokens), reference) in cases.iter().zip(references.iter()) {
         model.clear_kv_cache();
         let generated = run_greedy_gemma(&mut model, &device, prompt, *max_tokens, None)?;
@@ -397,22 +368,20 @@ fn gemma3_graph_decode_matches_non_graph() -> std::result::Result<(), Box<dyn st
     let prompt = prompt_ids(5);
     model.clear_kv_cache();
     let reference_on = run_greedy_gemma(&mut model, &device, &prompt, 8, None)?;
-    let _off2 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
+    model.set_decode_graph_policy_for_test(false, 2);
     model.clear_kv_cache();
     let reference_off = run_greedy_gemma(&mut model, &device, &prompt, 8, None)?;
     assert_eq!(reference_on, reference_off);
-    drop(_off2);
-    let _on2 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
+    model.set_decode_graph_policy_for_test(expect_capture, 2);
     model.clear_kv_cache();
     let pipelined = run_pipelined_gemma(&mut model, &device, &prompt, 8, None)?;
     assert_eq!(pipelined, reference_on, "gemma3 pipelined graph mismatch");
 
     let eos = reference_on.get(1).copied();
-    let _off3 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "0");
+    model.set_decode_graph_policy_for_test(false, 2);
     model.clear_kv_cache();
     let eos_ref = run_greedy_gemma(&mut model, &device, &prompt, 8, eos)?;
-    drop(_off3);
-    let _on3 = EnvGuard::set("CANDLE_VULKAN_GRAPH", "1");
+    model.set_decode_graph_policy_for_test(expect_capture, 2);
     model.clear_kv_cache();
     let eos_graph = run_pipelined_gemma(&mut model, &device, &prompt, 8, eos)?;
     assert_eq!(eos_graph, eos_ref, "gemma3 EOS graph mismatch");

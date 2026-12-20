@@ -3,10 +3,10 @@
 //!
 //! The graph itself lives in `candle-core`'s Vulkan backend
 //! (`candle::vulkan_backend::DecodeGraph`); this module holds the
-//! model-specific capture signature/cache and the host-side env gating
-//! (`CANDLE_VULKAN_GRAPH`, default off; `CANDLE_VULKAN_GRAPH_SLOTS`, 2-4).
-//! Only the `vulkan` feature builds the real state; other builds get an
-//! empty placeholder so the model structs keep their derives.
+//! model-specific capture signature/cache and the cached automatic
+//! eligibility policy. Only the `vulkan` feature builds the real state;
+//! other builds get an empty placeholder so the model structs keep their
+//! derives.
 
 #[cfg(feature = "vulkan")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
-use candle::vulkan_backend::{DecodeGraph, GraphParams};
+use candle::vulkan_backend::{DecodeGraph, GraphParams, VulkanDevice};
 use candle::DType;
 #[cfg(feature = "vulkan")]
 use candle::{Result, Tensor};
@@ -25,39 +25,64 @@ use candle::{Result, Tensor};
 /// activation working sets plus the single shared attention scratch buffer.
 pub(crate) const DECODE_GRAPH_SLOT_REGION_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Feature gate: `CANDLE_VULKAN_GRAPH=1` (or true/on/yes) enables capture;
-/// unset/0/false/off keeps the existing non-graph path untouched.
-pub(crate) fn graph_enabled() -> bool {
-    match std::env::var("CANDLE_VULKAN_GRAPH") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "off" | "no"
-        ),
-        Err(_) => false,
-    }
-}
+/// Default number of in-flight graph slots: two slots cover the
+/// one-token-behind pipelined greedy loop and satisfy the graph runtime's
+/// `2..=4` validation.
+pub(crate) const DECODE_GRAPH_SLOTS: usize = 2;
 
-/// Number of in-flight graph slots (2-4). Defaults to 2, enough for the
-/// one-token-behind pipelined greedy loop.
-pub(crate) fn graph_slots() -> usize {
-    std::env::var("CANDLE_VULKAN_GRAPH_SLOTS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .map(|value| value.clamp(2, 4))
-        .unwrap_or(2)
-}
-
-/// Whether captured decode graphs are enabled for Gemma3 on `device`.
-///
-/// On AMD Vulkan (RADV), capturing the Gemma3-4B decode graph leaves the
-/// driver in a state where a later normal prefill intermittently aborts
-/// with `ERROR_DEVICE_LOST` (RADV hard recovery, observed on Mesa 26.3.2 /
-/// RAPHAEL_MENDOCINO after captured decode replays). Gemma3 therefore keeps
-/// the existing non-graph decode path on AMD Vulkan until that driver issue
-/// is resolved; NVIDIA devices capture and replay the graph.
+/// Model family used for model-specific graph eligibility rules.
 #[cfg(feature = "vulkan")]
-pub(crate) fn gemma3_graph_supported(device: &candle::vulkan_backend::VulkanDevice) -> bool {
-    device.adapter_vendor_id() != 0x1002
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeGraphModel {
+    Qwen3,
+    Gemma3,
+}
+
+/// Cached decode-graph eligibility and slot configuration for one
+/// model/device. Computed once and stored in `DecodeGraphCache`.
+#[cfg(feature = "vulkan")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeGraphPolicy {
+    pub(crate) enabled: bool,
+    pub(crate) slots: usize,
+}
+
+#[cfg(feature = "vulkan")]
+impl DecodeGraphPolicy {
+    pub(crate) fn from_capabilities(
+        model: DecodeGraphModel,
+        graph_capable: bool,
+        vendor_id: u32,
+    ) -> Self {
+        // On AMD Vulkan (RADV), capturing the Gemma3-4B decode graph leaves
+        // the driver in a state where a later normal prefill intermittently
+        // aborts with `ERROR_DEVICE_LOST` (RADV hard recovery, observed on
+        // Mesa 26.3.2 / RAPHAEL_MENDOCINO after captured decode replays).
+        // Gemma3 therefore keeps the non-graph decode path on AMD Vulkan;
+        // NVIDIA devices capture and replay the graph. Qwen3 remains eligible
+        // on both vendors when the device supports graph execution.
+        let amd_gemma3 = matches!(model, DecodeGraphModel::Gemma3) && vendor_id == 0x1002;
+        let enabled = graph_capable && !amd_gemma3;
+        Self {
+            enabled,
+            slots: if enabled { DECODE_GRAPH_SLOTS } else { 0 },
+        }
+    }
+
+    pub(crate) fn auto(device: &VulkanDevice, model: DecodeGraphModel) -> Self {
+        Self::from_capabilities(
+            model,
+            device.supports_captured_decode_graphs(),
+            device.adapter_vendor_id(),
+        )
+    }
+
+    pub(crate) fn forced(enabled: bool, slots: usize) -> Self {
+        Self {
+            enabled,
+            slots: if enabled { slots.clamp(2, 4) } else { 0 },
+        }
+    }
 }
 
 /// Bit 0 of `GraphParams::flags`: use `token_id` from the host-written
@@ -86,6 +111,7 @@ pub(crate) struct DecodeGraphSignature {
 pub(crate) struct DecodeGraphCache {
     pub(crate) graph: Option<Arc<DecodeGraphState>>,
     pub(crate) failed: Option<DecodeGraphSignature>,
+    pub(crate) policy: Option<DecodeGraphPolicy>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -103,6 +129,23 @@ impl DecodeGraphCache {
     pub(crate) fn clear(&mut self) {
         self.graph = None;
         self.failed = None;
+    }
+
+    pub(crate) fn policy(
+        &mut self,
+        device: &VulkanDevice,
+        model: DecodeGraphModel,
+    ) -> DecodeGraphPolicy {
+        if let Some(policy) = self.policy {
+            return policy;
+        }
+        let policy = DecodeGraphPolicy::auto(device, model);
+        self.policy = Some(policy);
+        policy
+    }
+
+    pub(crate) fn set_policy_for_test(&mut self, enabled: bool, slots: usize) {
+        self.policy = Some(DecodeGraphPolicy::forced(enabled, slots));
     }
 }
 
@@ -183,4 +226,57 @@ fn candle_vulkan_scratch_len(num_heads: usize, head_dim: usize, max_len: usize) 
 fn candle_vulkan_scratch_len(num_heads: usize, head_dim: usize, max_len: usize) -> usize {
     let max_chunks = max_len.div_ceil(128);
     num_heads * max_chunks * (2 + head_dim)
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod tests {
+    use super::{DecodeGraphModel, DecodeGraphPolicy, DECODE_GRAPH_SLOTS};
+
+    #[test]
+    fn decode_graph_policy_auto_rules() {
+        let nvidia = 0x10de;
+        let amd = 0x1002;
+
+        let qwen_nvidia =
+            DecodeGraphPolicy::from_capabilities(DecodeGraphModel::Qwen3, true, nvidia);
+        assert!(qwen_nvidia.enabled);
+        assert_eq!(qwen_nvidia.slots, DECODE_GRAPH_SLOTS);
+
+        let qwen_amd = DecodeGraphPolicy::from_capabilities(DecodeGraphModel::Qwen3, true, amd);
+        assert!(qwen_amd.enabled);
+        assert_eq!(qwen_amd.slots, DECODE_GRAPH_SLOTS);
+
+        let gemma_nvidia =
+            DecodeGraphPolicy::from_capabilities(DecodeGraphModel::Gemma3, true, nvidia);
+        assert!(gemma_nvidia.enabled);
+        assert_eq!(gemma_nvidia.slots, DECODE_GRAPH_SLOTS);
+
+        let gemma_amd = DecodeGraphPolicy::from_capabilities(DecodeGraphModel::Gemma3, true, amd);
+        assert!(!gemma_amd.enabled);
+        assert_eq!(gemma_amd.slots, 0);
+
+        let unsupported =
+            DecodeGraphPolicy::from_capabilities(DecodeGraphModel::Qwen3, false, nvidia);
+        assert!(!unsupported.enabled);
+        assert_eq!(unsupported.slots, 0);
+    }
+
+    #[test]
+    fn forced_policy_clamps_slots() {
+        assert_eq!(
+            DecodeGraphPolicy::forced(true, 1),
+            DecodeGraphPolicy {
+                enabled: true,
+                slots: 2
+            }
+        );
+        assert_eq!(
+            DecodeGraphPolicy::forced(true, 9),
+            DecodeGraphPolicy {
+                enabled: true,
+                slots: 4
+            }
+        );
+        assert!(!DecodeGraphPolicy::forced(false, 4).enabled);
+    }
 }

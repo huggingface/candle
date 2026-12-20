@@ -120,6 +120,7 @@ struct DeviceInner {
     coopmat_affine_f16: std::sync::OnceLock<bool>,
     coopmat_affine_bf16: std::sync::OnceLock<bool>,
     gpu_id: usize,
+    supports_captured_decode_graphs: bool,
     /// Pending captured-graph token outputs keyed by output buffer address.
     graph_outputs: Mutex<std::collections::HashMap<usize, PendingGraphOutput, FxBuildHasher>>,
     /// Dropped last: destroys the `ash::Device` and `ash::Instance`.
@@ -301,6 +302,8 @@ impl VulkanDevice {
                 .map_err(|e| Error::Vulkan(e.to_string().into()))?,
         );
         let caps = context.capabilities;
+        let supports_captured_decode_graphs =
+            context.properties.device_type != vk::PhysicalDeviceType::CPU;
         let mut fence_state = Vec::with_capacity(FENCE_RING_SIZE);
         for _ in 0..FENCE_RING_SIZE {
             fence_state.push(FenceState {
@@ -363,6 +366,7 @@ impl VulkanDevice {
                 coopmat_affine_f16: std::sync::OnceLock::new(),
                 coopmat_affine_bf16: std::sync::OnceLock::new(),
                 gpu_id,
+                supports_captured_decode_graphs,
                 graph_outputs: Mutex::new(std::collections::HashMap::with_hasher(FxBuildHasher)),
             }),
         })
@@ -1323,6 +1327,14 @@ impl VulkanDevice {
     /// `0x1002` AMD, `0x8086` Intel).
     pub fn adapter_vendor_id(&self) -> u32 {
         self.inner.context.properties.vendor_id
+    }
+
+    /// Whether this device is eligible for captured decode graphs. CPU
+    /// software Vulkan adapters such as llvmpipe are excluded; graph replay
+    /// supports both classic descriptor pools and optional descriptor
+    /// buffers, and per-slot fences or timeline semaphores.
+    pub fn supports_captured_decode_graphs(&self) -> bool {
+        self.inner.supports_captured_decode_graphs
     }
 
     /// `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (clamped to
