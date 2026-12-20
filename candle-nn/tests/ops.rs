@@ -187,6 +187,21 @@ fn layer_norml(device: &Device) -> Result<()> {
     Ok(())
 }
 
+// A row whose mean is much larger than its spread used to give a negative variance
+// in the fused cpu kernel, hence NaNs.
+#[test]
+fn layer_norm_large_mean() -> Result<()> {
+    let dev = &Device::Cpu;
+    let xs = (Tensor::arange(0f32, 40., dev)?.reshape((2, 20))? + 1e5)?;
+    let alpha = Tensor::ones(20, candle::DType::F32, dev)?;
+    let beta = Tensor::zeros(20, candle::DType::F32, dev)?;
+    let t = candle_nn::ops::layer_norm(&xs, &alpha, &beta, 1e-5)?;
+    let t2 = candle_nn::ops::layer_norm_slow(&xs, &alpha, &beta, 1e-5)?;
+    let diff = (t - t2)?.abs()?.sum_all()?.to_vec0::<f32>()?;
+    assert!(diff < 1e-5);
+    Ok(())
+}
+
 #[test]
 fn softmax_numerical_stability() -> Result<()> {
     let dev = &Device::Cpu;
