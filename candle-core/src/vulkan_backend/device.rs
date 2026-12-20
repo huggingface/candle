@@ -765,7 +765,9 @@ impl VulkanDevice {
             state.submit_time = Instant::now();
             state.generation
         };
-        let queue = *self
+        // VkQueue external synchronization requires all submissions to be
+        // serialized; keep the queue lock held through vkQueueSubmit.
+        let queue = self
             .inner
             .context
             .queue
@@ -778,7 +780,8 @@ impl VulkanDevice {
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         #[cfg(feature = "vulkan-debug")]
         let t_submit = Instant::now();
-        if let Err(e) = recorder.submit(queue, fence) {
+        if let Err(e) = recorder.submit(*queue, fence) {
+            drop(queue);
             if let Ok(mut states) = self.inner.fence_state.lock() {
                 if let Some(state) = states.get_mut(slot) {
                     state.in_use = false;
@@ -786,6 +789,7 @@ impl VulkanDevice {
             }
             return Err(Error::Vulkan(e.to_string().into()));
         }
+        drop(queue);
         #[cfg(feature = "vulkan-debug")]
         let batch_profile = {
             let batches_total = self
