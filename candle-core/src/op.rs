@@ -1007,13 +1007,25 @@ impl UnaryOpT for GeluErf {
     fn f16(v: f16) -> f16 {
         f16::from_f64(Self::f64(v.to_f64()))
     }
+    // 1 + erf(x) cancels in the negative tail: the sum reaches exactly 0 while the
+    // result is still representable, so gelu_erf returned 0 below x = -5.54 in f32
+    // and below x = -8.37 in f64. erfc(-x) has no subtraction but costs more, so it
+    // is only taken there. The CUDA kernel already avoids this through normcdf.
     #[inline(always)]
     fn f32(v: f32) -> f32 {
-        (crate::cpu::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+        if v < -5.5 {
+            0.5 * v * crate::cpu::erf::erfc_f32(-v * std::f32::consts::FRAC_1_SQRT_2)
+        } else {
+            (crate::cpu::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+        }
     }
     #[inline(always)]
     fn f64(v: f64) -> f64 {
-        (crate::cpu::erf::erf_f64(v * std::f64::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+        if v < -7.0 {
+            0.5 * v * crate::cpu::erf::erfc_f64(-v * std::f64::consts::FRAC_1_SQRT_2)
+        } else {
+            (crate::cpu::erf::erf_f64(v * std::f64::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+        }
     }
     #[inline(always)]
     fn u8(_: u8) -> u8 {
