@@ -1,0 +1,39 @@
+#![allow(clippy::too_many_arguments)]
+
+pub mod err;
+pub mod kernel;
+pub mod kernel_ash;
+pub mod kernels;
+pub mod push_constants;
+pub mod runtime;
+pub mod source;
+
+pub use err::VulkanKernelError;
+#[cfg(feature = "vulkan-debug")]
+pub use kernel::trace_counts;
+pub use kernel::KernelName;
+pub use kernel_ash::AshKernels;
+pub use kernels::{
+    call_add_rms_norm_slang, call_affine_coopmat_slang, call_affine_slang,
+    call_affine_wg_coopmat_slang, call_argsort_slang, call_binary_slang, call_cmp_slang,
+    call_const_fill_bytes, call_const_set_bf16, call_const_set_f16, call_const_set_f32,
+    call_const_set_f64, call_const_set_f8e4m3, call_const_set_i64, call_const_set_u32,
+    call_const_set_u8, call_conv_slang, call_copy2d_slang, call_gather_idx_slang,
+    call_gemm_coopmat_f32_out, call_gemm_slang, call_gemm_wg_coopmat, call_index_add_slang,
+    call_layer_norm_slang, call_pool2d_slang, call_post_rms_norm_add_slang, call_quantize_lhs_i8,
+    call_reduce_slang, call_rms_norm_slang, call_rope_slang, call_rotary_emb_int_slang,
+    call_scatter_slang, call_sigmoid_slang, call_softmax_slang, call_test_printf,
+    call_to_dtype_slang, call_unary_slang, call_upsample_slang, call_where_slang, call_zero_fill,
+};
+pub use push_constants::{
+    AffineParams, AffineParamsF64, ArgsortParams, BinaryParams, CmpParams, ConstFillBytesParams,
+    ConstSetF64Params, ConstSetI64Params, ConstSetParams, ConstSetU32Params, ConvParams,
+    Copy2dParams, GatherIdxParams, GemmParams, IndexAddParams, NormParams, Pool2dParams,
+    ReduceParams, RopeParams, RotaryEmbIntParams, ScatterParams, SigmoidParams, SoftmaxParams,
+    ToDtypeParams, UnaryParams, UnaryParamsF64, UpsampleParams, WhereParams, ZeroFillParams,
+};
+pub use runtime::{
+    buffer_usage, BufferView, CommandPoolRing, CommandRecorder, DescriptorPoolRing, FenceRing,
+    GpuAllocator, GpuBuffer, VulkanContext, VulkanContextOptions,
+};
+pub use source::Source;
