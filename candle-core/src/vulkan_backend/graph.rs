@@ -158,7 +158,7 @@ impl DecodeGraphTokenBuffer {
         let (storage, _) = tensor.storage_and_layout();
         match &*storage {
             Storage::Vulkan(vulkan) => match vulkan.buffer() {
-                CoreStorageBuffer::U32(view) => Arc::ptr_eq(&self.buffer, &view.buffer()),
+                CoreStorageBuffer::U32(view) => Arc::ptr_eq(&self.buffer, view.buffer()),
                 _ => false,
             },
             _ => false,
@@ -296,7 +296,6 @@ impl DecodeGraph {
             .map_err(|e| Error::Vulkan(e.to_string().into()))?;
         let slot = replay.slot();
         let generation = replay.generation();
-        drop(replay);
         if slot != expected {
             return Err(Error::Vulkan(
                 format!("decode graph slot mismatch: expected {expected}, submitted {slot}").into(),

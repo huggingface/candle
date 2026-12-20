@@ -116,11 +116,11 @@ pub fn capture_alloc_bytes(
     )
 }
 
+pub type GraphEncode = Box<dyn FnOnce(&mut CommandRecorder<'_>) -> Result<(), String> + Send>;
+
 /// Runs a deferred kernel encoder immediately against the active capture
 /// recorder. Returns `None` when no graph capture is active.
-pub fn capture_execute_encoder(
-    encode: Box<dyn FnOnce(&mut CommandRecorder<'_>) -> Result<(), String> + Send>,
-) -> Option<Result<(), String>> {
+pub fn capture_execute_encoder(encode: GraphEncode) -> Option<Result<(), String>> {
     let pointer = ACTIVE_CAPTURE.with(|cell| cell.get());
     if pointer.is_null() {
         return None;

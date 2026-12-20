@@ -1345,7 +1345,7 @@ impl VulkanDevice {
             .context
             .limits
             .min_storage_buffer_offset_alignment
-            .max(1) as u64
+            .max(1)
     }
 
     /// Human-readable physical device name reported by the Vulkan driver.
