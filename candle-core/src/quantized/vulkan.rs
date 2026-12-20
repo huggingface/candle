@@ -29,16 +29,6 @@ impl std::fmt::Debug for QVulkanStorage {
     }
 }
 
-/// Whether the legacy DP4A Q8_0 decode kernel is explicitly requested.
-/// Default is off: the fused f32 Q8_0 kernel is faster on both RADV and
-/// NVIDIA (measured 2.9 us vs 79 us on R9700 and 8.3 us vs 26.8 us on
-/// Blackwell for 1024x1024 decode); keep the DP4A path opt-in for tests.
-pub(crate) fn q8_0_dp4a_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("CANDLE_VULKAN_DP4A_Q8_0").is_some());
-    *ENABLED
-}
-
 /// Maps a quantized dtype to the dequantize kernel (source + name).
 fn dequantize_kernel(dtype: GgmlDType) -> (Source, KernelName) {
     match dtype {
@@ -399,14 +389,6 @@ impl QVulkanStorage {
             }
             _ => None,
         };
-        // Legacy DP4A Q8_0 decode path is opt-in (off by default): the exact
-        // fused f32 Q8_0 kernel is substantially faster on both RADV and
-        // NVIDIA for single-row decode.
-        let dp4a_q8_0 = q8_0_dp4a_enabled()
-            && self.dtype == GgmlDType::Q8_0
-            && m_total == 1
-            && k.is_multiple_of(32)
-            && self.device.supports_dp4a();
         let quant_coopmat = match self.dtype {
             GgmlDType::Q4_0 | GgmlDType::Q8_0 => k.is_multiple_of(32),
             // Q4_1's min term and Q5_0's high-bit decode lose to the
@@ -442,8 +424,6 @@ impl QVulkanStorage {
                 _ => unreachable!("quant coopmat dtype checked above"),
             };
             self.fused_quant_coopmat_gemm(&lhs_f16, lhs_f16_offset, m_total, n, k, source, name)?
-        } else if dp4a_q8_0 {
-            self.fused_q8_0_gemm_dp4a(&lhs, lhs_offset, n, k)?
         } else {
             match fused {
                 Some((source, name)) => {
@@ -579,62 +559,6 @@ impl QVulkanStorage {
             .map_err(|e| e.to_string())
         })?;
         Ok(out.truncated(m * n))
-    }
-
-    /// DP4A Q8_0 decode GEMM: quantizes the single-row f32 lhs to i8
-    /// (`quantize_lhs_i8`), then computes `out[n] = lhsq[k] . dequant(Q8_0
-    /// W[n, k])` with the integer-dot kernel. The lhs i8 rounding is the
-    /// only extra error source vs the exact f32 fused kernel.
-    fn fused_q8_0_gemm_dp4a(
-        &self,
-        lhs: &VulkanStorage,
-        lhs_offset: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<VulkanStorage> {
-        let lhs_buf = match lhs.buffer() {
-            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => {
-                b.clone().slice(lhs_offset as u64..(lhs_offset + k) as u64)
-            }
-            _ => crate::bail!("dp4a q8_0 gemm: lhs must be f32"),
-        };
-        let lhsq = VulkanStorage::new(&self.device, k, DType::U8)?;
-        let lhsq_buf = match lhsq.buffer() {
-            crate::vulkan_backend::VulkanStorageBuffer::U8(b) => b.clone(),
-            _ => crate::bail!("dp4a q8_0 gemm: lhsq was created as U8"),
-        };
-        let scale = VulkanStorage::new(&self.device, 1, DType::F32)?;
-        let scale_buf = match scale.buffer() {
-            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
-            _ => crate::bail!("dp4a q8_0 gemm: scale was created as F32"),
-        };
-        let out = VulkanStorage::new(&self.device, n, DType::F32)?;
-        let dst = match out.buffer() {
-            crate::vulkan_backend::VulkanStorageBuffer::F32(b) => b.clone(),
-            _ => crate::bail!("dp4a q8_0 gemm: out was created as F32"),
-        };
-        let src = self.src_bytes();
-        let qparams = candle_vulkan_kernels::UnaryParams {
-            count: k as u64,
-            extra: 0.0,
-        };
-        let gparams = candle_vulkan_kernels::push_constants::FusedQuantGemmParams {
-            m: 1,
-            n: n as u64,
-            k: k as u64,
-        };
-        let kernels = self.device.kernels();
-        self.device.execute(move |cbb| {
-            candle_vulkan_kernels::call_quantize_lhs_i8(
-                cbb, &kernels, &lhs_buf, &lhsq_buf, &scale_buf, &qparams,
-            )
-            .map_err(|e| e.to_string())?;
-            candle_vulkan_kernels::call_fused_q8_0_gemm_dp4a(
-                cbb, &kernels, &lhsq_buf, &src, &scale_buf, &dst, &gparams, n,
-            )
-            .map_err(|e| e.to_string())
-        })?;
-        Ok(out)
     }
 
     /// Fused routed-MoE quantized GEMM:
