@@ -395,18 +395,63 @@ pub fn causal_decode_f32_interleaved(
     kv_len: usize,
     scale: f32,
 ) -> Result<Tensor> {
+    if h_kv == 0 || h_q == 0 || !h_q.is_multiple_of(h_kv) {
+        candle::bail!(
+            "causal_decode_f32_interleaved: invalid head counts h_q={h_q}, h_kv={h_kv} \
+             (both must be > 0 and h_q must be a multiple of h_kv)"
+        );
+    }
+    let expected_q = h_q.checked_mul(d).ok_or_else(|| {
+        candle::Error::Msg(format!(
+            "causal_decode_f32_interleaved: dimension overflow in h_q * d ({h_q} * {d})"
+        ))
+    })?;
+    let kv_head_stride = d.checked_mul(2).ok_or_else(|| {
+        candle::Error::Msg(format!(
+            "causal_decode_f32_interleaved: dimension overflow in 2 * d (2 * {d})"
+        ))
+    })?;
+    let kv_seq_stride = h_kv.checked_mul(kv_head_stride).ok_or_else(|| {
+        candle::Error::Msg(format!(
+            "causal_decode_f32_interleaved: dimension overflow in h_kv * 2 * d ({h_kv} * {kv_head_stride})"
+        ))
+    })?;
+    let expected_kv = kv_len.checked_mul(kv_seq_stride).ok_or_else(|| {
+        candle::Error::Msg(format!(
+            "causal_decode_f32_interleaved: dimension overflow in kv_len * h_kv * 2 * d ({kv_len} * {kv_seq_stride})"
+        ))
+    })?;
+    if q_data.len() < expected_q {
+        candle::bail!(
+            "causal_decode_f32_interleaved: q_data length {} is smaller than expected h_q * d = {expected_q}",
+            q_data.len()
+        );
+    }
+    if kv_data.len() < expected_kv {
+        candle::bail!(
+            "causal_decode_f32_interleaved: kv_data length {} is smaller than expected kv_len * h_kv * 2 * d = {expected_kv}",
+            kv_data.len()
+        );
+    }
+    if d == 0 {
+        return Tensor::from_vec(Vec::<f32>::new(), (h_q, 1usize, 0), &Device::Cpu);
+    }
+
     let rk = h_q / h_kv;
     if rk == 2 {
         return causal_decode_f32_interleaved_gqa2(q_data, kv_data, h_kv, d, kv_len, scale);
     }
-    let kv_head_stride = 2 * d;
-    let kv_seq_stride = h_kv * kv_head_stride;
 
-    let mut out = vec![0f32; h_q * d];
+    let mut out = vec![0f32; expected_q];
 
     let pool = candle::utils::barrier_pool();
     let n_total = pool.n_workers() + 1;
-    let mut scratch = vec![0f32; n_total * d];
+    let scratch_len = n_total.checked_mul(d).ok_or_else(|| {
+        candle::Error::Msg(format!(
+            "causal_decode_f32_interleaved: scratch buffer overflow ({n_total} * {d})"
+        ))
+    })?;
+    let mut scratch = vec![0f32; scratch_len];
     let scratch_ptr = scratch.as_mut_ptr() as usize;
     let out_ptr = out.as_mut_ptr() as usize;
     let q_ptr = q_data.as_ptr() as usize;
@@ -419,8 +464,8 @@ pub fn causal_decode_f32_interleaved(
             return;
         }
         let acc = std::slice::from_raw_parts_mut((scratch_ptr as *mut f32).add(tid * d), d);
-        let q_data = std::slice::from_raw_parts(q_ptr as *const f32, h_q * d);
-        let kv_data = std::slice::from_raw_parts(kv_ptr as *const f32, kv_len * kv_seq_stride);
+        let q_data = std::slice::from_raw_parts(q_ptr as *const f32, expected_q);
+        let kv_data = std::slice::from_raw_parts(kv_ptr as *const f32, expected_kv);
 
         for h_i in start_h..end_h {
             let out_chunk = std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(h_i * d), d);
@@ -478,7 +523,12 @@ fn causal_decode_f32_interleaved_gqa2(
 
     let pool = candle::utils::barrier_pool();
     let n_total = pool.n_workers() + 1;
-    let mut scratch = vec![0f32; n_total * 2 * d];
+    let scratch_len = n_total.checked_mul(kv_head_stride).ok_or_else(|| {
+        candle::Error::Msg(format!(
+            "causal_decode_f32_interleaved_gqa2: scratch buffer overflow ({n_total} * {kv_head_stride})"
+        ))
+    })?;
+    let mut scratch = vec![0f32; scratch_len];
     let scratch_ptr = scratch.as_mut_ptr() as usize;
     let out_ptr = out.as_mut_ptr() as usize;
     let q_ptr = q_data.as_ptr() as usize;

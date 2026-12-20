@@ -277,3 +277,68 @@ fn interleaved_kv_decode() -> Result<()> {
     let out = out.unsqueeze(0)?;
     assert_close(&out, &expected, 1e-5, "interleaved_kv_decode")
 }
+
+#[test]
+fn interleaved_kv_decode_rejects_short_slices() {
+    use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
+
+    // Exact repro from issue #4301: kv_len * h_kv * 2 * d = 2, but kv has len 1.
+    let q = [0.0f32; 1];
+    let kv = [0.0f32; 1];
+    assert!(causal_decode_f32_interleaved(&q, &kv, 1, 1, 1, 1, 1.0).is_err());
+
+    // Short q_data (non-gqa2 path): h_q * d = 2, but q has len 1.
+    let kv_ok = [0.0f32; 4];
+    assert!(causal_decode_f32_interleaved(&q, &kv_ok, 1, 1, 2, 1, 1.0).is_err());
+
+    // Short q_data on gqa2 path (h_q = 2, h_kv = 1): expects q len >= 2.
+    let kv_gqa2 = [0.0f32; 2];
+    assert!(causal_decode_f32_interleaved(&q, &kv_gqa2, 2, 1, 1, 1, 1.0).is_err());
+
+    // Short kv_data on gqa2 path (h_q = 2, h_kv = 1): expects kv len >= 2.
+    let q_gqa2 = [0.0f32; 2];
+    assert!(causal_decode_f32_interleaved(&q_gqa2, &kv, 2, 1, 1, 1, 1.0).is_err());
+}
+
+#[test]
+fn interleaved_kv_decode_rejects_invalid_heads() {
+    use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
+
+    let q = [0.0f32; 4];
+    let kv = [0.0f32; 8];
+
+    // h_kv == 0
+    assert!(causal_decode_f32_interleaved(&q, &kv, 1, 0, 1, 1, 1.0).is_err());
+    // h_q == 0
+    assert!(causal_decode_f32_interleaved(&[], &kv, 0, 1, 1, 1, 1.0).is_err());
+    // h_q % h_kv != 0
+    assert!(causal_decode_f32_interleaved(&q, &kv, 3, 2, 1, 1, 1.0).is_err());
+    // h_q < h_kv
+    assert!(causal_decode_f32_interleaved(&q, &kv, 1, 2, 1, 1, 1.0).is_err());
+}
+
+#[test]
+fn interleaved_kv_decode_rejects_overflow_dims() {
+    use candle_nn::attention::cpu_flash::causal::causal_decode_f32_interleaved;
+
+    let q = [0.0f32; 1];
+    let kv = [0.0f32; 2];
+
+    // Overflow in h_q * d
+    assert!(causal_decode_f32_interleaved(&q, &kv, usize::MAX, usize::MAX, 2, 1, 1.0).is_err());
+    // Overflow in 2 * d
+    assert!(causal_decode_f32_interleaved(&q, &kv, 1, 1, usize::MAX, 1, 1.0).is_err());
+    // Overflow in h_kv * (2 * d)
+    assert!(causal_decode_f32_interleaved(
+        &q,
+        &kv,
+        usize::MAX / 2 + 1,
+        usize::MAX / 2 + 1,
+        1,
+        1,
+        1.0
+    )
+    .is_err());
+    // Overflow in kv_len * kv_seq_stride
+    assert!(causal_decode_f32_interleaved(&q, &kv, 1, 1, 1, usize::MAX, 1.0).is_err());
+}
