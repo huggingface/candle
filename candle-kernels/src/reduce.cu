@@ -62,6 +62,13 @@ __device__ __forceinline__ uint8_t reduce_init_highest<uint8_t>() {
 // but also expect a f32 output so that this can be used for normalization e.g.
 // in softmax.
 
+// Accumulator type for fast_sum: f16 sums in f32, like fast_sum_small_f16 and
+// fast_sum_bf16_vec, so that partial sums neither overflow to +/-inf (and then
+// turn into NaN when they meet) nor stop growing once an addend falls below
+// half an ulp of the running total.
+template <typename T> struct fast_sum_acc { typedef T type; };
+template <> struct fast_sum_acc<__half> { typedef float type; };
+
 // Fast reduce sum kernel, this assumes that the dimensions to loop over are at
 // the end, each block is responsible for populating one value in the output
 // array. There are at most 1024 threads per block.
@@ -69,10 +76,11 @@ template <typename T>
 __device__ void
 fast_sum(const size_t src_numel, const size_t el_to_sum_per_block,
          const size_t num_dims, const size_t *info, const T *src, T *dst) {
+  typedef typename fast_sum_acc<T>::type Acc;
   const size_t *dims = info;
   const size_t *strides = info + num_dims;
 
-  __shared__ T shr[BLOCK_SIZE];
+  __shared__ Acc shr[BLOCK_SIZE];
   size_t tid = threadIdx.x;
   size_t dst_id = blockIdx.x;
 
@@ -86,7 +94,7 @@ fast_sum(const size_t src_numel, const size_t el_to_sum_per_block,
   while (idx < stop_idx) {
     // TODO: Fast version for the contiguous case.
     size_t strided_i = get_strided_index(idx, num_dims, dims, strides);
-    shr[tid] += src[strided_i];
+    shr[tid] += static_cast<Acc>(src[strided_i]);
     idx += blockDim.x;
   }
 
@@ -100,7 +108,7 @@ fast_sum(const size_t src_numel, const size_t el_to_sum_per_block,
   }
 
   if (tid == 0)
-    dst[dst_id] = shr[0];
+    dst[dst_id] = static_cast<T>(shr[0]);
 }
 
 // Specialized vectorized fast_sum for bf16: 8 elements per float4 load
