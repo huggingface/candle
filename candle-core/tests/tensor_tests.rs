@@ -2224,6 +2224,40 @@ fn tensor_norm() -> Result<()> {
     Ok(())
 }
 
+// Reductions of more than 32 f16 elements per output go to the fast_sum_f16
+// kernel, which has to accumulate in f32: in f16 a zero-sum tensor gives NaN
+// (+inf and -inf partial sums meet) and long sums of small values stall.
+#[cfg(feature = "cuda")]
+#[test]
+fn sum_f16_accumulates_in_f32_cuda() -> Result<()> {
+    use half::f16;
+    let device = Device::new_cuda(0)?;
+
+    // Exact sum 0: lanes below 512 add +20000 four times, the others -20000.
+    let data: Vec<f16> = (0..4096)
+        .map(|i| f16::from_f32(if i % 1024 < 512 { 20000.0 } else { -20000.0 }))
+        .collect();
+    let t = Tensor::from_vec(data, 4096, &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<f16>()?.to_f32(), 0.0);
+
+    // 2^-10 summed 2^22 times is 4096, exact in f16; f16 partial sums stop at 2.
+    let t = Tensor::full(f16::from_f32(1.0 / 1024.0), (2048, 2048), &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<f16>()?.to_f32(), 4096.0);
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(2.0); 2048]
+    );
+    assert_eq!(t.mean_all()?.to_scalar::<f16>()?.to_f32(), 1.0 / 1024.0);
+
+    // Same through a transposed (strided) view.
+    let t = Tensor::full(f16::from_f32(1.0 / 1024.0), (1 << 22, 2), &device)?.t()?;
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(4096.0); 2]
+    );
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn transfers_cuda_to_device() -> Result<()> {
