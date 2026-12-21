@@ -15,12 +15,18 @@ unsafe impl Sync for ResidencySet {}
 
 impl ResidencySet {
     pub fn new(device: &Device) -> Self {
-        let descriptor = MTLResidencySetDescriptor::new();
-        let raw = device
-            .as_ref()
-            .newResidencySetWithDescriptor_error(&descriptor)
-            .ok()
-            .inspect(|set| set.requestResidency());
+        // MTLResidencySetDescriptor only exists from macOS 15 / iOS 18, and objc2 panics when
+        // the class is missing, so check for it first and run without a set when it is missing.
+        let raw = if objc2::runtime::AnyClass::get(c"MTLResidencySetDescriptor").is_none() {
+            None
+        } else {
+            let descriptor = MTLResidencySetDescriptor::new();
+            device
+                .as_ref()
+                .newResidencySetWithDescriptor_error(&descriptor)
+                .ok()
+                .inspect(|set| set.requestResidency())
+        };
         ResidencySet { raw }
     }
 
