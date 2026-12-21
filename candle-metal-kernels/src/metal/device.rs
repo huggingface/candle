@@ -1,7 +1,11 @@
 use crate::{
     Buffer, CommandQueue, ComputePipeline, Function, Library, MTLResourceOptions, MetalKernelError,
 };
-use objc2::{rc::Retained, runtime::AnyObject, runtime::ProtocolObject};
+use objc2::{
+    rc::Retained,
+    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
+    sel,
+};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
 use std::{ffi::c_void, ptr};
@@ -148,6 +152,12 @@ impl Device {
     /// - 's': max
     /// - 'd': ultra
     pub fn architecture_name(&self) -> String {
+        // `-[MTLDevice architecture]` only exists from macOS 14 / iOS 17, and sending a selector
+        // the device does not implement raises an Objective-C exception that aborts the process.
+        // Treat a device without it (macOS 13) as unknown, like the simulator devices below.
+        if !self.as_ref().respondsToSelector(sel!(architecture)) {
+            return "unknown".to_string();
+        }
         // On tvOS/iOS simulators the emulated Metal device returns NULL from
         // -[MTLDevice architecture], which causes objc2 to panic.  Guard
         // against this by checking the raw pointer before dereferencing.
