@@ -244,14 +244,28 @@ pub fn simple_eval(
         None => bail!("no graph defined in proto"),
         Some(graph) => graph,
     };
-    simple_eval_(graph, &mut inputs)
+    // From IR 4 onward, initializers listed as graph inputs are defaults.
+    // Keep explicit feeds on their original device and validate them below.
+    let mut overrides = HashSet::new();
+    if model.ir_version >= 4 && !graph.initializer.is_empty() {
+        for input in &graph.input {
+            if inputs.contains_key(&input.name) {
+                overrides.insert(input.name.as_str());
+            }
+        }
+    }
+    simple_eval_(graph, &mut inputs, &overrides)
 }
 
 fn simple_eval_(
     graph: &onnx::GraphProto,
     values: &mut HashMap<String, Value>,
+    overrides: &HashSet<&str>,
 ) -> Result<HashMap<String, Value>> {
     for t in graph.initializer.iter() {
+        if overrides.contains(t.name.as_str()) {
+            continue;
+        }
         let tensor = get_tensor(t, t.name.as_str())?;
         values.insert(t.name.to_string(), tensor);
     }
@@ -1178,7 +1192,7 @@ fn simple_eval_(
                         node.output.len()
                     );
                 }
-                let branch_out = simple_eval_(sub_graph, values)?;
+                let branch_out = simple_eval_(sub_graph, values, &HashSet::new())?;
                 for (i, out) in node.output.iter().enumerate() {
                     values.insert(
                         out.clone(),

@@ -5725,6 +5725,94 @@ fn make_graph_helper(
     }))
 }
 
+fn model_with_default_inputs() -> ModelProto {
+    let mut model = make_graph_helper("Add", &["x", "y"], &["z"], vec![]);
+    model.ir_version = 4;
+    let graph = model.graph.as_mut().unwrap();
+    for (input, value) in graph.input.iter_mut().zip([1., 2.]) {
+        input.r#type = Some(TypeProto {
+            value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                elem_type: DataType::Float.into(),
+                shape: Some(TensorShapeProto {
+                    dim: vec![Dimension {
+                        value: Some(dimension::Value::DimValue(1)),
+                        ..Default::default()
+                    }],
+                }),
+            })),
+            ..Default::default()
+        });
+        graph.initializer.push(TensorProto {
+            name: input.name.clone(),
+            data_type: DataType::Float.into(),
+            dims: vec![1],
+            float_data: vec![value],
+            ..Default::default()
+        });
+    }
+    model
+}
+
+#[test]
+fn test_initializer_override() -> Result<()> {
+    let mut model = model_with_default_inputs();
+    let feeds = HashMap::from([("x".to_string(), Tensor::new(&[4f32], &Device::Cpu)?)]);
+    let run = |m: &ModelProto, inputs| simple_eval(m, inputs)?["z"].to_vec1::<f32>();
+    assert_eq!(run(&model, feeds.clone())?, [6.]);
+    assert_eq!(run(&model, HashMap::new())?, [3.]);
+
+    // Initializers absent from graph.input are constants.
+    model.graph.as_mut().unwrap().input.remove(0);
+    assert_eq!(run(&model, feeds.clone())?, [3.]);
+
+    // IR <= 3 requires every initializer to appear in graph.input.
+    let mut legacy = model_with_default_inputs();
+    legacy.ir_version = 3;
+    assert_eq!(run(&legacy, feeds)?, [3.]);
+    Ok(())
+}
+
+#[test]
+fn test_initializer_override_validation() -> Result<()> {
+    let model = model_with_default_inputs();
+    for (value, message) in [
+        (Tensor::new(&[1f32, 2.], &Device::Cpu)?, "unexpected dim"),
+        (Tensor::new(&[1i64], &Device::Cpu)?, "unexpected dtype"),
+    ] {
+        let error = simple_eval(&model, HashMap::from([("x".to_string(), value)])).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_initializer_override_in_if() -> Result<()> {
+    // Each branch captures x from the parent and has a local initializer y.
+    let mut branch = model_with_default_inputs().graph.unwrap();
+    let x = branch.input.remove(0);
+    let default_x = branch.initializer.remove(0);
+    branch.input.clear();
+    let attrs = ["then_branch", "else_branch"]
+        .map(|name| AttributeProto {
+            name: name.to_string(),
+            r#type: AttributeType::Graph.into(),
+            g: Some(branch.clone()),
+            ..Default::default()
+        })
+        .to_vec();
+    let mut model = make_graph_helper("If", &["cond"], &["out"], attrs);
+    model.ir_version = 4;
+    let graph = model.graph.as_mut().unwrap();
+    graph.input.push(x);
+    graph.initializer.push(default_x);
+    let feeds = HashMap::from([
+        ("cond".to_string(), Tensor::new(&[1u8], &Device::Cpu)?),
+        ("x".to_string(), Tensor::new(&[4f32], &Device::Cpu)?),
+    ]);
+    assert_eq!(simple_eval(&model, feeds)?["out"].to_vec1::<f32>()?, [6.]);
+    Ok(())
+}
+
 #[test]
 fn test_expand_dim_unchanged() -> Result<()> {
     // Create a manual graph for the Expand operation
