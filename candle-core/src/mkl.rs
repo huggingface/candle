@@ -10,6 +10,10 @@ mod ffi {
         pub fn vdExp(n: c_int, a: *const c_double, y: *mut c_double);
         pub fn vsLn(n: c_int, a: *const c_float, y: *mut c_float);
         pub fn vdLn(n: c_int, a: *const c_double, y: *mut c_double);
+        pub fn vsLog1p(n: c_int, a: *const c_float, y: *mut c_float);
+        pub fn vdLog1p(n: c_int, a: *const c_double, y: *mut c_double);
+        pub fn vsExpm1(n: c_int, a: *const c_float, y: *mut c_float);
+        pub fn vdExpm1(n: c_int, a: *const c_double, y: *mut c_double);
         pub fn vsSin(n: c_int, a: *const c_float, y: *mut c_float);
         pub fn vdSin(n: c_int, a: *const c_double, y: *mut c_double);
         pub fn vsCos(n: c_int, a: *const c_float, y: *mut c_float);
@@ -218,6 +222,46 @@ pub fn vd_ln(a: &[f64], y: &mut [f64]) {
         panic!("a and y have different lengths {a_len} <> {y_len}")
     }
     unsafe { ffi::vdLn(a_len as i32, a.as_ptr(), y.as_mut_ptr()) }
+}
+
+#[inline]
+pub fn vs_log1p(a: &[f32], y: &mut [f32]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vsLog1p(a_len as i32, a.as_ptr(), y.as_mut_ptr()) }
+}
+
+#[inline]
+pub fn vd_log1p(a: &[f64], y: &mut [f64]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vdLog1p(a_len as i32, a.as_ptr(), y.as_mut_ptr()) }
+}
+
+#[inline]
+pub fn vs_expm1(a: &[f32], y: &mut [f32]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vsExpm1(a_len as i32, a.as_ptr(), y.as_mut_ptr()) }
+}
+
+#[inline]
+pub fn vd_expm1(a: &[f64], y: &mut [f64]) {
+    let a_len = a.len();
+    let y_len = y.len();
+    if a_len != y_len {
+        panic!("a and y have different lengths {a_len} <> {y_len}")
+    }
+    unsafe { ffi::vdExpm1(a_len as i32, a.as_ptr(), y.as_mut_ptr()) }
 }
 
 #[inline]

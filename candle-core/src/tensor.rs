@@ -634,6 +634,8 @@ impl Tensor {
     unary_op!(neg, Neg);
     unary_op!(exp, Exp);
     unary_op!(log, Log);
+    unary_op!(log1p, Log1p);
+    unary_op!(expm1, Expm1);
     unary_op!(sin, Sin);
     unary_op!(cos, Cos);
     unary_op!(tanh, Tanh);

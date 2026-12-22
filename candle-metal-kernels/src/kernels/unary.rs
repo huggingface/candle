@@ -8,8 +8,8 @@ use crate::{get_block_dims, get_tile_size, linear_split};
 use objc2_metal::MTLSize;
 
 ops!(
-    cos, sin, exp, sqr, sqrt, neg, log, gelu, abs, ceil, floor, relu, round, erf, gelu_erf, tanh,
-    recip, silu, sign, sigmoid, const_set
+    cos, sin, exp, sqr, sqrt, neg, log, log1p, expm1, gelu, abs, ceil, floor, relu, round, erf,
+    gelu_erf, tanh, recip, silu, sign, sigmoid, const_set
 );
 
 #[allow(clippy::too_many_arguments)]
