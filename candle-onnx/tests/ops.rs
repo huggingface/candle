@@ -571,6 +571,15 @@ fn test_reshape_allowzero_rejects_zero_with_minus_one() -> Result<()> {
 
 // "LogSoftmax"
 #[test]
+fn test_logsoftmax_empty_batch() -> Result<()> {
+    let graph = make_graph_helper("LogSoftmax", &["x"], &["y"], vec![]);
+    let x = Tensor::zeros((0, 3), DType::F32, &Device::Cpu)?;
+    let outputs = simple_eval(&graph, HashMap::from([("x".into(), x)]))?;
+    assert_eq!(outputs["y"].dims(), &[0, 3]);
+    Ok(())
+}
+
+#[test]
 fn test_logsoftmax_operation() -> Result<()> {
     let manual_graph = create_model_proto_with_graph(Some(GraphProto {
         node: vec![NodeProto {
@@ -2040,6 +2049,65 @@ fn test_prelu_operation() -> Result<()> {
 // #[test]
 
 // "ReduceMax"
+#[test]
+fn test_empty_reduction_axes_and_values() -> Result<()> {
+    let run = |op: &str, data: Tensor, axes: &[i64], noop| -> Result<Tensor> {
+        let model = make_graph_helper(
+            op,
+            &["x", "axes"],
+            &["y"],
+            vec![AttributeProto {
+                name: "noop_with_empty_axes".into(),
+                r#type: AttributeType::Int.into(),
+                i: noop,
+                ..Default::default()
+            }],
+        );
+        let inputs = HashMap::from([
+            ("x".into(), data),
+            ("axes".into(), Tensor::new(axes, &Device::Cpu)?),
+        ]);
+        Ok(simple_eval(&model, inputs)?["y"].clone())
+    };
+    let x = Tensor::new(&[[3f32, 4.]], &Device::Cpu)?;
+    for (op, value) in [
+        ("ReduceSum", 7.),
+        ("ReduceL2", 5.),
+        ("ReduceMax", 4.),
+        ("ReduceMin", 3.),
+    ] {
+        assert_eq!(run(op, x.clone(), &[], 0)?.to_vec2::<f32>()?, [[value]]);
+        assert_eq!(run(op, x.clone(), &[], 1)?.to_vec2::<f32>()?, [[3., 4.]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_reduce_empty_extrema() -> Result<()> {
+    for (op, identity) in [
+        ("ReduceMax", f32::NEG_INFINITY),
+        ("ReduceMin", f32::INFINITY),
+    ] {
+        let model = make_graph_helper(op, &["x", "axes"], &["y"], vec![]);
+        let data = Tensor::zeros((2, 0, 4), DType::F32, &Device::Cpu)?;
+        for axis in [-2i64, -1] {
+            let inputs = HashMap::from([
+                ("x".into(), data.clone()),
+                ("axes".into(), Tensor::new(&[axis], &Device::Cpu)?),
+            ]);
+            let outputs = simple_eval(&model, inputs)?;
+            let y = &outputs["y"];
+            if axis == -2 {
+                assert_eq!(y.dims(), &[2, 1, 4]);
+                assert_eq!(y.flatten_all()?.to_vec1::<f32>()?, [identity; 8]);
+            } else {
+                assert_eq!(y.dims(), &[2, 0, 1]);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_reduce_max() -> Result<()> {
     // Tests with random data generated with `np.random.uniform`

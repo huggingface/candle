@@ -4,7 +4,7 @@ use crate::onnx::{self, GraphProto};
 use candle::Module;
 use candle::{bail, DType, Device, IndexOp, Result, Tensor};
 use candle_nn::activation::PReLU;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub type Value = Tensor;
 
@@ -434,12 +434,12 @@ fn simple_eval_(
             }
             "LogSoftmax" => {
                 let input = get(&node.input[0])?;
-                let output = match get_attr_opt::<i64>(node, "axis")? {
-                    None => candle_nn::ops::log_softmax(input, candle::D::Minus1)?,
-                    Some(&axis) => {
-                        let axis = input.normalize_axis(axis)?;
-                        candle_nn::ops::log_softmax(input, axis)?
-                    }
+                let axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(-1);
+                let axis = input.normalize_axis(axis)?;
+                let output = if input.elem_count() == 0 {
+                    input.clone()
+                } else {
+                    candle_nn::ops::log_softmax(input, axis)?
                 };
                 values.insert(node.output[0].clone(), output);
             }
@@ -1320,89 +1320,52 @@ fn simple_eval_(
                 values.insert(node.output[0].clone(), out);
             }
             // https://onnx.ai/onnx/operators/onnx__ReduceMax.html#reducemax
-            "ReduceMax" => {
+            op @ ("ReduceMax" | "ReduceMin") => {
                 let input = get(&node.input[0])?;
-                let axes = get_opt(1);
-                let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1) == 1;
-
-                let axes = if let Some(Ok(axes)) = axes {
-                    // Satisfies version 18+
-                    axes.to_vec1::<i64>().ok()
-                } else if let Ok(Some(axes)) = get_attr_opt::<[i64]>(node, "axes") {
-                    // Backward compatibility with version 13 and below
-                    Some(axes.to_vec())
-                } else {
-                    None
+                let keep = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1) == 1;
+                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied() == Some(1);
+                let axes = match get_opt(1) {
+                    Some(axes) => axes?.to_vec1::<i64>()?,
+                    None => get_attr_opt::<[i64]>(node, "axes")?
+                        .unwrap_or_default()
+                        .to_vec(),
                 };
-
-                let axes = if let Some(axes) = axes {
-                    let rank = input.rank();
-                    let mut axes_set = HashSet::new();
-
-                    let mut axes = axes
-                        .iter()
-                        .map(|a| {
-                            let axis = if *a < 0 {
-                                (rank as i64 + *a) as usize
-                            } else {
-                                *a as usize
-                            };
-
-                            axes_set.insert(axis);
-                            axis
-                        })
-                        .collect::<Vec<_>>();
-
-                    if axes_set.len() < axes.len() {
-                        bail!("Duplicate value in 'axes'");
-                    }
-
-                    if axes.len() > 1 {
-                        axes.sort();
-                    }
-
-                    Some(axes)
-                } else {
-                    None
-                };
-
-                // TODO: Handle empty set
-                // Definition:
-                // "Reduction over an empty set of values yields minus infinity (if supported by the datatype) or the minimum value of the data type otherwise"
-                // For now, this will throw an error
-                if input.elem_count() == 0 {
-                    bail!("reduction over zero-size tensor not supported");
+                let mut axes = axes
+                    .iter()
+                    .map(|&a| input.normalize_axis(a))
+                    .collect::<Result<Vec<_>>>()?;
+                axes.sort_unstable();
+                if axes.windows(2).any(|pair| pair[0] == pair[1]) {
+                    bail!("Duplicate value in 'axes'")
                 }
-
-                let output = if let Some(axes) = axes {
+                if axes.is_empty() && !noop {
+                    axes.extend(0..input.rank());
+                }
+                let max = op == "ReduceMax";
+                let output = if axes.is_empty() {
+                    input.clone()
+                } else if input.elem_count() == 0 {
+                    let mut shape = input.dims().to_vec();
+                    for &i in axes.iter().rev() {
+                        if keep {
+                            shape[i] = 1;
+                        } else {
+                            shape.remove(i);
+                        }
+                    }
+                    empty_extrema(input, &shape, max)?
+                } else {
                     let mut result = input.clone();
                     for &axis in axes.iter().rev() {
-                        result = if keepdims {
-                            result.max_keepdim(axis)?
-                        } else {
-                            result.max(axis)?
-                        }
+                        result = match (max, keep) {
+                            (true, true) => result.max_keepdim(axis)?,
+                            (true, false) => result.max(axis)?,
+                            (false, true) => result.min_keepdim(axis)?,
+                            (false, false) => result.min(axis)?,
+                        };
                     }
-
                     result
-                } else {
-                    // If `axes` is empty and `noop_with_empty_axes` is set to `true (1)`
-                    // ""input tensor will not be reduced,and the output tensor would be equivalent to input tensor.""
-                    if get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied() == Some(1) {
-                        input.clone()
-                    } else {
-                        let mut result = input.flatten_all()?;
-                        if keepdims {
-                            result = result.max_keepdim(0)?;
-                            // If keepdims is true, reshape to match input dimensions
-                            let shape = vec![1; input.rank()];
-                            result.reshape(shape)?
-                        } else {
-                            result.max(0)?
-                        }
-                    }
                 };
-
                 values.insert(node.output[0].clone(), output);
             }
             // https://onnx.ai/onnx/operators/onnx__ReduceMean.html#reducemean-13
@@ -1429,91 +1392,7 @@ fn simple_eval_(
                 values.insert(node.output[0].clone(), output);
             }
             // https://onnx.ai/onnx/operators/onnx__ReduceMin.html#reducemin
-            "ReduceMin" => {
-                let input = get(&node.input[0])?;
-                let axes = get_opt(1);
-                let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1) == 1;
 
-                let axes = if let Some(Ok(axes)) = axes {
-                    // Satisfies version 18+
-                    axes.to_vec1::<i64>().ok()
-                } else if let Ok(Some(axes)) = get_attr_opt::<[i64]>(node, "axes") {
-                    // Backward compatibility with version 13 and below
-                    Some(axes.to_vec())
-                } else {
-                    None
-                };
-
-                let axes = if let Some(axes) = axes {
-                    let rank = input.rank();
-                    let mut axes_set = HashSet::new();
-
-                    let mut axes = axes
-                        .iter()
-                        .map(|a| {
-                            let axis = if *a < 0 {
-                                (rank as i64 + *a) as usize
-                            } else {
-                                *a as usize
-                            };
-
-                            axes_set.insert(axis);
-                            axis
-                        })
-                        .collect::<Vec<_>>();
-
-                    if axes_set.len() < axes.len() {
-                        bail!("Duplicate value in 'axes'");
-                    }
-
-                    if axes.len() > 1 {
-                        axes.sort();
-                    }
-
-                    Some(axes)
-                } else {
-                    None
-                };
-
-                // TODO: Handle empty set
-                // Definition:
-                // "Reduction over an empty set of values yields positive infinity (if supported by the datatype) or the max value of the data type otherwise"
-                // For now, this will throw an error
-                if input.elem_count() == 0 {
-                    bail!("reduction over zero-size tensor not supported");
-                }
-
-                let output = if let Some(axes) = axes {
-                    let mut result = input.clone();
-                    for &axis in axes.iter().rev() {
-                        result = if keepdims {
-                            result.min_keepdim(axis)?
-                        } else {
-                            result.min(axis)?
-                        }
-                    }
-
-                    result
-                } else {
-                    // If `axes` is empty and `noop_with_empty_axes` is set to `true (1)`
-                    // ""input tensor will not be reduced,and the output tensor would be equivalent to input tensor.""
-                    if get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied() == Some(1) {
-                        input.clone()
-                    } else {
-                        let mut result = input.flatten_all()?;
-                        if keepdims {
-                            result = result.min_keepdim(0)?;
-                            // If keepdims is true, reshape to match input dimensions
-                            let shape = vec![1; input.rank()];
-                            result.reshape(shape)?
-                        } else {
-                            result.min(0)?
-                        }
-                    }
-                };
-
-                values.insert(node.output[0].clone(), output);
-            }
             //https://github.com/onnx/onnx/blob/main/docs/Operators.md#Split
             // Version 18 impl
             "Split" => {
@@ -1610,7 +1489,7 @@ fn simple_eval_(
             // Version 13 impl
             "ReduceSum" => {
                 let input = get(&node.input[0])?;
-                let axes = get_opt(1);
+                let axes = get_opt(1).filter(|axis| !matches!(axis, Ok(t) if t.elem_count() == 0));
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
                 let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
                     .copied()
@@ -1643,7 +1522,7 @@ fn simple_eval_(
             // Version 18 impl
             "ReduceL2" => {
                 let input = get(&node.input[0])?;
-                let axes = get_opt(1);
+                let axes = get_opt(1).filter(|axis| !matches!(axis, Ok(t) if t.elem_count() == 0));
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
                 let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
                     .copied()
@@ -2575,6 +2454,32 @@ fn simple_eval_(
             Some(value) => Ok((output.name.clone(), value)),
         })
         .collect()
+}
+
+// Reducing a zero extent yields the identity for each remaining position.
+// If an unreduced extent is zero, the output itself has no elements.
+fn empty_extrema(input: &Tensor, shape: &[usize], max: bool) -> Result<Tensor> {
+    let device = input.device();
+    let dtype = input.dtype();
+    if shape.contains(&0) {
+        return Tensor::zeros(shape, dtype, device);
+    }
+    match dtype {
+        DType::F16 | DType::F32 | DType::F64 | DType::BF16 => {
+            let identity = if max {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            };
+            Tensor::full(identity, shape, device)?.to_dtype(dtype)
+        }
+        DType::I64 => Tensor::full(if max { i64::MIN } else { i64::MAX }, shape, device),
+        DType::I32 => Tensor::full(if max { i32::MIN } else { i32::MAX }, shape, device),
+        DType::U32 => Tensor::full(if max { 0u32 } else { u32::MAX }, shape, device),
+        DType::U8 if max => Tensor::zeros(shape, dtype, device),
+        // UINT8 and BOOL are both represented by U8 and have different maxima.
+        _ => bail!("cannot determine empty reduction identity for {dtype:?}"),
+    }
 }
 
 fn broadcast_shape(shape_a: &[usize], shape_b: &[usize]) -> Result<Vec<usize>> {
