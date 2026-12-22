@@ -18,6 +18,15 @@ fn simple_grad(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn sum_empty_dims_grad(device: &Device) -> Result<()> {
+    let x = Var::new(&[1f32, -2., 3.], device)?;
+    let y = (x.sum([])? + x.sqr()?.sum_keepdim(())?)?;
+    let grads = y.sum_all()?.backward()?;
+    let grad_x = grads.get(&x).context("no grad for x")?;
+    assert_eq!(grad_x.to_vec1::<f32>()?, [3., -3., 7.]);
+    Ok(())
+}
+
 fn sum_grad(device: &Device) -> Result<()> {
     let x = Var::new(&[3f32, 1., 4.], device)?;
     let x = x.as_tensor();
@@ -621,6 +630,12 @@ test_device!(
     simple_grad_metal
 );
 test_device!(sum_grad, sum_grad_cpu, sum_grad_gpu, sum_grad_metal);
+test_device!(
+    sum_empty_dims_grad,
+    sum_empty_dims_grad_cpu,
+    sum_empty_dims_grad_gpu,
+    sum_empty_dims_grad_metal
+);
 test_device!(
     expand_grad,
     expand_grad_cpu,
