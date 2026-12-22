@@ -1215,21 +1215,38 @@ fn simple_eval_(
                             if pads_pre[i] == 0 && pads_post[i] == 0 {
                                 continue;
                             }
-                            fn zigzag(min: i64, max: i64) -> impl Iterator<Item = i64> {
-                                std::iter::repeat((min..max).chain((min + 1..=max).rev())).flatten()
+                            // Negative pads crop the source before reflecting its edges.
+                            let start = pads_pre[i].saturating_neg().max(0);
+                            let end = dim as i64 + pads_post[i].min(0);
+                            if start >= end {
+                                bail!("Pad reflect has no values left on axis {i}")
                             }
-                            let idx = if dim > 1 {
-                                let cycle_len = dim * 2 - 2;
-                                let skip = cycle_len - ((pads_pre[i] as usize) % cycle_len);
-                                let idx = zigzag(0, (dim - 1) as i64)
-                                    .skip(skip)
-                                    .take((pads_pre[i] as usize) + dim + (pads_post[i] as usize));
-                                Tensor::from_iter(idx, out.device())?
-                            } else {
-                                Tensor::full(0i64, (dim,), out.device())?
-                            };
+                            let extent = end - start;
+                            let left = pads_pre[i].max(0);
+                            let right = pads_post[i].max(0);
+                            if left == 0 && right == 0 {
+                                out = out.narrow(i, start as usize, extent as usize)?;
+                                continue;
+                            }
 
-                            out = out.index_select(&idx, i)?;
+                            // Retain repeated reflection on uncropped axes. After a crop,
+                            // ONNX Runtime limits each pad to the remaining extent minus one.
+                            if extent == 1 || (extent < dim as i64 && left.max(right) >= extent) {
+                                bail!("invalid Pad reflect padding on axis {i} of length {extent}")
+                            }
+                            let Some(len) =
+                                extent.checked_add(left).and_then(|n| n.checked_add(right))
+                            else {
+                                bail!("Pad reflect output length overflows on axis {i}")
+                            };
+                            let period = 2 * (extent - 1);
+                            let idx = (start..end - 1)
+                                .chain((start + 1..end).rev())
+                                .cycle()
+                                .skip((-left).rem_euclid(period) as usize)
+                                .take(len as usize);
+                            let idx = Tensor::from_iter(idx, out.device())?;
+                            out = out.contiguous()?.index_select(&idx, i)?;
                         }
 
                         values.insert(node.output[0].clone(), out);

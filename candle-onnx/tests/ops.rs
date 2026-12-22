@@ -4695,6 +4695,62 @@ fn test_if() -> Result<()> {
     Ok(())
 }
 
+fn reflect_pad(data: &Tensor, pads: &[i64]) -> Result<Tensor> {
+    let model = make_graph_helper(
+        "Pad",
+        &["data", "pads"],
+        &["y"],
+        vec![AttributeProto {
+            name: "mode".to_string(),
+            r#type: AttributeType::String.into(),
+            s: b"reflect".to_vec(),
+            ..Default::default()
+        }],
+    );
+    let inputs = HashMap::from([
+        ("data".to_string(), data.clone()),
+        ("pads".to_string(), Tensor::new(pads, data.device())?),
+    ]);
+    Ok(simple_eval(&model, inputs)?["y"].clone())
+}
+
+#[test]
+fn test_pad_reflect_negative_pads() -> Result<()> {
+    let x = Tensor::arange(0f32, 4., &Device::Cpu)?;
+    // ONNX test_negative_pad_reflect and its mirror image.
+    assert_eq!(
+        reflect_pad(&x, &[-1, 2])?.to_vec1::<f32>()?,
+        [1., 2., 3., 2., 1.]
+    );
+    assert_eq!(
+        reflect_pad(&x, &[2, -1])?.to_vec1::<f32>()?,
+        [2., 1., 0., 1., 2.]
+    );
+    assert_eq!(reflect_pad(&x, &[-1, -1])?.to_vec1::<f32>()?, [1., 2.]);
+
+    // Crop the inner axis to one column and reflect only the outer axis.
+    let x = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((3, 4))?;
+    let y = reflect_pad(&x, &[1, -2, 0, -1])?;
+    assert_eq!(y.to_vec2::<f32>()?, [[6.], [2.], [6.], [10.]]);
+    Ok(())
+}
+
+#[test]
+fn test_pad_reflect_extents() -> Result<()> {
+    let x = Tensor::arange(0f32, 4., &Device::Cpu)?;
+    // Retain support for repeated reflection on an uncropped axis.
+    assert_eq!(
+        reflect_pad(&x, &[5, 1])?.to_vec1::<f32>()?,
+        [1., 2., 3., 2., 1., 0., 1., 2., 3., 2.]
+    );
+    let singleton = Tensor::new(&[1f32], &Device::Cpu)?;
+    assert!(reflect_pad(&singleton, &[1, 0]).is_err());
+    for pads in [[-3, 1], [-2, -2], [-5, 0], [1, -4], [-2, 2], [2, -2]] {
+        assert!(reflect_pad(&x, &pads).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn test_pad() -> Result<()> {
     let data = Tensor::from_vec(
