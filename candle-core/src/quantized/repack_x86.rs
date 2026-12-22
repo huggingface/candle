@@ -719,7 +719,90 @@ mod amx {
         });
     }
 
-    // One (m16-block, n-tile) product over the full k range.
+    // One (m16-block, n-tile pair) product over the full k range.
+    // 16m x 32n macro-tile (two 16x16x32 AMX atoms: 1 A load, 2 B loads, 2 C tiles),
+    // handling m in 16..31 and trailing odd 16-row blocks (e.g. m = 48, 80) without
+    // computing an empty second 16-row half.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn q4k_m16(
+        tiles: &[TileQ4KAmx],
+        nt0: usize,
+        n_tiles: usize,
+        kb: usize,
+        a_pack: &[i8],
+        acts: &[&[BlockQ8K]],
+        mt: usize,
+        dst: *mut f32,
+        n: usize,
+    ) {
+        ensure_configured();
+        let two_n = nt0 + 1 < n_tiles;
+        let mut c_scratch = [0i32; 2 * 16 * 16];
+        let mut facc = [0f32; 16 * 32];
+        unsafe {
+            for b in 0..kb {
+                let t0 = &tiles[nt0 * kb + b];
+                let t1 = &tiles[(nt0 + two_n as usize) * kb + b];
+                for sub in 0..8 {
+                    let a0 = a_pack.as_ptr().add((b * 8 + sub) * 16 * 32);
+                    let b0 = t0.qs.as_ptr().add(sub * 8 * TILE_N * 4);
+                    let b1 = t1.qs.as_ptr().add(sub * 8 * TILE_N * 4);
+                    core::arch::asm!(
+                        "tilezero tmm0",
+                        "tilezero tmm1",
+                        "tileloadd tmm4, [{a0} + {sa}*1]",
+                        "tileloadd tmm6, [{b0} + {sb}*1]",
+                        "tdpbssd tmm0, tmm4, tmm6",
+                        "tileloadd tmm7, [{b1} + {sb}*1]",
+                        "tdpbssd tmm1, tmm4, tmm7",
+                        "tilestored [{c} + {sc}*1], tmm0",
+                        "tilestored [{c} + {sc}*1 + 1024], tmm1",
+                        a0 = in(reg) a0,
+                        b0 = in(reg) b0,
+                        b1 = in(reg) b1,
+                        c = in(reg) c_scratch.as_mut_ptr(),
+                        sa = in(reg) 32usize,
+                        sb = in(reg) 64usize,
+                        sc = in(reg) 64usize,
+                        options(nostack)
+                    );
+                    for ntl in 0..1 + two_n as usize {
+                        let tile = if ntl == 0 { t0 } else { t1 };
+                        let scale = _mm512_loadu_ps(tile.scales[sub].as_ptr());
+                        let min = _mm512_loadu_ps(tile.mins[sub].as_ptr());
+                        let cbase = ntl * 256;
+                        for (mi, act_row) in acts.iter().enumerate().take(mt) {
+                            let act = &act_row[b];
+                            let dall = act.d;
+                            let ci = _mm512_loadu_si512(
+                                c_scratch.as_ptr().add(cbase + mi * 16) as *const _
+                            );
+                            let cf = _mm512_cvtepi32_ps(ci);
+                            let fo = mi * 32 + ntl * 16;
+                            let f = _mm512_loadu_ps(facc.as_ptr().add(fo));
+                            let bsum =
+                                (act.bsums[sub * 2] as i32 + act.bsums[sub * 2 + 1] as i32) as f32;
+                            let f =
+                                _mm512_fmadd_ps(cf, _mm512_mul_ps(scale, _mm512_set1_ps(dall)), f);
+                            let f = _mm512_fnmadd_ps(min, _mm512_set1_ps(dall * bsum), f);
+                            _mm512_storeu_ps(facc.as_mut_ptr().add(fo), f);
+                        }
+                    }
+                }
+            }
+            let n_cols = 16 * (1 + two_n as usize);
+            for mi in 0..mt {
+                std::ptr::copy_nonoverlapping(
+                    facc.as_ptr().add(mi * 32),
+                    dst.add(mi * n + nt0 * TILE_N),
+                    n_cols,
+                );
+            }
+        }
+    }
+
+    // One (m32-block, n-tile pair) product over the full k range.
     // a_pack: [kb][8 subs][16 rows * 32 bytes]; returns via dst rows of n floats.
     // 32m x 32n macro-tile: 4 C tiles per (2 A, 2 B) loads so tdp throughput is not
     // gated on tile loads. a_pack holds 32 m-rows (two 16-row halves interleaved by sub).
@@ -827,7 +910,10 @@ mod amx {
     }
 }
 
-// AMX matmul: m >= 32, q4k only. acts are per-row BlockQ8K slices.
+// AMX matmul: m >= 16, q4k only. acts are per-row BlockQ8K slices.
+// Activations are pre-packed into 16x32 (MxK) atomic tiles once up front, then work is
+// split in 2D over (n-tile pair, m-macro-tile) units with L2 strip-mining on M so all
+// threads stay busy even when m < 32 * threads while keeping weight tile-pairs hot in L2.
 pub(crate) fn matmul_amx_q4k(
     tiles: &[TileQ4KAmx],
     lhs_q: &[BlockQ8K],
@@ -840,51 +926,107 @@ pub(crate) fn matmul_amx_q4k(
     {
         let kb = k / QK_K;
         let n_tiles = n / TILE_N;
-        let m_blocks = m.div_ceil(32);
-        let dst_ptr = dst.as_mut_ptr() as usize;
-        let lhs_ref = lhs_q;
-        crate::utils::barrier_pool().execute_chunked(m_blocks, |range| {
-            let dst_ptr = dst_ptr as *mut f32;
-            // per-thread activation repack buffer (two 16-row halves), reused across n
-            let a_half = kb * 8 * 16 * 32;
-            let mut a_pack = vec![0i8; 2 * a_half];
-            let mut act_rows: Vec<&[BlockQ8K]> = Vec::with_capacity(32);
-            for mb in range {
-                let m0 = mb * 32;
-                let mt = (m - m0).min(32);
-                act_rows.clear();
-                for i in 0..mt {
-                    act_rows.push(&lhs_ref[(m0 + i) * kb..(m0 + i + 1) * kb]);
-                }
-                a_pack.fill(0);
-                for (i, row) in act_rows.iter().enumerate() {
-                    let base = (i / 16) * a_half;
-                    let r = i % 16;
-                    for b in 0..kb {
-                        let qs = &row[b].qs;
-                        for sub in 0..8 {
-                            let dst_off = base + ((b * 8 + sub) * 16 + r) * 32;
-                            a_pack[dst_off..dst_off + 32]
-                                .copy_from_slice(&qs[sub * 32..sub * 32 + 32]);
-                        }
+        let n_pairs = n_tiles.div_ceil(2);
+        let m16_blocks = m.div_ceil(16);
+        let m_units = m16_blocks.div_ceil(2);
+        let a_blk = kb * 8 * 16 * 32;
+        let mut a_all = vec![0i8; m16_blocks * a_blk];
+
+        let pack_m16 = |mb16: usize, out_blk: &mut [i8]| {
+            let m0 = mb16 * 16;
+            let mt = (m - m0).min(16);
+            for r in 0..mt {
+                let row = &lhs_q[(m0 + r) * kb..(m0 + r + 1) * kb];
+                for (b, blk) in row.iter().enumerate() {
+                    let qs = &blk.qs;
+                    for sub in 0..8 {
+                        let dst_off = ((b * 8 + sub) * 16 + r) * 32;
+                        out_blk[dst_off..dst_off + 32]
+                            .copy_from_slice(&qs[sub * 32..sub * 32 + 32]);
                     }
                 }
-                let mut nt = 0;
-                while nt < n_tiles {
-                    unsafe {
+            }
+        };
+
+        if m16_blocks <= 2 {
+            for mb16 in 0..m16_blocks {
+                pack_m16(mb16, &mut a_all[mb16 * a_blk..(mb16 + 1) * a_blk]);
+            }
+        } else {
+            let a_ptr = a_all.as_mut_ptr() as usize;
+            crate::utils::barrier_pool().execute_static(m16_blocks, |range| {
+                let a_ptr = a_ptr as *mut i8;
+                for mb16 in range {
+                    let out_blk =
+                        unsafe { std::slice::from_raw_parts_mut(a_ptr.add(mb16 * a_blk), a_blk) };
+                    pack_m16(mb16, out_blk);
+                }
+            });
+        }
+
+        // Group M into strips of at most 4 macro-tiles (128 rows = 512 KB at k = 4096)
+        // and sweep N in the outer loop of each strip so the 160 KB weight tile-pair is
+        // reused across M inside L2 without activation strips evicting L2 at large m.
+        const M_GROUP: usize = 4;
+        let full_groups = m_units / M_GROUP;
+        let full_mu = full_groups * M_GROUP;
+        let full_total = full_mu * n_pairs;
+        let rem_mu = m_units - full_mu;
+        let total_units = n_pairs * m_units;
+
+        let a_all = &a_all;
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        let lhs_ref = lhs_q;
+        crate::utils::barrier_pool().execute_chunked(total_units, |range| {
+            let dst_ptr = dst_ptr as *mut f32;
+            let mut act_rows: Vec<&[BlockQ8K]> = Vec::with_capacity(32);
+            let mut cur_mu = usize::MAX;
+            for unit in range {
+                let (nt, mu) = if unit < full_total {
+                    let grp = unit / (M_GROUP * n_pairs);
+                    let rem = unit % (M_GROUP * n_pairs);
+                    ((rem / M_GROUP) * 2, grp * M_GROUP + (rem % M_GROUP))
+                } else {
+                    let rem = unit - full_total;
+                    ((rem / rem_mu) * 2, full_mu + (rem % rem_mu))
+                };
+                let mb16 = mu * 2;
+                let m0 = mb16 * 16;
+                let two_m = mb16 + 1 < m16_blocks;
+                let mt = (m - m0).min(if two_m { 32 } else { 16 });
+                if mu != cur_mu {
+                    act_rows.clear();
+                    for i in 0..mt {
+                        act_rows.push(&lhs_ref[(m0 + i) * kb..(m0 + i + 1) * kb]);
+                    }
+                    cur_mu = mu;
+                }
+                unsafe {
+                    if two_m {
                         amx::q4k_m32(
                             tiles,
                             nt,
                             n_tiles,
                             kb,
-                            &a_pack,
+                            &a_all[mb16 * a_blk..(mb16 + 2) * a_blk],
                             &act_rows,
                             mt,
                             dst_ptr.add(m0 * n),
                             n,
-                        )
-                    };
-                    nt += 2;
+                        );
+                    } else {
+                        amx::q4k_m16(
+                            tiles,
+                            nt,
+                            n_tiles,
+                            kb,
+                            &a_all[mb16 * a_blk..(mb16 + 1) * a_blk],
+                            &act_rows,
+                            mt,
+                            dst_ptr.add(m0 * n),
+                            n,
+                        );
+                    }
                 }
             }
         });
