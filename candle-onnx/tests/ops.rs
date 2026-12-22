@@ -4143,6 +4143,44 @@ fn test_ceil() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_argmin_argmax_select_last_index() -> Result<()> {
+    let data = Tensor::new(
+        &[[1f32, 4., 3.], [2., 2., 3.], [1., 4., 3.], [5., 1., 3.]],
+        &Device::Cpu,
+    )?;
+    let attr = |name: &str, i| AttributeProto {
+        name: name.to_string(),
+        r#type: AttributeType::Int.into(),
+        i,
+        ..Default::default()
+    };
+    for (op, first, last) in [
+        ("ArgMin", [0, 3, 0], [2, 3, 3]),
+        ("ArgMax", [3, 0, 0], [3, 2, 3]),
+    ] {
+        let eval = |x, attrs| -> Result<Tensor> {
+            let model = make_graph_helper(op, &["x"], &["y"], attrs);
+            let result = simple_eval(&model, HashMap::from([("x".into(), x)]))?;
+            Ok(result["y"].clone())
+        };
+        let result = eval(data.clone(), vec![])?;
+        assert_eq!(result.to_vec2::<i64>()?, [first]);
+
+        let select_last = attr("select_last_index", 1);
+        let result = eval(data.clone(), vec![select_last.clone()])?;
+        assert_eq!(result.to_vec2::<i64>()?, [last]);
+
+        // Exercise the same reduction on a non-contiguous input.
+        let result = eval(
+            data.t()?,
+            vec![select_last, attr("axis", -1), attr("keepdims", 0)],
+        )?;
+        assert_eq!(result.to_vec1::<i64>()?, last);
+    }
+    Ok(())
+}
+
 // "ArgMin"
 #[test]
 fn test_argmin() -> Result<()> {
