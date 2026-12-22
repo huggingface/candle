@@ -100,27 +100,21 @@ impl AttrOwned for Tensor {
             ),
         };
 
-        let dtype = match dtype(data_type) {
-            Some(value) => value,
-            None => bail!(
+        if dtype(data_type).is_none() {
+            bail!(
                 "attribute {} of type TENSOR has an unsupported data_type {}",
                 attr.name,
                 data_type.as_str_name()
-            ),
-        };
-
-        let mut dims = Vec::with_capacity(tensor_proto.dims.len());
-        for dim in &tensor_proto.dims {
-            if dim < &0 {
-                bail!(
-                    "attribute {} of type TENSOR has a negative dimension, which is unsupported",
-                    attr.name
-                )
-            }
-            dims.push(*dim as usize)
+            )
+        }
+        if tensor_proto.dims.iter().any(|&dim| dim < 0) {
+            bail!(
+                "attribute {} of type TENSOR has a negative dimension, which is unsupported",
+                attr.name
+            )
         }
 
-        Tensor::from_raw_buffer(&tensor_proto.raw_data, dtype, &dims, &Device::Cpu)
+        get_tensor(tensor_proto, &attr.name)
     }
 }
 
@@ -212,6 +206,20 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
                     Tensor::from_slice(&t.double_data, dims.as_slice(), &Device::Cpu)
                 } else if dt == DType::I64 && !t.int64_data.is_empty() {
                     Tensor::from_slice(&t.int64_data, dims.as_slice(), &Device::Cpu)
+                } else if dt == DType::U8 && !t.int32_data.is_empty() {
+                    let data = t.int32_data.iter().map(|&v| v as u8).collect();
+                    Tensor::from_vec(data, dims, &Device::Cpu)
+                } else if dt == DType::U32 && !t.uint64_data.is_empty() {
+                    let data = t.uint64_data.iter().map(|&v| v as u32).collect();
+                    Tensor::from_vec(data, dims, &Device::Cpu)
+                } else if dt == DType::F16 && !t.int32_data.is_empty() {
+                    // TensorProto stores the raw binary16 bits in each int32_data entry.
+                    let data = t
+                        .int32_data
+                        .iter()
+                        .flat_map(|&v| (v as u16).to_le_bytes())
+                        .collect::<Vec<_>>();
+                    Tensor::from_raw_buffer(&data, dt, &dims, &Device::Cpu)
                 } else {
                     Tensor::from_raw_buffer(
                         t.raw_data.as_slice(),
@@ -594,20 +602,22 @@ fn simple_eval_(
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#ConstantOfShape
             "ConstantOfShape" => {
                 let input = get(&node.input[0])?;
-                let value = get_attr_opt_owned::<Tensor>(node, "value")?.unwrap_or(Tensor::zeros(
-                    (),
-                    DType::F32,
-                    &Device::Cpu,
-                )?);
-
-                let shape_vec: Vec<usize> = input
+                let shape = input
                     .to_vec1::<i64>()?
-                    .iter()
-                    .map(|&x| x as usize)
-                    .collect();
+                    .into_iter()
+                    .map(usize::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(candle::Error::wrap)?;
 
-                let xs = Tensor::ones(shape_vec, value.dtype(), input.device())?
-                    .broadcast_mul(&value)?;
+                // A one-element fill tensor must not add an axis to a scalar output.
+                let xs = match get_attr_opt_owned::<Tensor>(node, "value")? {
+                    Some(value) => value
+                        .reshape(())?
+                        .to_device(input.device())?
+                        .broadcast_as(shape)?
+                        .contiguous()?,
+                    None => Tensor::zeros(shape, DType::F32, input.device())?,
+                };
                 values.insert(node.output[0].clone(), xs);
             }
             "Unsqueeze" => {
