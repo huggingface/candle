@@ -6,6 +6,10 @@ extern crate accelerate_src;
 
 use candle::{test_device, test_utils::to_vec3_round, Device, IndexOp, Result, Tensor};
 
+fn max_abs_diff_f64(a: &Tensor, b: &Tensor) -> Result<f64> {
+    (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f64>()
+}
+
 fn softmax(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
     let tensor = Tensor::new(data, device)?;
@@ -184,6 +188,31 @@ fn layer_norml(device: &Device) -> Result<()> {
         .reshape(())?
         .to_vec0::<f32>()?;
     assert!(diff < 1e-5);
+    Ok(())
+}
+
+fn norm_f64(device: &Device) -> Result<()> {
+    // The CUDA f64 kernels accumulate their statistics in f64, so the fused
+    // forward agrees with the composed f64 path to f64 precision. The CPU
+    // fused norms have no f64 arm and Metal has no f64.
+    if !device.is_cuda() {
+        return Ok(());
+    }
+    let x = Tensor::randn(0f64, 1.5, (2, 5, 1024), device)?;
+    let alpha = Tensor::randn(1f64, 0.3, 1024, device)?;
+    let beta = Tensor::randn(0f64, 0.3, 1024, device)?;
+    let eps = 1e-5;
+    let tol = 1e-10;
+
+    let y = candle_nn::ops::rms_norm(&x, &alpha, eps)?;
+    let y_ref = candle_nn::ops::rms_norm_slow(&x, &alpha, eps)?;
+    let d = max_abs_diff_f64(&y, &y_ref)?;
+    assert!(d <= tol, "rms_norm f64: max abs diff {d} > {tol}");
+
+    let y = candle_nn::ops::layer_norm(&x, &alpha, &beta, eps)?;
+    let y_ref = candle_nn::ops::layer_norm_slow(&x, &alpha, &beta, eps)?;
+    let d = max_abs_diff_f64(&y, &y_ref)?;
+    assert!(d <= tol, "layer_norm f64: max abs diff {d} > {tol}");
     Ok(())
 }
 
@@ -379,4 +408,5 @@ test_device!(
 );
 test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
 test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
+test_device!(norm_f64, norm_f64_cpu, norm_f64_gpu, norm_f64_metal);
 test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
