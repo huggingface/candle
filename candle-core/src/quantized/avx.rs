@@ -49,23 +49,45 @@ pub(crate) fn mul_sum_i8_pairs_float(x: __m256i, y: __m256i) -> __m256 {
 }
 
 #[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn vec_dot_q4_0_q8_0_block(
+    x: &BlockQ4_0,
+    y: &BlockQ8_0,
+    off: __m256i,
+    acc: &mut __m256,
+) {
+    let d = _mm256_set1_ps(f16::to_f32(x.d) * f16::to_f32(y.d));
+    let bx = bytes_from_nibbles_32(x.qs.as_ptr());
+    let bx = _mm256_sub_epi8(bx, off);
+    let by = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
+    let q = mul_sum_i8_pairs_float(bx, by);
+    *acc = _mm256_fmadd_ps(d, q, *acc);
+}
+
+#[target_feature(enable = "avx2,fma")]
 pub(crate) fn vec_dot_q4_0_q8_0(n: usize, xs: &[BlockQ4_0], ys: &[BlockQ8_0]) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK8_0),
         "vec_dot_q4_0_q8_0: {n} is not divisible by {QK8_0}"
     );
     unsafe {
-        let mut acc = _mm256_setzero_ps();
-        for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = _mm256_set1_ps(f16::to_f32(x.d) * f16::to_f32(y.d));
-            let bx = bytes_from_nibbles_32(x.qs.as_ptr());
-            let off = _mm256_set1_epi8(8);
-            let bx = _mm256_sub_epi8(bx, off);
-            let by = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
-            let q = mul_sum_i8_pairs_float(bx, by);
-            acc = _mm256_fmadd_ps(d, q, acc);
+        let off = _mm256_set1_epi8(8);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+
+        let mut xs_chunks = xs.chunks_exact(2);
+        let mut ys_chunks = ys.chunks_exact(2);
+
+        for (xc, yc) in (&mut xs_chunks).zip(&mut ys_chunks) {
+            vec_dot_q4_0_q8_0_block(&xc[0], &yc[0], off, &mut acc0);
+            vec_dot_q4_0_q8_0_block(&xc[1], &yc[1], off, &mut acc1);
         }
-        hsum_float_8(acc)
+
+        for (x, y) in xs_chunks.remainder().iter().zip(ys_chunks.remainder().iter()) {
+            vec_dot_q4_0_q8_0_block(x, y, off, &mut acc0);
+        }
+
+        hsum_float_8(_mm256_add_ps(acc0, acc1))
     }
 }
 
@@ -448,6 +470,7 @@ pub(crate) fn vec_dot_q3k_q8k(n: usize, xs: &[BlockQ3K], ys: &[BlockQ8K]) -> f32
 }
 
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
