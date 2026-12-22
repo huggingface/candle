@@ -244,12 +244,19 @@ pub fn simple_eval(
         None => bail!("no graph defined in proto"),
         Some(graph) => graph,
     };
-    simple_eval_(graph, &mut inputs)
+    let opset = model
+        .opset_import
+        .iter()
+        .filter(|import| import.domain.is_empty())
+        .map(|import| import.version)
+        .max();
+    simple_eval_(graph, &mut inputs, opset)
 }
 
 fn simple_eval_(
     graph: &onnx::GraphProto,
     values: &mut HashMap<String, Value>,
+    opset: Option<i64>,
 ) -> Result<HashMap<String, Value>> {
     for t in graph.initializer.iter() {
         let tensor = get_tensor(t, t.name.as_str())?;
@@ -430,6 +437,25 @@ fn simple_eval_(
                     })
                     .collect::<Result<Vec<usize>>>()?;
                 let output = input0.reshape(input1)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            // Before opset 13, axis splits the input into rows and columns.
+            // Each row is normalized over *all* dimensions from axis onward.
+            "Softmax" | "LogSoftmax" if node.domain.is_empty() && matches!(opset, Some(1..=12)) => {
+                let input = get(&node.input[0])?;
+                let axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(1);
+                let axis = input.normalize_axis(axis)?;
+                let output = if input.elem_count() == 0 {
+                    input.clone()
+                } else {
+                    let rows = input.flatten_from(axis)?;
+                    let normalized = if node.op_type == "LogSoftmax" {
+                        candle_nn::ops::log_softmax(&rows, candle::D::Minus1)?
+                    } else {
+                        candle_nn::ops::softmax(&rows, candle::D::Minus1)?
+                    };
+                    normalized.reshape(input.dims())?
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "LogSoftmax" => {
@@ -1178,7 +1204,7 @@ fn simple_eval_(
                         node.output.len()
                     );
                 }
-                let branch_out = simple_eval_(sub_graph, values)?;
+                let branch_out = simple_eval_(sub_graph, values, opset)?;
                 for (i, out) in node.output.iter().enumerate() {
                     values.insert(
                         out.clone(),

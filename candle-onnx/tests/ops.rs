@@ -569,6 +569,111 @@ fn test_reshape_allowzero_rejects_zero_with_minus_one() -> Result<()> {
     Ok(())
 }
 
+fn softmax_model(op: &str, opset: i64, axis: Option<i64>) -> ModelProto {
+    let attrs = axis
+        .into_iter()
+        .map(|i| AttributeProto {
+            name: "axis".to_string(),
+            r#type: AttributeType::Int.into(),
+            i,
+            ..Default::default()
+        })
+        .collect();
+    let mut model = make_graph_helper(op, &[INPUT_X], &[OUTPUT_Z], attrs);
+    model
+        .opset_import
+        .push(candle_onnx::onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: opset,
+        });
+    model
+}
+
+#[test]
+fn test_softmax_opset_axes() -> Result<()> {
+    // Uniform logits make each output the reciprocal of the group size.
+    let x = Tensor::zeros((2, 2, 3), DType::F32, &Device::Cpu)?;
+    for (version, axis, group) in [
+        (9, None, 6f32),
+        (11, Some(-2), 6.),
+        (12, Some(0), 12.),
+        (12, Some(2), 3.),
+        (13, None, 3.),
+        (13, Some(-2), 2.),
+    ] {
+        for op in ["Softmax", "LogSoftmax"] {
+            let model = softmax_model(op, version, axis);
+            let out = simple_eval(&model, HashMap::from([(INPUT_X.to_string(), x.clone())]))?;
+            let z = &out[OUTPUT_Z];
+            assert_eq!(z.dims(), x.dims());
+            let expected = if op == "Softmax" {
+                group.recip()
+            } else {
+                -group.ln()
+            };
+            let values = z.flatten_all()?.to_vec1::<f32>()?;
+            assert!(
+                values.iter().all(|v| (v - expected).abs() < 1e-6),
+                "{op} opset {version} axis {axis:?}: {values:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_legacy_softmax_empty_and_invalid_axis() -> Result<()> {
+    let x = Tensor::zeros((2, 0, 3), DType::F32, &Device::Cpu)?;
+    for op in ["Softmax", "LogSoftmax"] {
+        let inputs = HashMap::from([(INPUT_X.to_string(), x.clone())]);
+        let out = simple_eval(&softmax_model(op, 11, None), inputs.clone())?;
+        assert_eq!(out[OUTPUT_Z].dims(), x.dims());
+        assert!(simple_eval(&softmax_model(op, 11, Some(3)), inputs).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_log_softmax_inherits_opset_in_if() -> Result<()> {
+    let mut branch = softmax_model("LogSoftmax", 11, None).graph.unwrap();
+    let captured = branch.input.pop().unwrap();
+    let attrs = ["then_branch", "else_branch"]
+        .into_iter()
+        .map(|name| AttributeProto {
+            name: name.into(),
+            r#type: AttributeType::Graph.into(),
+            g: Some(branch.clone()),
+            ..Default::default()
+        })
+        .collect();
+    let mut model = make_graph_helper("If", &["condition"], &["out"], attrs);
+    model.graph.as_mut().unwrap().input.push(captured);
+    model.opset_import = vec![
+        candle_onnx::onnx::OperatorSetIdProto {
+            domain: "custom".into(),
+            version: 15,
+        },
+        candle_onnx::onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 11,
+        },
+    ];
+    let inputs = HashMap::from([
+        ("condition".into(), Tensor::new(&[1u8], &Device::Cpu)?),
+        (
+            INPUT_X.into(),
+            Tensor::new(&[[[1f32, 2.], [3., 4.]]], &Device::Cpu)?.log()?,
+        ),
+    ]);
+    let out = simple_eval(&model, inputs)?;
+    assert_eq!(out["out"].dims(), &[1, 2, 2]);
+    let values = out["out"].flatten_all()?.to_vec1::<f32>()?;
+    for (v, p) in values.iter().zip([0.1f32, 0.2, 0.3, 0.4]) {
+        assert!((v - p.ln()).abs() < 1e-6);
+    }
+    Ok(())
+}
+
 // "LogSoftmax"
 #[test]
 fn test_logsoftmax_operation() -> Result<()> {
