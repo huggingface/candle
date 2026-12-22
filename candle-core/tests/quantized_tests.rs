@@ -1570,33 +1570,37 @@ test_device!(
     from_data_dequant_matches_canonical_when_caller_passes_cow_owned_metal
 );
 
-// Repacked aarch64 kernels must agree with the dequantized reference across the m tiers
-// that select different paths: 1 (gemv), 4/512 (tiled), 3 (per-row gemv), 23 (tiled + gemv tail).
+// Repacked kernels must agree with the dequantized reference across the m tiers that select
+// different paths: 1 (gemv), 4/512 (tiled), 3/15 (tail/sub-AMX), 16/17/48/80 (x86 AMX 16x32 tail),
+// and 31/32/33/64/96/128 (x86 AMX 32x32 macro-tiles), including odd 16-col n shapes (n = 48).
 #[test]
 fn qmatmul_repack_matches_reference_across_m() -> Result<()> {
     let dev = Device::Cpu;
-    let (k, n) = (512, 256);
-    for dtype in [
-        GgmlDType::Q4K,
-        GgmlDType::Q5K,
-        GgmlDType::Q6K,
-        GgmlDType::Q8_0,
-    ] {
-        let weight = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
-        let qtensor = quantized::QTensor::quantize(&weight, dtype)?;
-        let wref = qtensor.dequantize(&dev)?;
-        let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
-        for m in [1usize, 3, 4, 8, 23, 512] {
-            let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
-            let got = matmul.forward(&lhs)?;
-            let want = lhs.matmul(&wref.t()?)?;
-            let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
-            assert!(
-                diff / scale < 5e-2,
-                "{dtype:?} m={m}: rel diff {} too large",
-                diff / scale
-            );
+    for (k, n) in [(512, 256), (256, 48)] {
+        for dtype in [
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8_0,
+        ] {
+            let weight = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+            let qtensor = quantized::QTensor::quantize(&weight, dtype)?;
+            let wref = qtensor.dequantize(&dev)?;
+            let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
+            for m in [
+                1usize, 3, 4, 8, 15, 16, 17, 23, 31, 32, 33, 48, 64, 80, 96, 128, 512,
+            ] {
+                let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+                let got = matmul.forward(&lhs)?;
+                let want = lhs.matmul(&wref.t()?)?;
+                let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+                assert!(
+                    diff / scale < 5e-2,
+                    "{dtype:?} n={n} m={m}: rel diff {} too large",
+                    diff / scale
+                );
+            }
         }
     }
     Ok(())
@@ -1767,6 +1771,45 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
                 m as f64 / secs
             );
         }
+    }
+    Ok(())
+}
+
+// Cold-L3 prefill timing harness: rotates through 20 distinct 4096x4096 Q4K weight matrices
+// (~400 MiB of repacked AMX tiles > typical 105-320 MiB server Xeon L3 caches) so each forward
+// pass streams cold weights from DRAM like multi-layer LLM prefill. Run with:
+// cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cold_l3_cpu
+#[test]
+#[ignore]
+fn bench_qmatmul_prefill_cold_l3_cpu() -> Result<()> {
+    let dev = Device::Cpu;
+    let (n, k, ring_len) = (4096usize, 4096usize, 20usize);
+    let ring: Vec<quantized::QMatMul> = (0..ring_len)
+        .map(|idx| {
+            let data: Vec<f32> = (0..n * k)
+                .map(|i| ((((i + idx * 997) * 2654435761) % 1024) as f32 - 512.0) * 0.001953125)
+                .collect();
+            let w = Tensor::from_vec(data, (n, k), &dev)?;
+            quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, GgmlDType::Q4K)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for &m in &[16usize, 32, 48, 64, 96, 128, 256] {
+        let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+        for layer in &ring {
+            std::hint::black_box(layer.forward(&lhs)?);
+        }
+        let iters = ring_len * 2;
+        let start = std::time::Instant::now();
+        for i in 0..iters {
+            std::hint::black_box(ring[i % ring_len].forward(&lhs)?);
+        }
+        let secs = start.elapsed().as_secs_f64() / iters as f64;
+        println!(
+            "Cold-L3 Q4K ({ring_len}x {n}x{k}) m={m:>4}: {:>9.3} ms/call {:>7.1} GFLOP/s",
+            secs * 1e3,
+            (2.0 * m as f64 * n as f64 * k as f64) / (secs * 1e9)
+        );
     }
     Ok(())
 }
