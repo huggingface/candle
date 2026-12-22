@@ -1563,6 +1563,235 @@ fn from_data_dequant_matches_canonical_when_caller_passes_cow_owned(device: &Dev
     Ok(())
 }
 
+// Unified 1.00x 2D Q4K storage must preserve exact byte size (4.50 bits/weight), lossless raw GGUF
+// `.data()` and `gguf_file::write`/`read` round-trips (including parallel >=64-tile shapes),
+// dequantization (F32 & F16), tied-weight `embedding()` + `QMatMul` forwards (F32/BF16/F16,
+// 3D batched & non-zero `start_offset`), `gemv_fused_shared_lhs` across distinct matrices on both
+// VNNI and AMX tiers, `quantize_imatrix` / `quantize_onto`, non-divisible fallback shapes,
+// graceful error returns on undersized buffers, and multi-thread concurrency.
+#[test]
+fn q4k_unified_1x_lossless_roundtrip_and_tied_ops() -> Result<()> {
+    let dev = Device::Cpu;
+    // (256, 1024) has n_tiles * kb = 16 * 4 = 64 >= 64, exercising parallel pack/dequantize/raw_data.
+    for (n, k) in [(48usize, 256usize), (64, 512), (256, 1024)] {
+        let src = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+        // Reference 1D Q4K tensor (bypasses 2D repacked storage) for exact raw byte comparison
+        let ref_1d = quantized::QTensor::quantize(&src.flatten_all()?, GgmlDType::Q4K)?;
+        let expected_bytes = ref_1d.data()?.into_owned();
+        assert_eq!(expected_bytes.len(), (n * k / 256) * 144);
+
+        let qt_from_quant = quantized::QTensor::quantize(&src, GgmlDType::Q4K)?;
+        assert_eq!(qt_from_quant.storage_size_in_bytes(), expected_bytes.len());
+        assert_eq!(qt_from_quant.data()?.as_ref(), expected_bytes.as_slice());
+
+        // quantize_onto + quantize_imatrix + quantize_imatrix_onto parity
+        let qt_onto = quantized::QTensor::quantize_onto(&src, GgmlDType::Q4K, &dev)?;
+        assert_eq!(qt_onto.storage_size_in_bytes(), expected_bytes.len());
+        assert_eq!(qt_onto.data()?.as_ref(), expected_bytes.as_slice());
+
+        let imatrix: Vec<f32> = (0..k).map(|i| 1.0 + (i % 17) as f32 * 0.1).collect();
+        let qt_imat = quantized::QTensor::quantize_imatrix(&src, &imatrix, GgmlDType::Q4K)?;
+        let qt_imat_onto =
+            quantized::QTensor::quantize_imatrix_onto(&src, &imatrix, GgmlDType::Q4K, &dev)?;
+        assert_eq!(qt_imat.storage_size_in_bytes(), expected_bytes.len());
+        assert_eq!(qt_imat.data()?.as_ref(), qt_imat_onto.data()?.as_ref());
+
+        let qstorage = quantized::QStorage::from_data(
+            Cow::Owned(expected_bytes.clone()),
+            &dev,
+            GgmlDType::Q4K,
+        )?;
+        let qt = std::sync::Arc::new(quantized::QTensor::new(qstorage, (n, k))?);
+        assert_eq!(qt.storage_size_in_bytes(), expected_bytes.len());
+        assert_eq!(qt.data()?.as_ref(), expected_bytes.as_slice());
+
+        // GGUF write -> streaming TensorInfo::read round-trip
+        let mut gguf_buf = std::io::Cursor::new(Vec::new());
+        quantized::gguf_file::write(&mut gguf_buf, &[], &[("w", qt.as_ref())])?;
+        gguf_buf.set_position(0);
+        let content = quantized::gguf_file::Content::read(&mut gguf_buf)?;
+        let qt_gguf = content.tensor(&mut gguf_buf, "w", &dev)?;
+        assert_eq!(qt_gguf.storage_size_in_bytes(), expected_bytes.len());
+        assert_eq!(qt_gguf.data()?.as_ref(), expected_bytes.as_slice());
+
+        // Exact F32 & F16 dequantize parity
+        let deq_mat = qt.dequantize(&dev)?;
+        let deq_2d = deq_mat.flatten_all()?.to_vec1::<f32>()?;
+        let deq_1d = ref_1d.dequantize(&dev)?.to_vec1::<f32>()?;
+        assert_eq!(deq_2d, deq_1d);
+
+        let deq_f16 = qt.dequantize_f16(&dev)?;
+        let deq_f16_ref = deq_mat.to_dtype(DType::F16)?;
+        let f16_diff = (deq_f16.to_dtype(DType::F32)? - deq_f16_ref.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(f16_diff, 0.0);
+
+        // Tied weight usage: embedding() + QMatMul forward (F32, BF16, F16)
+        let ids = Tensor::from_slice(&[0u32, 15, 16, (n - 1) as u32], (4,), &dev)?;
+        let emb = qt.embedding(&ids)?;
+        let emb_ref = deq_mat.index_select(&ids, 0)?;
+        let emb_diff = (&emb - &emb_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(emb_diff, 0.0);
+
+        let mm = quantized::QMatMul::from_arc(qt.clone())?;
+        for m in [1usize, 2, 4, 15, 16, 17, 31, 32, 33, 48, 64, 128, 160] {
+            let x = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+            let y_f32 = mm.forward(&x)?;
+            let y_ref = x.matmul(&deq_mat.t()?)?;
+            let scale = y_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+            assert!(
+                (&y_f32 - &y_ref)?.abs()?.max_all()?.to_scalar::<f32>()? / scale < 5e-2,
+                "F32 mismatch at n={n} k={k} m={m}"
+            );
+
+            let y_bf16 = x
+                .to_dtype(DType::BF16)?
+                .apply_op1_no_bwd(qt.as_ref())?
+                .to_dtype(DType::F32)?;
+            assert!(
+                (&y_f32 - &y_bf16)?.abs()?.max_all()?.to_scalar::<f32>()? / scale < 3e-2,
+                "BF16 mismatch at n={n} k={k} m={m}"
+            );
+
+            let y_f16 = x
+                .to_dtype(DType::F16)?
+                .apply_op1_no_bwd(qt.as_ref())?
+                .to_dtype(DType::F32)?;
+            assert!(
+                (&y_f32 - &y_f16)?.abs()?.max_all()?.to_scalar::<f32>()? / scale < 3e-2,
+                "F16 mismatch at n={n} k={k} m={m}"
+            );
+        }
+
+        // 3D batched activations & non-zero layout start_offset (`narrow`) across F32/BF16/F16
+        let x3d = Tensor::rand(-1f32, 1f32, (2, 17, k), &dev)?;
+        let y3d = mm.forward(&x3d)?;
+        let y3d_ref = x3d
+            .reshape((34, k))?
+            .matmul(&deq_mat.t()?)?
+            .reshape((2, 17, n))?;
+        let scale3d = y3d_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+        assert!(
+            (&y3d - &y3d_ref)?.abs()?.max_all()?.to_scalar::<f32>()? / scale3d < 5e-2,
+            "3D F32 mismatch at n={n} k={k}"
+        );
+
+        let x_big = Tensor::rand(-1f32, 1f32, (24, k), &dev)?;
+        let x_off = x_big.narrow(0, 5, 16)?;
+        assert!(x_off.layout().start_offset() > 0);
+        let y_off_ref = x_off.matmul(&deq_mat.t()?)?;
+        let scale_off = y_off_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+        for dt in [DType::F32, DType::BF16, DType::F16] {
+            let x_dt = x_big.to_dtype(dt)?.narrow(0, 5, 16)?;
+            assert!(x_dt.layout().start_offset() > 0);
+            let y_dt = x_dt.apply_op1_no_bwd(qt.as_ref())?.to_dtype(DType::F32)?;
+            assert!(
+                (&y_dt - &y_off_ref)?.abs()?.max_all()?.to_scalar::<f32>()? / scale_off < 5e-2,
+                "offset {dt:?} mismatch at n={n} k={k}"
+            );
+        }
+
+        // gemv_fused_shared_lhs with two distinct matrices across VNNI (m=1, 4) and AMX (m=16, 17, 32, 48)
+        let src2 = Tensor::rand(-1f32, 1f32, (32, k), &dev)?;
+        let qt2 = quantized::QTensor::quantize(&src2, GgmlDType::Q4K)?;
+        let deq_mat2 = qt2.dequantize(&dev)?;
+        for m in [1usize, 4, 16, 17, 32, 48] {
+            let x_raw = Tensor::rand(-1f32, 1f32, (m + 3, k), &dev)?;
+            let x_slice = x_raw.narrow(0, 2, m)?;
+            if let Some(fused) =
+                quantized::QTensor::gemv_fused_shared_lhs(&[qt.as_ref(), &qt2], &x_slice)?
+            {
+                assert_eq!(fused.len(), 2);
+                let ref0 = x_slice.matmul(&deq_mat.t()?)?;
+                let ref1 = x_slice.matmul(&deq_mat2.t()?)?;
+                let s0 = ref0.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+                let s1 = ref1.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+                assert!(
+                    (&fused[0] - &ref0)?.abs()?.max_all()?.to_scalar::<f32>()? / s0 < 5e-2,
+                    "fused[0] mismatch at m={m}"
+                );
+                assert!(
+                    (&fused[1] - &ref1)?.abs()?.max_all()?.to_scalar::<f32>()? / s1 < 5e-2,
+                    "fused[1] mismatch at m={m}"
+                );
+            }
+        }
+    }
+
+    // Non-divisible 2D Q4K shape (n = 17, not a multiple of 16) falls back cleanly to standard storage
+    let src_odd = Tensor::rand(-1f32, 1f32, (17, 256), &dev)?;
+    let qt_odd = quantized::QTensor::quantize(&src_odd, GgmlDType::Q4K)?;
+    assert_eq!(qt_odd.storage_size_in_bytes(), 17 * 144);
+    let deq_odd = qt_odd.dequantize(&dev)?;
+    let mm_odd = quantized::QMatMul::from_qtensor(qt_odd)?;
+    let x_odd = Tensor::rand(-1f32, 1f32, (19, 256), &dev)?;
+    let y_odd = mm_odd.forward(&x_odd)?;
+    let y_odd_ref = x_odd.matmul(&deq_odd.t()?)?;
+    let s_odd = y_odd_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+    assert!(
+        (&y_odd - &y_odd_ref)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?
+            / s_odd
+            < 5e-2
+    );
+
+    // Undersized storage / raw_data must return Err cleanly rather than panicking
+    let short_storage =
+        quantized::QStorage::from_data(Cow::Owned(vec![0u8; 144]), &dev, GgmlDType::Q4K)?;
+    assert!(quantized::QTensor::new(short_storage, (32, 256)).is_err());
+    assert!(quantized::ggml_file::qtensor_from_ggml(
+        GgmlDType::Q4K,
+        &[0u8; 144],
+        vec![32, 256],
+        &dev
+    )
+    .is_err());
+
+    // Multi-thread concurrency on shared Arc<QTensor>
+    let shared_w = Tensor::rand(-1f32, 1f32, (64, 512), &dev)?;
+    let shared_qt = std::sync::Arc::new(quantized::QTensor::quantize(&shared_w, GgmlDType::Q4K)?);
+    let shared_ref = shared_qt.dequantize(&dev)?;
+    let shared_bytes = shared_qt.data()?.into_owned();
+    std::thread::scope(|s| {
+        for tid in 0..4usize {
+            let qt = shared_qt.clone();
+            let wref = shared_ref.clone();
+            let exp_bytes = &shared_bytes;
+            s.spawn(move || {
+                let m = if tid % 2 == 0 { 1 } else { 32 };
+                let mm = quantized::QMatMul::from_arc(qt.clone()).unwrap();
+                let x = Tensor::ones((m, 512), DType::F32, &Device::Cpu).unwrap();
+                let y = mm.forward(&x).unwrap();
+                let y_ref = x.matmul(&wref.t().unwrap()).unwrap();
+                let scale = y_ref
+                    .abs()
+                    .unwrap()
+                    .max_all()
+                    .unwrap()
+                    .to_scalar::<f32>()
+                    .unwrap()
+                    .max(1.0);
+                let diff = (&y - &y_ref)
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .max_all()
+                    .unwrap()
+                    .to_scalar::<f32>()
+                    .unwrap();
+                assert!(diff / scale < 5e-2);
+                assert_eq!(qt.data().unwrap().as_ref(), exp_bytes.as_slice());
+            });
+        }
+    });
+
+    Ok(())
+}
+
 test_device!(
     from_data_dequant_matches_canonical_when_caller_passes_cow_owned,
     from_data_dequant_matches_canonical_when_caller_passes_cow_owned_cpu,
@@ -1570,33 +1799,37 @@ test_device!(
     from_data_dequant_matches_canonical_when_caller_passes_cow_owned_metal
 );
 
-// Repacked aarch64 kernels must agree with the dequantized reference across the m tiers
-// that select different paths: 1 (gemv), 4/512 (tiled), 3 (per-row gemv), 23 (tiled + gemv tail).
+// Repacked kernels must agree with the dequantized reference across the m tiers that select
+// different paths: 1 (gemv), 4/512 (tiled), 3/15 (tail/sub-AMX), 16/17/48/80 (x86 AMX 16x32 tail),
+// and 31/32/33/64/96/128 (x86 AMX 32x32 macro-tiles), including odd 16-col n shapes (n = 48).
 #[test]
 fn qmatmul_repack_matches_reference_across_m() -> Result<()> {
     let dev = Device::Cpu;
-    let (k, n) = (512, 256);
-    for dtype in [
-        GgmlDType::Q4K,
-        GgmlDType::Q5K,
-        GgmlDType::Q6K,
-        GgmlDType::Q8_0,
-    ] {
-        let weight = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
-        let qtensor = quantized::QTensor::quantize(&weight, dtype)?;
-        let wref = qtensor.dequantize(&dev)?;
-        let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
-        for m in [1usize, 3, 4, 8, 23, 512] {
-            let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
-            let got = matmul.forward(&lhs)?;
-            let want = lhs.matmul(&wref.t()?)?;
-            let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
-            assert!(
-                diff / scale < 5e-2,
-                "{dtype:?} m={m}: rel diff {} too large",
-                diff / scale
-            );
+    for (k, n) in [(512, 256), (256, 48)] {
+        for dtype in [
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8_0,
+        ] {
+            let weight = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+            let qtensor = quantized::QTensor::quantize(&weight, dtype)?;
+            let wref = qtensor.dequantize(&dev)?;
+            let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
+            for m in [
+                1usize, 3, 4, 8, 15, 16, 17, 23, 31, 32, 33, 48, 64, 80, 96, 128, 512,
+            ] {
+                let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+                let got = matmul.forward(&lhs)?;
+                let want = lhs.matmul(&wref.t()?)?;
+                let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+                assert!(
+                    diff / scale < 5e-2,
+                    "{dtype:?} n={n} m={m}: rel diff {} too large",
+                    diff / scale
+                );
+            }
         }
     }
     Ok(())
@@ -1767,6 +2000,45 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
                 m as f64 / secs
             );
         }
+    }
+    Ok(())
+}
+
+// Cold-L3 prefill timing harness: rotates through 20 distinct 4096x4096 Q4K weight matrices
+// (~400 MiB of repacked AMX tiles > typical 105-320 MiB server Xeon L3 caches) so each forward
+// pass streams cold weights from DRAM like multi-layer LLM prefill. Run with:
+// cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cold_l3_cpu
+#[test]
+#[ignore]
+fn bench_qmatmul_prefill_cold_l3_cpu() -> Result<()> {
+    let dev = Device::Cpu;
+    let (n, k, ring_len) = (4096usize, 4096usize, 20usize);
+    let ring: Vec<quantized::QMatMul> = (0..ring_len)
+        .map(|idx| {
+            let data: Vec<f32> = (0..n * k)
+                .map(|i| ((((i + idx * 997) * 2654435761) % 1024) as f32 - 512.0) * 0.001953125)
+                .collect();
+            let w = Tensor::from_vec(data, (n, k), &dev)?;
+            quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, GgmlDType::Q4K)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for &m in &[16usize, 32, 48, 64, 96, 128, 256] {
+        let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+        for layer in &ring {
+            std::hint::black_box(layer.forward(&lhs)?);
+        }
+        let iters = ring_len * 2;
+        let start = std::time::Instant::now();
+        for i in 0..iters {
+            std::hint::black_box(ring[i % ring_len].forward(&lhs)?);
+        }
+        let secs = start.elapsed().as_secs_f64() / iters as f64;
+        println!(
+            "Cold-L3 Q4K ({ring_len}x {n}x{k}) m={m:>4}: {:>9.3} ms/call {:>7.1} GFLOP/s",
+            secs * 1e3,
+            (2.0 * m as f64 * n as f64 * k as f64) / (secs * 1e9)
+        );
     }
     Ok(())
 }
