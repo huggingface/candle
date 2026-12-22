@@ -4833,6 +4833,23 @@ fn test_slice() -> Result<()> {
     let actual = outputs.get("result").unwrap().to_vec2::<i64>()?;
     assert_eq!(actual, vec![vec![5i64, 7]]);
 
+    // Reversing an empty axis keeps it empty. Slices of the other axes still apply.
+    for (axes, starts, ends, steps) in [
+        ([0i64, 1], [-1i64, 0], [i64::MIN, 4], [-1i64, 2]),
+        ([1, -2], [0, -1], [4, i64::MIN], [2, -2]),
+    ] {
+        let dev = &Device::Cpu;
+        let inputs = HashMap::from([
+            ("data".to_string(), Tensor::zeros((0, 4), DType::I64, dev)?),
+            ("starts".to_string(), Tensor::new(&starts, dev)?),
+            ("ends".to_string(), Tensor::new(&ends, dev)?),
+            ("axes".to_string(), Tensor::new(&axes, dev)?),
+            ("steps".to_string(), Tensor::new(&steps, dev)?),
+        ]);
+        let outputs = simple_eval(&model, inputs)?;
+        assert_eq!(outputs["result"].dims(), &[0, 2]);
+    }
+
     /*
     data = [
         [1, 2, 3, 4],
