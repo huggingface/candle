@@ -4,7 +4,7 @@ extern crate intel_mkl_src;
 #[cfg(feature = "accelerate")]
 extern crate accelerate_src;
 
-use candle::{test_device, test_utils::to_vec3_round, Device, IndexOp, Result, Tensor};
+use candle::{test_device, test_utils::to_vec3_round, DType, Device, IndexOp, Result, Tensor};
 
 fn softmax(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
@@ -49,6 +49,28 @@ fn softmax(device: &Device) -> Result<()> {
             [[0.2, 0.1, 0.7], [0.4444, 0.1111, 0.4444]]
         ]
     );
+    Ok(())
+}
+
+fn softmax_last_dim_half(device: &Device) -> Result<()> {
+    // The fused kernel evaluates the half types in f32 and rounds once at the
+    // store, so it must match the f32 fused softmax of the same inputs to
+    // within one half-precision ulp of a value in [0, 1].
+    let x = Tensor::randn(0f32, 3.0, (8, 64), device)?;
+    for (dtype, tol) in [(DType::BF16, 4e-3f32), (DType::F16, 5e-4)] {
+        let xh = x.to_dtype(dtype)?;
+        let y = candle_nn::ops::softmax_last_dim(&xh)?.to_dtype(DType::F32)?;
+        let y_ref = candle_nn::ops::softmax_last_dim(&xh.to_dtype(DType::F32)?)?;
+        let d = (y - y_ref)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(
+            d <= tol,
+            "{dtype:?} softmax_last_dim: max abs diff {d} > {tol}"
+        );
+    }
     Ok(())
 }
 
@@ -369,6 +391,17 @@ test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
 test_device!(rope, rope_cpu, rope_gpu, rope_metal);
 test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
 test_device!(softmax, softmax_cpu, softmax_gpu, softmax_metal);
+// Not registered on Metal: its softmax kernel still takes exp in the half
+// type, so it does not meet the one-ulp bound.
+#[test]
+fn softmax_last_dim_half_cpu() -> Result<()> {
+    softmax_last_dim_half(&Device::Cpu)
+}
+#[cfg(feature = "cuda")]
+#[test]
+fn softmax_last_dim_half_gpu() -> Result<()> {
+    softmax_last_dim_half(&Device::new_cuda(0)?)
+}
 test_device!(rms_norm, rms_norm_cpu, rms_norm_gpu, rms_norm_metal);
 test_device!(rms_norml, rms_norml_cpu, rms_norml_gpu, rms_norml_metal);
 test_device!(
