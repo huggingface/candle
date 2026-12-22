@@ -9,6 +9,7 @@ struct Axis {
     stride: usize,
     dilation: usize,
     left: usize,
+    right: usize,
     output: usize,
 }
 
@@ -34,13 +35,22 @@ impl Axis {
             let start = i * self.stride;
             // Only taps in [first, end) refer to the unpadded input.
             let first = self.left.saturating_sub(start).div_ceil(self.dilation);
-            let end = (self.left + size - start)
-                .div_ceil(self.dilation)
-                .min(self.kernel);
+            let remaining = self.left + size - start;
+            let end = remaining.div_ceil(self.dilation).min(self.kernel);
             if first >= end {
                 bail!("pooling window contains no input values along axis {dim}")
             }
-            counts.push((end - first) as i64);
+            // A ceil-mode window may extend past the declared right pad.
+            // Positions added only by rounding never count toward the mean.
+            let count = if include_pad {
+                remaining
+                    .saturating_add(self.right)
+                    .div_ceil(self.dilation)
+                    .min(self.kernel)
+            } else {
+                end - first
+            };
+            counts.push(count as i64);
             for tap in 0..self.kernel {
                 if !max && !(first..end).contains(&tap) {
                     // AveragePool shares one zero slice between all padded taps.
@@ -78,7 +88,7 @@ impl Axis {
             } else {
                 values.max(taps)
             }
-        } else if !padded || include_pad {
+        } else if !padded || counts.iter().all(|&count| count as usize == self.kernel) {
             values.mean(taps)
         } else {
             let mut shape = vec![1; input.rank()];
@@ -134,7 +144,7 @@ fn pool_axes(node: &NodeProto, input: &Tensor) -> Result<Vec<Axis>> {
         if size == 0 {
             bail!("empty pooling input on spatial axis {i}")
         }
-        let (left, output) = match auto_pad {
+        let (left, right, output) = match auto_pad {
             "SAME_UPPER" | "SAME_LOWER" => {
                 let output = size.div_ceil(stride);
                 let remaining = size - (output - 1) * stride;
@@ -144,7 +154,7 @@ fn pool_axes(node: &NodeProto, input: &Tensor) -> Result<Vec<Axis>> {
                 } else {
                     total.div_ceil(2)
                 };
-                (left, output)
+                (left, total - left, output)
             }
             "VALID" | "NOTSET" => {
                 let (left, right) = pads.map_or((0, 0), |v| (v[i] as usize, v[i + n] as usize));
@@ -163,7 +173,7 @@ fn pool_axes(node: &NodeProto, input: &Tensor) -> Result<Vec<Axis>> {
                 }
                 // A ceil-mode window cannot start entirely in the right pad.
                 let output = ((padded - extent) / stride + 1).min(end.div_ceil(stride));
-                (left, output)
+                (left, right, output)
             }
             other => bail!("unsupported pooling auto_pad {other}"),
         };
@@ -172,6 +182,7 @@ fn pool_axes(node: &NodeProto, input: &Tensor) -> Result<Vec<Axis>> {
             stride,
             dilation,
             left,
+            right,
             output,
         });
     }

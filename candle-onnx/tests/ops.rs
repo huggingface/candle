@@ -996,6 +996,46 @@ fn test_average_pool_windows() -> Result<()> {
 }
 
 #[test]
+fn test_average_pool_ceil_divisor() -> Result<()> {
+    // The final window covers two input values, one declared pad and one
+    // position past the padded tensor. Only the declared pad can be counted.
+    let x = Tensor::new(&[[[0f32, 0., 0., 4., 8.]]], &Device::Cpu)?;
+    for (right_pad, include_pad, last) in [(0, 1, 6.), (1, 1, 4.), (1, 0, 6.)] {
+        let attrs = vec![
+            pool_ints("kernel_shape", &[4]),
+            pool_ints("strides", &[3]),
+            pool_ints("pads", &[0, right_pad]),
+            pool_int("ceil_mode", 1),
+            pool_int("count_include_pad", include_pad),
+        ];
+        let model = make_graph_helper("AveragePool", &["x"], &["y"], attrs);
+        let y = simple_eval(&model, HashMap::from([("x".into(), x.clone())]))?;
+        assert_eq!(y["y"].to_vec3::<f32>()?, [[[1., last]]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_average_pool_ceil_dilated_3d() -> Result<()> {
+    // The last window samples 24, 26, 28 and 30 along each axis. Position
+    // 32 is outside the input, and no padding has been declared.
+    let x = Tensor::ones((1, 1, 32, 32, 32), DType::F32, &Device::Cpu)?;
+    let attrs = vec![
+        pool_ints("kernel_shape", &[5; 3]),
+        pool_ints("strides", &[3; 3]),
+        pool_ints("dilations", &[2; 3]),
+        pool_int("ceil_mode", 1),
+        pool_int("count_include_pad", 1),
+    ];
+    let model = make_graph_helper("AveragePool", &["x"], &["y"], attrs);
+    let y = simple_eval(&model, HashMap::from([("x".into(), x)]))?;
+    assert_eq!(y["y"].dims(), &[1, 1, 9, 9, 9]);
+    assert_eq!(y["y"].min_all()?.to_scalar::<f32>()?, 1.);
+    assert_eq!(y["y"].max_all()?.to_scalar::<f32>()?, 1.);
+    Ok(())
+}
+
+#[test]
 fn test_pool_ceil_mode() -> Result<()> {
     let x = Tensor::arange(1f32, 17., &Device::Cpu)?.reshape((1, 1, 4, 4))?;
     let attrs = vec![
