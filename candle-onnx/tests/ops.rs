@@ -5725,6 +5725,97 @@ fn make_graph_helper(
     }))
 }
 
+fn run_resize_nearest(axes: Option<&[i64]>, parameter: Tensor) -> Result<Tensor> {
+    let mut attrs = vec![];
+    if let Some(axes) = axes {
+        attrs.push(AttributeProto {
+            name: "axes".into(),
+            r#type: AttributeType::Ints.into(),
+            ints: axes.to_vec(),
+            ..Default::default()
+        });
+    }
+    let (name, inputs) = if parameter.dtype() == DType::I64 {
+        ("sizes", vec![INPUT_X, "", "", "sizes"])
+    } else {
+        ("scales", vec![INPUT_X, "", "scales"])
+    };
+    let model = make_graph_helper("Resize", &inputs, &[OUTPUT_Z], attrs);
+    let x = Tensor::new(&[[[[1f32, 2., 3.], [4., 5., 6.]]]], &Device::Cpu)?;
+    let values = HashMap::from([(INPUT_X.into(), x), (name.into(), parameter)]);
+    Ok(simple_eval(&model, values)?[OUTPUT_Z].clone())
+}
+
+#[test]
+fn test_resize_nearest_scales_axes() -> Result<()> {
+    for (axes, scales) in [
+        ([2, 3], [2f32, 3.]),
+        ([3, 2], [3., 2.]),
+        ([-1, -2], [3., 2.]),
+    ] {
+        let out = run_resize_nearest(Some(&axes), Tensor::new(&scales, &Device::Cpu)?)?;
+        assert_eq!(out.dims(), &[1, 1, 4, 9]);
+        let first = vec![1f32, 1., 1., 2., 2., 2., 3., 3., 3.];
+        let last = vec![4f32, 4., 4., 5., 5., 5., 6., 6., 6.];
+        assert_eq!(
+            out.reshape((4, 9))?.to_vec2::<f32>()?,
+            vec![first.clone(), first, last.clone(), last]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_sizes_axes() -> Result<()> {
+    let sizes = Tensor::new(&[4i64, 3], &Device::Cpu)?;
+    let out = run_resize_nearest(Some(&[3, 2]), sizes)?;
+    assert_eq!(out.dims(), &[1, 1, 3, 4]);
+    // The middle output row is halfway between the two input rows. Prefer the first.
+    assert_eq!(
+        out.flatten_all()?.to_vec1::<f32>()?,
+        [1., 2., 2., 3., 1., 2., 2., 3., 4., 5., 5., 6.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_fractional_scale() -> Result<()> {
+    // A scale of 0.8 picks columns 0 and 1. Recomputing it from 2 / 3 picks 0 and 2.
+    let scales = Tensor::new(&[1f32, 1., 1., 0.8], &Device::Cpu)?;
+    let out = run_resize_nearest(None, scales)?;
+    assert_eq!(out.dims(), &[1, 1, 2, 2]);
+    assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, [1., 2., 4., 5.]);
+
+    // The scale still applies when floor(3 * 1.3) leaves the width unchanged.
+    let out = run_resize_nearest(Some(&[3]), Tensor::new(&[1.3f32], &Device::Cpu)?)?;
+    assert_eq!(
+        out.flatten_all()?.to_vec1::<f32>()?,
+        [1., 2., 2., 4., 5., 5.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_sizes_tie() -> Result<()> {
+    let model = make_graph_helper("Resize", &[INPUT_X, "", "", "sizes"], &[OUTPUT_Z], vec![]);
+    let x = Tensor::arange(0f32, 14., &Device::Cpu)?.reshape((1, 1, 1, 14))?;
+    let sizes = Tensor::new(&[1i64, 1, 1, 19], &Device::Cpu)?;
+    let inputs = HashMap::from([(INPUT_X.into(), x), ("sizes".into(), sizes)]);
+    let out = simple_eval(&model, inputs)?;
+    // Using a rounded float32 scale of 19 / 14 moves this tie just above 6.5.
+    assert_eq!(out[OUTPUT_Z].flatten_all()?.to_vec1::<f32>()?[9], 6.);
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_invalid_axes() -> Result<()> {
+    let scales = Tensor::new(&[2f32, 3.], &Device::Cpu)?;
+    for axes in [&[3i64][..], &[2, -2], &[0, 4]] {
+        assert!(run_resize_nearest(Some(axes), scales.clone()).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn test_expand_dim_unchanged() -> Result<()> {
     // Create a manual graph for the Expand operation

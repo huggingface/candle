@@ -2316,32 +2316,76 @@ fn simple_eval_(
                     None
                 };
 
-                let output_dims = match (scales, sizes) {
-                    (Some(_), Some(_)) => {
-                        bail!("Scales and sizes cannot both be set for Resize operation")
-                    }
-                    (Some(scales_tensor), None) => {
-                        let scale_values = scales_tensor.to_vec1::<f32>()?;
-                        input
-                            .dims()
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &d)| (d as f32 * scale_values[i]) as usize)
-                            .collect::<Vec<_>>()
-                    }
-                    (None, Some(sizes_tensor)) => sizes_tensor
-                        .to_vec1::<i64>()?
-                        .iter()
-                        .map(|&d| d as usize)
-                        .collect::<Vec<_>>(),
-                    (None, None) => bail!("Either scales or sizes should be present"),
-                };
-
                 let coordinate_transformation_mode =
                     get_attr_opt::<str>(node, "coordinate_transformation_mode")?
                         .unwrap_or("half_pixel");
-                // Interpolation mode: nearest, linear, or cubic.
                 let mode = get_attr_opt::<str>(node, "mode")?.unwrap_or("nearest");
+                let half_pixel_nearest =
+                    mode == "nearest" && coordinate_transformation_mode == "half_pixel";
+                let policy =
+                    get_attr_opt::<str>(node, "keep_aspect_ratio_policy")?.unwrap_or("stretch");
+                if policy != "stretch" {
+                    bail!("Unsupported Resize keep_aspect_ratio_policy: {policy}")
+                }
+                let axes = get_attr_opt::<[i64]>(node, "axes")?;
+                if axes.is_some() && !half_pixel_nearest {
+                    bail!("Resize with axes requires half_pixel nearest interpolation")
+                }
+                let axes = axes.unwrap_or(&[0, 1, 2, 3]);
+
+                // An empty scales tensor is used as a placeholder for sizes in opset 11.
+                let scales = scales.filter(|s| s.elem_count() != 0);
+                let scales_vec = scales.map(|s| s.to_vec1::<f32>()).transpose()?;
+                let sizes_vec = sizes.map(|s| s.to_vec1::<i64>()).transpose()?;
+                let count = match (&scales_vec, &sizes_vec) {
+                    (Some(v), None) => v.len(),
+                    (None, Some(v)) => v.len(),
+                    _ => bail!("Resize expects exactly one of scales or sizes"),
+                };
+                if count != axes.len() {
+                    bail!(
+                        "Resize expected {} scales or sizes, got {count}",
+                        axes.len()
+                    )
+                }
+
+                let mut output_dims = input.dims().to_vec();
+                let mut factors = [None; 4];
+                let mut seen = [false; 4];
+                for (i, &axis) in axes.iter().enumerate() {
+                    let axis = input.normalize_axis(axis)?;
+                    if seen[axis] {
+                        bail!("Duplicate Resize axis {axis}")
+                    }
+                    seen[axis] = true;
+                    let before = input.dim(axis)?;
+                    if let Some(scales) = &scales_vec {
+                        let scale = scales[i];
+                        if !scale.is_finite() || scale <= 0. {
+                            bail!("Invalid Resize scale {scale}")
+                        }
+                        output_dims[axis] = (before as f32 * scale) as usize;
+                        factors[axis] = Some(scale);
+                    } else if let Some(sizes) = &sizes_vec {
+                        let size = usize::try_from(sizes[i]).map_err(candle::Error::wrap)?;
+                        if before == 0 && size != 0 {
+                            bail!("Cannot resize an empty axis to a non-empty axis")
+                        }
+                        output_dims[axis] = size;
+                    }
+                }
+
+                if half_pixel_nearest {
+                    let rounding =
+                        get_attr_opt::<str>(node, "nearest_mode")?.unwrap_or("round_prefer_floor");
+                    if rounding != "round_prefer_floor" {
+                        bail!("Unsupported nearest_mode for resize: {rounding}")
+                    }
+                    let output = resize_nearest_half_pixel(input, &output_dims, &factors)?;
+                    values.insert(node.output[0].clone(), output);
+                    continue;
+                }
+
                 // How to determine the "nearest" pixel in nearest interpolation mode.
                 let nearest_mode =
                     get_attr_opt::<str>(node, "nearest_mode")?.unwrap_or("round_prefer_floor");
@@ -2575,6 +2619,38 @@ fn simple_eval_(
             Some(value) => Ok((output.name.clone(), value)),
         })
         .collect()
+}
+
+fn resize_nearest_half_pixel(
+    input: &Tensor,
+    dims: &[usize],
+    factors: &[Option<f32>],
+) -> Result<Tensor> {
+    if dims.contains(&0) {
+        return Tensor::zeros(dims, input.dtype(), input.device());
+    }
+    let mut output = input.contiguous()?;
+    for (axis, (&size, &scale)) in dims.iter().zip(factors).enumerate() {
+        let before = input.dim(axis)?;
+        if scale == Some(1.) || (scale.is_none() && before == size) {
+            continue;
+        }
+        let indices = (0..size)
+            .map(|i| {
+                // half_pixel maps i to (i + 0.5) / scale - 0.5. For nearest
+                // with ties rounded down, this simplifies to ceil((i + 0.5) / scale) - 1.
+                let position = match scale {
+                    Some(scale) => ((i as f32 + 0.5) / scale) as f64,
+                    // Multiply before dividing to avoid rounding the ratio at half-way ties.
+                    None => (i as f64 + 0.5) * before as f64 / size as f64,
+                };
+                ((position.ceil() - 1.) as usize).min(before - 1) as i64
+            })
+            .collect();
+        let indices = Tensor::from_vec(indices, size, input.device())?;
+        output = output.index_select(&indices, axis)?;
+    }
+    Ok(output)
 }
 
 fn broadcast_shape(shape_a: &[usize], shape_b: &[usize]) -> Result<Vec<usize>> {
