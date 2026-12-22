@@ -869,111 +869,125 @@ fn simple_eval_(
                 values.insert(node.output[0].clone(), output);
             }
             "Conv" => {
-                // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Conv
-                let dilations = get_attr_opt::<[i64]>(node, "dilations")?;
-                let groups = get_attr_opt::<i64>(node, "group")?.copied().unwrap_or(1);
-                let _kernel_shape = get_attr_opt::<[i64]>(node, "kernel_shape")?;
-                let pads = get_attr_opt::<[i64]>(node, "pads")?;
-                let strides = get_attr_opt::<[i64]>(node, "strides")?;
-                let auto_pad = get_attr_opt::<str>(node, "auto_pad")?;
-                match auto_pad {
-                    None | Some("NOTSET") => (),
-                    Some(s) => bail!("unsupported auto_pad {s}"),
-                };
-                let xs = get(&node.input[0])?;
+                // https://onnx.ai/onnx/operators/onnx__Conv.html
+                let input = get(&node.input[0])?;
                 let ws = get(&node.input[1])?;
-                let ys = match ws.rank() {
-                    3 => {
-                        let (pads, xs) = match pads {
-                            None => (0, xs.clone()),
-                            Some([p]) => (*p as usize, xs.clone()),
-                            Some([p1, p2]) => {
-                                if p1 != p2 {
-                                    (0usize, xs.pad_with_zeros(2, *p1 as usize, *p2 as usize)?)
-                                } else {
-                                    (*p1 as usize, xs.clone())
-                                }
-                            }
-                            Some(pads) => {
-                                bail!("more pads than expected in conv1d {pads:?} {}", node.name)
-                            }
-                        };
-                        let strides = match strides {
-                            None => 1,
-                            Some([p]) => *p as usize,
-                            Some(s) => {
-                                bail!("more strides than expected in conv1d {s:?} {}", node.name)
-                            }
-                        };
-                        let dilations = match dilations {
-                            None => 1,
-                            Some([p]) => *p as usize,
-                            Some(s) => {
-                                bail!("more dilations than expected in conv1d {s:?} {}", node.name)
-                            }
-                        };
-                        xs.conv1d(ws, pads, strides, dilations, groups as usize)?
-                    }
-                    4 => {
-                        let (pads, xs) = match pads {
-                            None => (0, xs.clone()),
-                            Some([p]) => (*p as usize, xs.clone()),
-                            Some(&[p1, p2, p3, p4]) => {
-                                let p1 = p1 as usize;
-                                let p2 = p2 as usize;
-                                let p3 = p3 as usize;
-                                let p4 = p4 as usize;
-                                if p1 != p2 || p1 != p3 || p1 != p4 {
-                                    (0, xs.pad_with_zeros(2, p1, p3)?.pad_with_zeros(3, p2, p4)?)
-                                } else {
-                                    (p1, xs.clone())
-                                }
-                            }
-                            Some(pads) => {
-                                bail!("more pads than expected in conv2d {pads:?} {}", node.name)
-                            }
-                        };
-                        let strides = match strides {
-                            None => 1,
-                            Some([p]) => *p as usize,
-                            Some([p1, p2]) => {
-                                if p1 != p2 {
-                                    bail!(
-                                        "strides have to be the same on both axis {pads:?} {}",
-                                        node.name
-                                    )
-                                }
-                                *p1 as usize
-                            }
-                            Some(s) => {
-                                bail!("more strides than expected in conv2d {s:?} {}", node.name)
-                            }
-                        };
-                        let dilations = match dilations {
-                            None => 1,
-                            Some([p]) => *p as usize,
-                            Some([p1, p2]) => {
-                                if p1 != p2 {
-                                    bail!(
-                                        "dilations have to be the same on both axis {pads:?} {}",
-                                        node.name
-                                    )
-                                }
-                                *p1 as usize
-                            }
-                            Some(s) => {
-                                bail!("more dilations than expected in conv2d {s:?} {}", node.name)
-                            }
-                        };
-                        xs.conv2d(ws, pads, strides, dilations, groups as usize)?
-                    }
-                    rank => bail!(
-                        "unsupported rank for weight matrix {rank} in conv {}",
-                        node.name
-                    ),
+                if input.rank() != ws.rank() || !matches!(ws.rank(), 3 | 4) {
+                    bail!("Conv expects matching 1D or 2D input and weights")
+                }
+                let rank = ws.rank() - 2;
+                let groups = get_attr_opt::<i64>(node, "group")?.copied().unwrap_or(1);
+                let groups = usize::try_from(groups).map_err(candle::Error::wrap)?;
+                if groups == 0
+                    || ws.dim(0)? % groups != 0
+                    || ws.dim(1)?.checked_mul(groups) != Some(input.dim(1)?)
+                {
+                    bail!("Conv has incompatible input channels, output channels and group")
+                }
+                let spatial = |name: &str| match get_attr_opt::<[i64]>(node, name)? {
+                    None => Ok([1usize; 2]),
+                    Some([v]) if *v > 0 => Ok([*v as usize; 2]),
+                    Some([h, w]) if rank == 2 && *h > 0 && *w > 0 => Ok([*h as usize, *w as usize]),
+                    _ => bail!("Invalid Conv {name}"),
                 };
-                let ys = if node.input.len() > 2 {
-                    let bs = get(&node.input[2])?;
+                let strides = spatial("strides")?;
+                let dilations = spatial("dilations")?;
+                let auto_pad = get_attr_opt::<str>(node, "auto_pad")?.unwrap_or("NOTSET");
+                let mut pads = vec![0usize; 2 * rank];
+                if let Some(explicit) = get_attr_opt::<[i64]>(node, "pads")? {
+                    if auto_pad != "NOTSET" {
+                        bail!("Conv cannot specify both pads and auto_pad")
+                    }
+                    match explicit {
+                        [p] if *p >= 0 => pads.fill(*p as usize),
+                        v if v.len() == pads.len() => {
+                            for (dst, &p) in pads.iter_mut().zip(v) {
+                                *dst = usize::try_from(p).map_err(candle::Error::wrap)?;
+                            }
+                        }
+                        _ => bail!("Invalid Conv pads {explicit:?}"),
+                    }
+                }
+                let mut windows = [1; 2];
+                for i in 0..rank {
+                    let size = input.dim(i + 2)?;
+                    let kernel = ws.dim(i + 2)?;
+                    if size == 0 || kernel == 0 {
+                        bail!("Conv requires nonempty spatial dimensions")
+                    }
+                    let Some(window) = (kernel - 1)
+                        .checked_mul(dilations[i])
+                        .and_then(|n| n.checked_add(1))
+                    else {
+                        bail!("Conv kernel span overflow")
+                    };
+                    windows[i] = window;
+                    match auto_pad {
+                        "NOTSET" | "VALID" => (),
+                        "SAME_UPPER" | "SAME_LOWER" => {
+                            // The final window starts at floor((size - 1) / stride) * stride.
+                            let total = (window - 1).saturating_sub((size - 1) % strides[i]);
+                            pads[i] = if auto_pad == "SAME_LOWER" {
+                                total.div_ceil(2)
+                            } else {
+                                total / 2
+                            };
+                            pads[rank + i] = total - pads[i];
+                        }
+                        s => bail!("Unsupported Conv auto_pad {s}"),
+                    }
+                    let padded = size
+                        .checked_add(pads[i])
+                        .and_then(|n| n.checked_add(pads[rank + i]));
+                    if !matches!(padded, Some(n) if n >= window) {
+                        bail!("Invalid padded Conv input size on spatial axis {i}")
+                    }
+                }
+
+                // The native kernels take one scalar for each spatial parameter.
+                let uniform = strides[0] == strides[1] && dilations[0] == dilations[1];
+                let mut xs = input.clone();
+                let padding = if uniform && pads.iter().all(|&p| p == pads[0]) {
+                    pads[0]
+                } else {
+                    for i in 0..rank {
+                        xs = xs.pad_with_zeros(i + 2, pads[i], pads[rank + i])?;
+                    }
+                    0
+                };
+                let ys = if rank == 1 {
+                    xs.conv1d(ws, padding, strides[0], dilations[0], groups)?
+                } else if uniform {
+                    xs.conv2d(ws, padding, strides[0], dilations[0], groups)?
+                } else {
+                    // Unfold creates views. Sample each dilated window before packing
+                    // it, so we never compute positions that the stride discards.
+                    let (out_channels, channels, kh, kw) = ws.dims4()?;
+                    let batch = xs.dim(0)?;
+                    let mut patches = xs;
+                    for i in 0..2 {
+                        patches = patches.unfold(i + 2, windows[i], strides[i])?;
+                        if dilations[i] != 1 {
+                            patches = patches
+                                .unfold(i + 4, 1, dilations[i])?
+                                .squeeze(candle::D::Minus1)?;
+                        }
+                    }
+                    let (oh, ow) = (patches.dim(2)?, patches.dim(3)?);
+                    let depth = channels * kh * kw;
+                    // Batch the matrix multiplication by group, with one column
+                    // per output location and one row per output channel.
+                    let columns = patches
+                        .permute([1, 4, 5, 0, 2, 3])?
+                        .contiguous()?
+                        .reshape((groups, depth, batch * oh * ow))?;
+                    ws.reshape((groups, out_channels / groups, depth))?
+                        .matmul(&columns)?
+                        .reshape((out_channels, batch, oh, ow))?
+                        .transpose(0, 1)?
+                        .contiguous()?
+                };
+                let ys = if let Some(bs) = get_opt(2).transpose()? {
                     let mut bs_shape = vec![1; ys.rank()];
                     bs_shape[1] = bs.elem_count();
                     ys.broadcast_add(&bs.reshape(bs_shape)?)?
