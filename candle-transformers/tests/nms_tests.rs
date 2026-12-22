@@ -220,3 +220,41 @@ fn softnms_equal_confidence_overlap() -> Result<()> {
     assert!(bboxes[0][1].confidence < 0.5);
     Ok(())
 }
+
+#[test]
+fn softnms_compounds_decay_from_multiple_overlaps() -> Result<()> {
+    let bbox = |xmin: f32, xmax: f32, confidence: f32| Bbox {
+        xmin,
+        ymin: 0.0,
+        xmax,
+        ymax: 99.0,
+        confidence,
+        data: (),
+    };
+    // The 0.8 box is an exact duplicate of the 0.9 box (IoU 1.0) and also
+    // overlaps the 0.85 box with IoU 0.6, so both decays must apply to it.
+    let mut bboxes = vec![vec![
+        bbox(0.0, 99.0, 0.9),
+        bbox(0.0, 99.0, 0.8),
+        bbox(25.0, 124.0, 0.85),
+    ]];
+    soft_non_maximum_suppression(&mut bboxes, Some(0.5), Some(0.0), Some(0.5));
+
+    let decay = |iou: f32| (-iou * iou / 0.5).exp();
+    let confidences: Vec<f32> = bboxes[0].iter().map(|b| b.confidence).collect();
+    let expected = [0.9, 0.85 * decay(0.6), 0.8 * decay(1.0) * decay(0.6)];
+    for (got, want) in confidences.iter().zip(expected) {
+        assert!((got - want).abs() < 1e-5, "{confidences:?} != {expected:?}");
+    }
+
+    // With the default threshold the duplicate is suppressed: adding an
+    // overlapping box must never raise another box's score.
+    let mut bboxes = vec![vec![
+        bbox(0.0, 99.0, 0.9),
+        bbox(0.0, 99.0, 0.8),
+        bbox(25.0, 124.0, 0.85),
+    ]];
+    soft_non_maximum_suppression(&mut bboxes, Some(0.5), Some(0.1), Some(0.5));
+    assert_eq!(bboxes[0][2].confidence, 0.0);
+    Ok(())
+}

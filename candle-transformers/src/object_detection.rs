@@ -71,9 +71,9 @@ fn update_confidences<D>(
             let iou_val = iou(current_bbox, &bboxes_for_class[index]);
             if iou_val > iou_threshold {
                 // Decay calculation from page 4 of: https://arxiv.org/pdf/1704.04503
+                // Decays from every overlapping higher scored box compound.
                 let decay = (-iou_val * iou_val / sigma).exp();
-                let updated_confidence = bboxes_for_class[index].confidence * decay;
-                updated_confidences[index] = updated_confidence;
+                updated_confidences[index] *= decay;
             }
         }
     }
