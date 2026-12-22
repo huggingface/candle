@@ -107,8 +107,20 @@ impl TensorInfo {
                 "tensor needs {size_in_bytes} bytes at offset {tensor_start}, only {remaining} remaining in file"
             )
         }
-        let mut raw_data = vec![0u8; size_in_bytes];
         reader.seek(std::io::SeekFrom::Start(tensor_start))?;
+        #[cfg(target_arch = "x86_64")]
+        if self.ggml_dtype == GgmlDType::Q4K
+            && matches!(device, Device::Cpu)
+            && !super::should_dequantize_all()
+        {
+            if let Ok((n, k)) = self.shape.dims2() {
+                if super::repack_x86::select(GgmlDType::Q4K, 1, n, k) {
+                    let repacked = super::repack_x86::RepackedQ4KX86::read_from_gguf(reader, n, k)?;
+                    return super::QTensor::from_repacked_q4k_x86(repacked, self.shape.clone());
+                }
+            }
+        }
+        let mut raw_data = vec![0u8; size_in_bytes];
         reader.read_exact(&mut raw_data)?;
         super::ggml_file::qtensor_from_ggml(
             self.ggml_dtype,

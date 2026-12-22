@@ -141,14 +141,25 @@ pub fn qtensor_from_ggml(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
-    let tensor_elems = dims.iter().product::<usize>();
+    let tensor_elems = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| crate::Error::Msg("ggml tensor element count overflow".into()))?;
     let block_size = ggml_dtype.block_size();
     if tensor_elems % block_size != 0 {
         crate::bail!(
             "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
         )
     }
-    let size_in_bytes = tensor_elems / block_size * ggml_dtype.type_size();
+    let size_in_bytes = (tensor_elems / block_size)
+        .checked_mul(ggml_dtype.type_size())
+        .ok_or_else(|| crate::Error::Msg("ggml tensor byte size overflow".into()))?;
+    if raw_data.len() < size_in_bytes {
+        crate::bail!(
+            "raw_data too small for {ggml_dtype:?} shape {dims:?}: got {} bytes, expected at least {size_in_bytes}",
+            raw_data.len()
+        );
+    }
 
     match ggml_dtype {
         GgmlDType::F32 => from_raw_data::<f32>(raw_data, size_in_bytes, dims, device),
@@ -176,6 +187,18 @@ pub fn qtensor_from_ggml(
             from_raw_data::<k_quants::BlockQ3K>(raw_data, size_in_bytes, dims, device)
         }
         GgmlDType::Q4K => {
+            #[cfg(target_arch = "x86_64")]
+            if matches!(device, Device::Cpu) && dims.len() == 2 && !super::should_dequantize_all() {
+                let (n, k) = (dims[0], dims[1]);
+                if super::repack_x86::select(GgmlDType::Q4K, 1, n, k) {
+                    let repacked = super::repack_x86::RepackedQ4KX86::from_raw_bytes(
+                        &raw_data[..size_in_bytes],
+                        n,
+                        k,
+                    )?;
+                    return super::QTensor::from_repacked_q4k_x86(repacked, dims);
+                }
+            }
             from_raw_data::<k_quants::BlockQ4K>(raw_data, size_in_bytes, dims, device)
         }
         GgmlDType::Q5K => {
