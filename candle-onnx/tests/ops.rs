@@ -4893,6 +4893,58 @@ fn test_slice() -> Result<()> {
 }
 
 #[test]
+fn test_lstm_optional_outputs() -> Result<()> {
+    let inputs = HashMap::from([
+        ("x".into(), Tensor::new(&[[[1f32]], [[2.]]], &Device::Cpu)?),
+        (
+            "w".into(),
+            Tensor::new(&[[[0f32], [0.], [0.], [1.]]], &Device::Cpu)?,
+        ),
+        (
+            "r".into(),
+            Tensor::zeros((1, 4, 1), DType::F32, &Device::Cpu)?,
+        ),
+    ]);
+    // All three gates are 0.5, and the cell candidate is tanh(x).
+    let c1 = 0.5 * 1f32.tanh();
+    let c2 = 0.5 * (c1 + 2f32.tanh());
+    let h2 = 0.5 * c2.tanh();
+    for outputs in [
+        &["", "h"][..],
+        &["", "", "c"],
+        &["", "h", "c"],
+        &["y", "", "c"],
+    ] {
+        let hidden_size = AttributeProto {
+            name: "hidden_size".into(),
+            r#type: AttributeType::Int.into(),
+            i: 1,
+            ..Default::default()
+        };
+        let mut model = make_graph_helper("LSTM", &["x", "w", "r"], outputs, vec![hidden_size]);
+        // Only the node uses placeholders for omitted outputs.
+        model
+            .graph
+            .as_mut()
+            .unwrap()
+            .output
+            .retain(|v| !v.name.is_empty());
+        let result = simple_eval(&model, inputs.clone())?;
+        for (name, expected) in [("h", h2), ("c", c2)] {
+            if outputs.contains(&name) {
+                assert_eq!(result[name].dims(), &[1, 1, 1]);
+                assert!((result[name].to_vec3::<f32>()?[0][0][0] - expected).abs() < 1e-6);
+            }
+        }
+        if outputs.contains(&"y") {
+            assert_eq!(result["y"].dims(), &[2, 1, 1, 1]);
+            assert!((result["y"].flatten_all()?.to_vec1::<f32>()?[1] - h2).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_lstm() -> Result<()> {
     // values generated from pytorch, so at least it's close enough to what pytorch does
     /*

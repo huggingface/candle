@@ -1999,22 +1999,19 @@ fn simple_eval_(
                 )?;
 
                 let mut lstm_state = candle_nn::rnn::LSTMState::new(h, c);
-                let mut h_acc = if node.output.first().map(String::as_str).unwrap_or("") != "" {
-                    Some(vec![])
-                } else {
-                    None
-                };
+                // An empty output name skips that optional slot, even if later outputs are present.
+                let output = |i: usize| node.output.get(i).filter(|name| !name.is_empty());
+                let mut h_acc = output(0).map(|name| (name, Vec::new()));
                 for t in 0..seq_length {
                     let x = x.get(t)?;
                     lstm_state = lstm.step(&x, &lstm_state)?;
-                    if let Some(h_acc) = &mut h_acc {
+                    if let Some((_, h_acc)) = &mut h_acc {
                         h_acc.push(lstm_state.clone());
                     }
                 }
 
                 assert_eq!(num_directions, 1, "if support for bidirectional is ever added, outputs will have to be concatenated, not simply reshaped");
-                if let Some(name) = node.output.first() {
-                    let h_acc = h_acc.as_ref().unwrap();
+                if let Some((name, ref h_acc)) = h_acc {
                     let h_acc = lstm.states_to_tensor(h_acc)?;
                     let h_acc = h_acc.reshape((
                         seq_length,
@@ -2024,7 +2021,7 @@ fn simple_eval_(
                     ))?;
                     values.insert(name.clone(), h_acc);
                 }
-                if let Some(name) = node.output.get(1) {
+                if let Some(name) = output(1) {
                     values.insert(
                         name.clone(),
                         lstm_state.h().reshape((
@@ -2034,7 +2031,7 @@ fn simple_eval_(
                         ))?,
                     );
                 }
-                if let Some(name) = node.output.get(2) {
+                if let Some(name) = output(2) {
                     values.insert(
                         name.clone(),
                         lstm_state.c().reshape((
