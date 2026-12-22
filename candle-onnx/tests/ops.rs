@@ -3600,6 +3600,104 @@ fn test_random_normal() -> Result<()> {
 
 // "Range"
 #[test]
+fn test_int32_initializers_and_cast() -> Result<()> {
+    let values = [-2i32, 0, 42, i32::MAX];
+    let typed = TensorProto {
+        data_type: DataType::Int32.into(),
+        dims: vec![2, 2],
+        int32_data: values.to_vec(),
+        ..Default::default()
+    };
+    let raw = TensorProto {
+        int32_data: vec![],
+        raw_data: values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ..typed.clone()
+    };
+    for proto in [typed, raw.clone()] {
+        let tensor = candle_onnx::eval::get_tensor(&proto, "x")?;
+        assert_eq!(tensor.to_vec2::<i32>()?, [[-2, 0], [42, i32::MAX]]);
+    }
+    let mut bad = raw;
+    bad.raw_data.push(1);
+    assert!(candle_onnx::eval::get_tensor(&bad, "x").is_err());
+
+    let to = AttributeProto {
+        name: "to".into(),
+        r#type: AttributeType::Int.into(),
+        i: DataType::Int32 as i64,
+        ..Default::default()
+    };
+    let cast = make_graph_helper("Cast", &["x"], &["y"], vec![to]);
+    let inputs = HashMap::from([("x".into(), Tensor::new(-7i64, &Device::Cpu)?)]);
+    assert_eq!(simple_eval(&cast, inputs)?["y"].to_scalar::<i32>()?, -7);
+    Ok(())
+}
+
+#[test]
+fn test_int32_scalar_gather_index() -> Result<()> {
+    let mut model = make_graph_helper("Gather", &["data", "index"], &["y"], vec![]);
+    model.graph.as_mut().unwrap().initializer.push(TensorProto {
+        name: "index".into(),
+        data_type: DataType::Int32.into(),
+        int32_data: vec![-1],
+        ..Default::default()
+    });
+    let inputs = HashMap::from([("data".into(), Tensor::new(&[3f32, 7.], &Device::Cpu)?)]);
+    assert_eq!(simple_eval(&model, inputs)?["y"].to_scalar::<f32>()?, 7.);
+    Ok(())
+}
+
+#[test]
+fn test_one_hot_integer_values() -> Result<()> {
+    let model = make_graph_helper("OneHot", &["x", "depth", "values"], &["y"], vec![]);
+    let inputs = HashMap::from([
+        ("x".into(), Tensor::new(&[1i32, -1, 0], &Device::Cpu)?),
+        ("depth".into(), Tensor::new(3f32, &Device::Cpu)?),
+        ("values".into(), Tensor::new(&[-1i32, 8], &Device::Cpu)?),
+    ]);
+    let outputs = simple_eval(&model, inputs)?;
+    assert_eq!(
+        outputs["y"].to_vec2::<i32>()?,
+        [[-1, 8, -1], [-1, -1, 8], [8, -1, -1]]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_range_preserves_type() -> Result<()> {
+    let model = make_graph_helper("Range", &["a", "b", "step"], &["y"], vec![]);
+    for dtype in [DType::F16, DType::I32] {
+        let scalar = |x: i32| Tensor::new(x, &Device::Cpu)?.to_dtype(dtype);
+        let inputs = HashMap::from([
+            ("a".into(), scalar(6)?),
+            ("b".into(), scalar(-1)?),
+            ("step".into(), scalar(-2)?),
+        ]);
+        let outputs = simple_eval(&model, inputs)?;
+        assert_eq!(outputs["y"].dtype(), dtype);
+        assert_eq!(
+            outputs["y"].to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            [6., 4., 2., 0.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_int32_range_near_limits() -> Result<()> {
+    let model = make_graph_helper("Range", &["a", "b", "step"], &["y"], vec![]);
+    for (a, b, step) in [(i32::MAX - 1, i32::MAX, 2), (i32::MIN + 1, i32::MIN, -2)] {
+        let inputs = HashMap::from([
+            ("a".into(), Tensor::new(a, &Device::Cpu)?),
+            ("b".into(), Tensor::new(b, &Device::Cpu)?),
+            ("step".into(), Tensor::new(step, &Device::Cpu)?),
+        ]);
+        assert_eq!(simple_eval(&model, inputs)?["y"].to_vec1::<i32>()?, [a]);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_range() -> Result<()> {
     // https://github.com/onnx/onnx/blob/main/docs/Operators.md#examples-113
     test(1., 5., 2., &[1., 3.])?;
