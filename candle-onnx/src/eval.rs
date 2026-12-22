@@ -1188,57 +1188,53 @@ fn simple_eval_(
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#pad
             "Pad" => {
-                let mode = get_attr_opt(node, "mode")?.unwrap_or("constant");
+                if !(2..=4).contains(&node.input.len()) {
+                    bail!("Pad expects data, pads, and optional constant_value and axes")
+                }
+                let mode = get_attr_opt::<str>(node, "mode")?.unwrap_or("constant");
                 let data = get(&node.input[0])?;
-                let pads = get(&node.input[1])?;
-                if node.input.len() > 2 {
-                    bail!(
-                        "unsupported number of inputs {} for Pad node {:?}, expected 2",
-                        node.input.len(),
-                        node.name
-                    );
-                }
-                if pads.rank() != 1 {
-                    bail!("Pad expects 'pads' input to be 1D vector: {pads:?}");
-                }
-                if pads.dim(0).unwrap() != 2 * data.rank() {
-                    bail!("Pad expects 'pads' input len to be 2 * rank of 'data' input: pads: {}, data rank: {}", pads, data.rank());
-                }
-
-                let pads = pads.to_vec1::<i64>()?;
-                let (pads_pre, pads_post) = pads.split_at(pads.len() / 2);
-
-                match mode {
-                    "reflect" => {
-                        let mut out = data.clone();
-                        for (i, &dim) in data.dims().iter().enumerate().rev() {
-                            if pads_pre[i] == 0 && pads_post[i] == 0 {
-                                continue;
-                            }
-                            fn zigzag(min: i64, max: i64) -> impl Iterator<Item = i64> {
-                                std::iter::repeat((min..max).chain((min + 1..=max).rev())).flatten()
-                            }
-                            let idx = if dim > 1 {
-                                let cycle_len = dim * 2 - 2;
-                                let skip = cycle_len - ((pads_pre[i] as usize) % cycle_len);
-                                let idx = zigzag(0, (dim - 1) as i64)
-                                    .skip(skip)
-                                    .take((pads_pre[i] as usize) + dim + (pads_post[i] as usize));
-                                Tensor::from_iter(idx, out.device())?
-                            } else {
-                                Tensor::full(0i64, (dim,), out.device())?
-                            };
-
-                            out = out.index_select(&idx, i)?;
-                        }
-
-                        values.insert(node.output[0].clone(), out);
+                let pads = get(&node.input[1])?.to_vec1::<i64>()?;
+                let axes = match get_opt(3).transpose()? {
+                    Some(t) if t.dtype() == DType::I32 => {
+                        t.to_vec1::<i32>()?.into_iter().map(i64::from).collect()
                     }
-                    _ => bail!(
-                        "unsupported 'mode' value {mode:?} for Pad node {:?}",
-                        node.name
-                    ),
+                    Some(t) => t.to_vec1::<i64>()?,
+                    None => (0..data.rank() as i64).collect(),
+                };
+                if pads.len() != 2 * axes.len() {
+                    bail!("Pad expects two pad lengths per axis")
                 }
+                let mut by_axis = vec![None; data.rank()];
+                for (i, axis) in axes.iter().enumerate() {
+                    let dim = data.normalize_axis(*axis)?;
+                    if by_axis[dim]
+                        .replace((pads[i], pads[i + axes.len()]))
+                        .is_some()
+                    {
+                        bail!("Duplicate Pad axis {dim}")
+                    }
+                }
+
+                let value = match mode {
+                    "constant" => Some(match get_opt(2).transpose()? {
+                        Some(t) if t.dtype() != data.dtype() => {
+                            bail!("Pad constant_value must have the same dtype as data")
+                        }
+                        Some(t) => t.reshape(())?.to_device(data.device())?,
+                        None => Tensor::zeros((), data.dtype(), data.device())?,
+                    }),
+                    "edge" | "wrap" | "reflect" => None,
+                    _ => bail!("Unsupported Pad mode {mode:?}"),
+                };
+                let mut out = data.clone();
+                for (dim, pair) in by_axis.into_iter().enumerate().rev() {
+                    if let Some((pre, post)) = pair {
+                        if pre != 0 || post != 0 {
+                            out = pad_axis(&out, dim, pre, post, mode, value.as_ref())?;
+                        }
+                    }
+                }
+                values.insert(node.output[0].clone(), out);
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#slice
             "Slice" => {
@@ -2628,4 +2624,85 @@ fn to_vec0_flexible<T: candle::WithDType>(t: &Tensor) -> Result<T> {
     } else {
         t.to_vec0::<T>()
     }
+}
+
+fn pad_axis(
+    data: &Tensor,
+    dim: usize,
+    pre: i64,
+    post: i64,
+    mode: &str,
+    constant: Option<&Tensor>,
+) -> Result<Tensor> {
+    let n = data.dim(dim)? as i64;
+    let Some(len) = pre
+        .checked_add(post)
+        .and_then(|v| n.checked_add(v))
+        .filter(|&len| len >= 0)
+    else {
+        bail!("Invalid Pad output length on axis {dim}")
+    };
+    if len == 0 && mode != "reflect" {
+        return data.narrow(dim, 0, 0);
+    }
+
+    // Negative pads crop the source before extending its edges. A constant
+    // pad can also consume part of the opposite pad when the crop exceeds n.
+    let start = pre.saturating_neg().clamp(0, n);
+    let end = n + post.min(0);
+    let extent = (end - start).max(0);
+    let left = pre.clamp(0, len);
+    let right = post.clamp(0, len);
+    if extent == 0 && constant.is_none() {
+        bail!("Pad {mode} has no values left on axis {dim}")
+    }
+    if left == 0 && right == 0 {
+        return data.narrow(dim, start as usize, extent as usize);
+    }
+
+    if let Some(value) = constant {
+        let fill = |length: i64| {
+            let mut shape = data.dims().to_vec();
+            shape[dim] = length as usize;
+            value.broadcast_as(shape)
+        };
+        let mut pieces = Vec::with_capacity(3);
+        if left > 0 {
+            pieces.push(fill(left)?);
+        }
+        if extent > 0 {
+            pieces.push(data.narrow(dim, start as usize, extent as usize)?);
+        }
+        if right > 0 {
+            pieces.push(fill(right)?);
+        }
+        return Tensor::cat(&pieces, dim);
+    }
+
+    let indices = match mode {
+        "edge" => Tensor::from_iter(
+            (0..len).map(|i| (i - left + start).clamp(start, end - 1)),
+            data.device(),
+        )?,
+        "wrap" => Tensor::from_iter(
+            (0..len).map(|i| start + (i - left).rem_euclid(extent)),
+            data.device(),
+        )?,
+        "reflect" => {
+            // Retain repeated reflection on uncropped axes. After a crop,
+            // ONNX Runtime limits each pad to the remaining extent minus one.
+            if extent == 1 || (extent < n && left.max(right) >= extent) {
+                bail!("invalid Pad reflect padding on axis {dim} of length {extent}")
+            }
+            let period = 2 * (extent - 1);
+            let idx = (start..end - 1)
+                .chain((start + 1..end).rev())
+                .cycle()
+                .skip((-left).rem_euclid(period) as usize)
+                .take(len as usize);
+            Tensor::from_iter(idx, data.device())?
+        }
+        _ => bail!("Unsupported Pad mode {mode:?}"),
+    };
+    data.contiguous()?.index_select(&indices, dim)
 }
