@@ -1720,60 +1720,33 @@ fn simple_eval_(
                 };
                 values.insert(node.output[0].clone(), output);
             }
-            "ArgMin" => {
+            op @ ("ArgMin" | "ArgMax") => {
                 let input = get(&node.input[0])?;
-                let axis_i64: i64 = get_attr_opt(node, "axis")?.copied().unwrap_or(0);
-                let rank_i64: i64 = input.rank().try_into().unwrap();
-                if axis_i64 < -rank_i64 || axis_i64 >= rank_i64 {
-                    bail!(
-                        "axis ({}) out of accepted range [-rank, rank-1] which was [{}, {}]",
-                        axis_i64,
-                        -rank_i64,
-                        rank_i64 - 1
-                    )
-                }
-                let axis = input.normalize_axis(axis_i64)?;
-                let keepdims: i64 = get_attr_opt(node, "keepdims")?.copied().unwrap_or(1);
-                let select_last_index: i64 = get_attr_opt(node, "select_last_index")?
-                    .copied()
-                    .unwrap_or(0);
-                if select_last_index == 1 {
-                    bail!("select_last_index for ArgMin is currently not supported")
-                }
-                let output = if keepdims == 1 {
-                    input.argmin_keepdim(axis)?
+                let axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(0);
+                let axis = input.normalize_axis(axis)?;
+                let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1) == 1;
+                let select_last =
+                    get_attr_opt::<i64>(node, "select_last_index")?.copied() == Some(1);
+
+                // The first extremum along the reversed axis is the last in the original input.
+                let input = if select_last {
+                    input.contiguous()?.flip(&[axis])?
                 } else {
-                    input.argmin(axis)?
+                    input.clone()
+                };
+                let indices = match (op, keepdims) {
+                    ("ArgMin", true) => input.argmin_keepdim(axis)?,
+                    ("ArgMin", false) => input.argmin(axis)?,
+                    (_, true) => input.argmax_keepdim(axis)?,
+                    (_, false) => input.argmax(axis)?,
                 }
                 .to_dtype(DType::I64)?;
-                values.insert(node.output[0].clone(), output);
-            }
-            "ArgMax" => {
-                let input = get(&node.input[0])?;
-                let axis_i64: i64 = get_attr_opt(node, "axis")?.copied().unwrap_or(0);
-                let rank_i64: i64 = input.rank().try_into().unwrap();
-                if axis_i64 < -rank_i64 || axis_i64 >= rank_i64 {
-                    bail!(
-                        "axis ({}) out of accepted range [-rank, rank-1] which was [{}, {}]",
-                        axis_i64,
-                        -rank_i64,
-                        rank_i64 - 1
-                    )
-                }
-                let axis = input.normalize_axis(axis_i64)?;
-                let keepdims: i64 = get_attr_opt(node, "keepdims")?.copied().unwrap_or(1);
-                let select_last_index: i64 = get_attr_opt(node, "select_last_index")?
-                    .copied()
-                    .unwrap_or(0);
-                if select_last_index == 1 {
-                    bail!("select_last_index for ArgMin is currently not supported")
-                }
-                let output = if keepdims == 1 {
-                    input.argmax_keepdim(axis)?
+                let output = if select_last {
+                    let last = Tensor::new(input.dim(axis)? as i64 - 1, input.device())?;
+                    last.broadcast_sub(&indices)?
                 } else {
-                    input.argmax(axis)?
-                }
-                .to_dtype(DType::I64)?;
+                    indices
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "LeakyRelu" => {
