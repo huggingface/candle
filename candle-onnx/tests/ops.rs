@@ -946,11 +946,145 @@ fn test_flatten_operation() -> Result<()> {
 
 // Below are ops that are implemented but not tested yet
 
-// "MaxPool"
-// #[test]
+fn pool_ints(name: &str, values: &[i64]) -> AttributeProto {
+    AttributeProto {
+        name: name.into(),
+        r#type: AttributeType::Ints.into(),
+        ints: values.to_vec(),
+        ..Default::default()
+    }
+}
 
-// "AveragePool"
-// #[test]
+fn pool_int(name: &str, i: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.into(),
+        r#type: AttributeType::Int.into(),
+        i,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_average_pool_windows() -> Result<()> {
+    let x = Tensor::arange(1f32, 7., &Device::Cpu)?.reshape((1, 1, 6))?;
+    let run = |mut attrs: Vec<_>| -> Result<Vec<f32>> {
+        attrs.push(pool_ints("kernel_shape", &[3]));
+        let model = make_graph_helper("AveragePool", &["x"], &["y"], attrs);
+        let result = simple_eval(&model, HashMap::from([("x".into(), x.clone())]))?;
+        result["y"].flatten_all()?.to_vec1::<f32>()
+    };
+    for (padding, expected) in [("SAME_UPPER", [3., 4., 5.]), ("SAME_LOWER", [2., 3., 4.])] {
+        let y = run(vec![
+            pool_ints("strides", &[2]),
+            pool_ints("dilations", &[2]),
+            AttributeProto {
+                name: "auto_pad".into(),
+                r#type: AttributeType::String.into(),
+                s: padding.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        ])?;
+        assert_eq!(y, expected);
+    }
+    let pads = pool_ints("pads", &[1, 0]);
+    assert_eq!(run(vec![pads.clone()])?, [1.5, 2., 3., 4., 5.]);
+    assert_eq!(
+        run(vec![pads, pool_int("count_include_pad", 1)])?,
+        [1., 2., 3., 4., 5.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_pool_ceil_mode() -> Result<()> {
+    let x = Tensor::arange(1f32, 17., &Device::Cpu)?.reshape((1, 1, 4, 4))?;
+    let attrs = vec![
+        pool_ints("kernel_shape", &[3, 3]),
+        pool_ints("strides", &[2, 2]),
+        pool_int("ceil_mode", 1),
+    ];
+    let model = make_graph_helper("AveragePool", &["x"], &["y"], attrs);
+    let result = simple_eval(&model, HashMap::from([("x".into(), x)]))?;
+    assert_eq!(result["y"].dims(), &[1, 1, 2, 2]);
+    assert_eq!(
+        result["y"].flatten_all()?.to_vec1::<f32>()?,
+        [6., 7.5, 12., 13.5]
+    );
+
+    // A final window starting entirely in the right pad must be dropped.
+    let x = Tensor::new(&[[[1f32, 2.]]], &Device::Cpu)?;
+    let attrs = vec![
+        pool_ints("kernel_shape", &[3]),
+        pool_ints("strides", &[3]),
+        pool_ints("pads", &[1, 1]),
+        pool_int("ceil_mode", 1),
+    ];
+    let model = make_graph_helper("MaxPool", &["x"], &["y"], attrs);
+    let result = simple_eval(&model, HashMap::from([("x".into(), x)]))?;
+    assert_eq!(result["y"].to_vec3::<f32>()?, [[[2.]]]);
+    Ok(())
+}
+
+#[test]
+fn test_max_pool_indices() -> Result<()> {
+    // Padding must never win, even on ties. Indices include the channel offset.
+    let x = Tensor::from_slice(
+        &[-3f32, -2., -4., -1., -5., -6., 0., 0., 0., 0., 0., 0.],
+        (1, 2, 2, 3),
+        &Device::Cpu,
+    )?;
+    for (order, expected) in [
+        (0, [0, 1, 1, 3, 3, 1, 6, 6, 7, 6, 6, 7]),
+        (1, [0, 2, 2, 1, 1, 2, 6, 6, 8, 6, 6, 8]),
+    ] {
+        let attrs = vec![
+            pool_ints("kernel_shape", &[2, 2]),
+            pool_ints("pads", &[1, 1, 0, 0]),
+            pool_int("storage_order", order),
+        ];
+        let model = make_graph_helper("MaxPool", &["x"], &["y", "indices"], attrs);
+        let result = simple_eval(&model, HashMap::from([("x".into(), x.clone())]))?;
+        assert_eq!(result["indices"].dims(), result["y"].dims());
+        assert_eq!(result["indices"].flatten_all()?.to_vec1::<i64>()?, expected);
+        assert_eq!(
+            result["y"].flatten_all()?.to_vec1::<f32>()?,
+            [-3., -2., -2., -1., -1., -2., 0., 0., 0., 0., 0., 0.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pool_3d_dilation() -> Result<()> {
+    let x = Tensor::arange(0f32, 27., &Device::Cpu)?.reshape((1, 1, 3, 3, 3))?;
+    for (op, expected) in [("AveragePool", 13.), ("MaxPool", 26.)] {
+        let attrs = vec![
+            pool_ints("kernel_shape", &[2; 3]),
+            pool_ints("dilations", &[2; 3]),
+        ];
+        let model = make_graph_helper(op, &["x"], &["y"], attrs);
+        let result = simple_eval(&model, HashMap::from([("x".into(), x.clone())]))?;
+        assert_eq!(result["y"].dims(), &[1, 1, 1, 1, 1]);
+        assert_eq!(result["y"].flatten_all()?.to_vec1::<f32>()?, [expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pool_invalid_attributes() -> Result<()> {
+    let x = Tensor::zeros((1, 1, 4, 4), DType::F32, &Device::Cpu)?;
+    for bad in [
+        pool_ints("pads", &[-1, 0, 0, 0]),
+        pool_ints("dilations", &[0, 1]),
+        pool_ints("strides", &[1]),
+        pool_ints("strides", &[0, 1]),
+    ] {
+        let attrs = vec![pool_ints("kernel_shape", &[2, 2]), bad];
+        let model = make_graph_helper("AveragePool", &["x"], &["y"], attrs);
+        assert!(simple_eval(&model, HashMap::from([("x".into(), x.clone())])).is_err());
+    }
+    Ok(())
+}
 
 // "BatchNormalization"
 // #[test]
