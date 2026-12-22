@@ -12,6 +12,7 @@ pub fn dtype(dt: DataType) -> Option<DType> {
     match dt {
         DataType::Uint8 => Some(DType::U8),
         DataType::Uint32 => Some(DType::U32),
+        DataType::Int32 => Some(DType::I32),
         DataType::Int64 => Some(DType::I64),
         DataType::Float16 => Some(DType::F16),
         DataType::Float => Some(DType::F32),
@@ -192,21 +193,13 @@ fn get_attr_opt_owned<T: AttrOwned>(node: &onnx::NodeProto, name: &str) -> Resul
 pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
     let dims: Vec<usize> = t.dims.iter().map(|&x| x as usize).collect();
     match DataType::try_from(t.data_type) {
-        Ok(DataType::Int32) => {
-            if t.int32_data.is_empty() {
-                let len = t.raw_data.len() / 4;
-                let data: &[i32] =
-                    unsafe { std::slice::from_raw_parts(t.raw_data.as_ptr() as *const i32, len) };
-                let data = data.iter().map(|v| *v as i64).collect::<Vec<_>>();
-                Tensor::from_vec(data, len, &Device::Cpu)
-            } else {
-                let data = t.int32_data.iter().map(|v| *v as i64).collect::<Vec<_>>();
-                Tensor::from_vec(data, t.int32_data.len(), &Device::Cpu)
-            }
-        }
         Ok(dt) => match dtype(dt) {
             Some(dt) => {
-                if dt == DType::F32 && !t.float_data.is_empty() {
+                if dt == DType::I32 && !t.int32_data.is_empty() {
+                    Tensor::from_slice(&t.int32_data, dims.as_slice(), &Device::Cpu)
+                } else if dt == DType::I32 && t.raw_data.len() % 4 != 0 {
+                    bail!("invalid INT32 byte count for {name}")
+                } else if dt == DType::F32 && !t.float_data.is_empty() {
                     Tensor::from_slice(&t.float_data, dims.as_slice(), &Device::Cpu)
                 } else if dt == DType::F64 && !t.double_data.is_empty() {
                     Tensor::from_slice(&t.double_data, dims.as_slice(), &Device::Cpu)
@@ -655,7 +648,7 @@ fn simple_eval_(
             "Gather" => {
                 // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Gather
                 let xs = get(&node.input[0])?;
-                let indices = get(&node.input[1])?;
+                let indices = &get(&node.input[1])?.to_dtype(DType::I64)?;
                 let axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(0);
                 let axis = xs.normalize_axis(axis)?;
 
@@ -690,7 +683,7 @@ fn simple_eval_(
                     _ => {
                         // TODO: Provide an op to handle the ONNX generalized gather op ideally in a
                         // differentiable way.
-                        todo!("implement gather for {xs:?} {indices:?} axis {axis}")
+                        bail!("Gather does not support indices of rank {}", indices.rank())
                     }
                 };
                 values.insert(node.output[0].clone(), xs);
@@ -702,7 +695,7 @@ fn simple_eval_(
             // Use `torch.gather` for the validating/ verifying against the proper behaviour
             "GatherElements" => {
                 let data = get(&node.input[0])?;
-                let indices = get(&node.input[1])?;
+                let indices = &get(&node.input[1])?.to_dtype(DType::I64)?;
 
                 let rank = data.rank();
                 if rank != indices.rank() {
@@ -785,19 +778,27 @@ fn simple_eval_(
                 let output = match start.dtype() {
                     DType::U8 => arange_step!(u8),
                     DType::U32 => arange_step!(u32),
+                    // arange_step advances once past the final output element.
+                    DType::I32 => Tensor::arange_step(
+                        i64::from(to_vec0_flexible::<i32>(start)?),
+                        i64::from(to_vec0_flexible::<i32>(limit)?),
+                        i64::from(to_vec0_flexible::<i32>(delta)?),
+                        start.device(),
+                    )?
+                    .to_dtype(DType::I32)?,
                     DType::I64 => arange_step!(i64),
-                    DType::BF16 => arange_step!(f32),
-                    DType::F16 => arange_step!(f32),
+                    DType::BF16 | DType::F16 => Tensor::arange_step(
+                        to_vec0_flexible::<f32>(&start.to_dtype(DType::F32)?)?,
+                        to_vec0_flexible::<f32>(&limit.to_dtype(DType::F32)?)?,
+                        to_vec0_flexible::<f32>(&delta.to_dtype(DType::F32)?)?,
+                        start.device(),
+                    )?
+                    .to_dtype(start.dtype())?,
                     DType::F32 => arange_step!(f32),
                     DType::F64 => arange_step!(f64),
                     DType::F8E4M3 => arange_step!(f32),
-                    DType::I32
-                    | DType::I16
-                    | DType::F6E2M3
-                    | DType::F6E3M2
-                    | DType::F4
-                    | DType::F8E8M0 => {
-                        bail!("unsupported Range type i32/i16/f6e2m3/f6e3m2/f4/f8e8m0")
+                    DType::I16 | DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
+                        bail!("unsupported Range type i16/f6e2m3/f6e3m2/f4/f8e8m0")
                     }
                     dt => bail!("unsupported Range dtype {dt:?}"),
                 };
@@ -1114,7 +1115,6 @@ fn simple_eval_(
                 let input = get(&node.input[0])?;
                 let dt: i64 = *get_attr(node, "to")?;
                 let dtype = match DataType::try_from(dt as i32) {
-                    Ok(DataType::Int32) => DType::I64,
                     Ok(dt) => match dtype(dt) {
                         Some(dt) => dt,
                         None => {
@@ -1277,7 +1277,15 @@ fn simple_eval_(
                 }
 
                 let mut out = data.clone();
-                for (i, axis) in axes.to_vec1::<i64>()?.into_iter().enumerate() {
+                let starts = starts.to_dtype(DType::I64)?;
+                let ends = ends.to_dtype(DType::I64)?;
+                let steps = steps.to_dtype(DType::I64)?;
+                for (i, axis) in axes
+                    .to_dtype(DType::I64)?
+                    .to_vec1::<i64>()?
+                    .into_iter()
+                    .enumerate()
+                {
                     // All negative elements of axes are made non-negative by
                     // adding r to them, where r = rank(input).
                     let axis = if axis < 0 {
@@ -1908,8 +1916,11 @@ fn simple_eval_(
                         &seq_lens_default
                     }
                 };
-                let seq_lens_is_default =
-                    (seq_lens.to_vec1::<i64>()?.iter()).all(|e| *e as usize == seq_length);
+                let seq_lens_is_default = seq_lens
+                    .to_dtype(DType::I64)?
+                    .to_vec1::<i64>()?
+                    .iter()
+                    .all(|e| *e as usize == seq_length);
                 if !seq_lens_is_default {
                     bail!("LSTM currently only supports default value of seq_lens");
                 }
@@ -2118,8 +2129,11 @@ fn simple_eval_(
                         &seq_lens_default
                     }
                 };
-                let seq_lens_is_default =
-                    (seq_lens.to_vec1::<i64>()?.iter()).all(|e| *e as usize == seq_length);
+                let seq_lens_is_default = seq_lens
+                    .to_dtype(DType::I64)?
+                    .to_vec1::<i64>()?
+                    .iter()
+                    .all(|e| *e as usize == seq_length);
                 if !seq_lens_is_default {
                     bail!("RNN currently does not support variable-length sequences. All sequences must use the full sequence length of {}", seq_length);
                 }
@@ -2230,15 +2244,11 @@ fn simple_eval_(
                 let depth_tensor = get(&node.input[1])?;
                 let values_tensor = get(&node.input[2])?;
 
-                let depth = to_scalar_flexible::<i64>(depth_tensor)? as usize;
-                let values_vec = values_tensor.to_vec1::<f32>()?;
-                if values_vec.len() != 2 {
-                    return Err(candle::Error::Msg(
-                        "OneHot: expected 2-element values tensor".to_string(),
-                    ));
+                let depth = to_scalar_flexible::<i64>(&depth_tensor.to_dtype(DType::I64)?)?;
+                let depth = usize::try_from(depth).map_err(candle::Error::wrap)?;
+                if values_tensor.dims() != [2] {
+                    bail!("OneHot expects two values")
                 }
-                let off_value = values_vec[0];
-                let on_value = values_vec[1];
 
                 let mut axis = node
                     .attribute
@@ -2258,8 +2268,12 @@ fn simple_eval_(
                 }
 
                 let indices = indices.flatten_all()?;
-                let indices_vec = indices.to_vec1::<i64>()?;
-                let mut out = vec![off_value; depth * indices.elem_count()];
+                let indices_vec = indices.to_dtype(DType::I64)?.to_vec1::<i64>()?;
+                // Select the off/on entries directly so the output retains the values dtype.
+                let count = depth
+                    .checked_mul(indices.elem_count())
+                    .ok_or_else(|| candle::Error::Msg("OneHot shape overflow".into()))?;
+                let mut out = vec![0u32; count];
                 for (i, &index) in indices_vec.iter().enumerate() {
                     let idx = if index < 0 {
                         (index + depth as i64) as usize
@@ -2269,12 +2283,16 @@ fn simple_eval_(
                     if idx >= depth {
                         continue;
                     }
-                    out[i * depth + idx] = on_value;
+                    out[i * depth + idx] = 1;
                 }
 
                 let mut target_shape = orig_shape;
                 target_shape.push(depth);
-                let output = Tensor::from_vec(out, target_shape, indices.device())?;
+                let choices = Tensor::from_vec(out, count, values_tensor.device())?;
+                let output = values_tensor
+                    .contiguous()?
+                    .index_select(&choices, 0)?
+                    .reshape(target_shape)?;
 
                 let final_output = if axis as usize == output.rank() - 1 {
                     output
