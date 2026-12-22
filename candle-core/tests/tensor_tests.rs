@@ -489,6 +489,26 @@ fn var(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn sum_empty_dims(device: &Device) -> Result<()> {
+    let scalar = Tensor::new(-3f32, device)?;
+    for y in [scalar.sum([])?, scalar.sum_keepdim(())?, scalar.sum_all()?] {
+        assert_eq!(y.to_scalar::<f32>()?, -3.);
+    }
+
+    let view = Tensor::new(&[[1f32, -0., 3.], [4., 5., 6.]], device)?.t()?;
+    for y in [view.sum(())?, view.sum_keepdim([])?] {
+        let values = y.to_vec2::<f32>()?;
+        assert_eq!(values, [[1., 4.], [-0., 5.], [3., 6.]]);
+        assert_eq!(values[1][0].to_bits(), (-0f32).to_bits());
+    }
+
+    let empty = Tensor::zeros((2, 0, 3), DType::F32, device)?;
+    for y in [empty.sum([])?, empty.sum_keepdim(())?] {
+        assert_eq!(y.dims(), &[2, 0, 3]);
+    }
+    Ok(())
+}
+
 fn sum(device: &Device) -> Result<()> {
     let data = &[[[3u32, 1, 4], [1, 5, 9]], [[2, 1, 7], [8, 2, 8]]];
     let tensor = Tensor::new(data, device)?;
@@ -1884,6 +1904,12 @@ test_device!(broadcast, broadcast_cpu, broadcast_gpu, broadcast_metal);
 test_device!(slice_set, ss_cpu, ss_gpu, ss_metal);
 test_device!(cat, cat_cpu, cat_gpu, cat_metal);
 test_device!(sum, sum_cpu, sum_gpu, sum_metal);
+test_device!(
+    sum_empty_dims,
+    sum_empty_dims_cpu,
+    sum_empty_dims_gpu,
+    sum_empty_dims_metal
+);
 test_device!(min, min_cpu, min_gpu, min_metal);
 test_device!(max, max_cpu, max_gpu, max_metal);
 test_device!(argmax, argmax_cpu, argmax_gpu, argmax_metal);

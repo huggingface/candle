@@ -961,6 +961,9 @@ impl Tensor {
 
     fn sum_impl<D: Dims>(&self, sum_dims: D, keepdim: bool) -> Result<Self> {
         let sum_dims = sum_dims.to_indexes(self.shape(), "sum")?;
+        if sum_dims.is_empty() {
+            return Ok(self.clone());
+        }
         let storage = self
             .storage()
             .reduce_op(ReduceOp::Sum, self.layout(), &sum_dims)?;
@@ -1006,11 +1009,8 @@ impl Tensor {
         }
     }
 
-    /// Returns the sum of all elements in the input tensor. The sum is performed over all the
-    /// input dimensions.
-    ///
-    /// The resulting tensor has a shape that is similar to the shape of the input tensor, except
-    /// that the number of elements for each dimension index in `sum_dims` is 1.
+    /// Sums over the dimensions in `sum_dims`, keeping each reduced dimension at size 1.
+    /// An empty dimension list leaves the tensor unchanged.
     ///
     /// ```rust
     /// use candle_core::{Tensor, Device};
@@ -1027,9 +1027,8 @@ impl Tensor {
         self.sum_impl(sum_dims, true)
     }
 
-    /// Returns the sum of all elements in the input tensor. The sum is performed over all the
-    /// input dimensions and compared to `sum_keepdim` these dimensions are squeezed rather than
-    /// kept.
+    /// Sums over the dimensions in `sum_dims`, removing the reduced dimensions.
+    /// An empty dimension list leaves the tensor unchanged.
     pub fn sum<D: Dims>(&self, sum_dims: D) -> Result<Self> {
         self.sum_impl(sum_dims, false)
     }
