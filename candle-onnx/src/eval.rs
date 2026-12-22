@@ -736,7 +736,17 @@ fn simple_eval_(
                         .add(indices)?
                 };
 
-                values.insert(node.output[0].clone(), data.gather(indices, axis)?);
+                // GatherElements can index a prefix of each non-axis dimension.
+                // Match those extents before gather flattens the dimensions on
+                // either side of the axis, so its row and batch strides agree.
+                let mut data = data.clone();
+                for (dim, &len) in indices.dims().iter().enumerate() {
+                    if dim != axis && len < data.dims()[dim] {
+                        data = data.narrow(dim, 0, len)?;
+                    }
+                }
+                let output = data.contiguous()?.gather(indices, axis)?;
+                values.insert(node.output[0].clone(), output);
             }
             "Shape" => {
                 // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Shape
