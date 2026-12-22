@@ -4695,23 +4695,97 @@ fn test_if() -> Result<()> {
     Ok(())
 }
 
-fn reflect_pad(data: &Tensor, pads: &[i64]) -> Result<Tensor> {
-    let model = make_graph_helper(
-        "Pad",
-        &["data", "pads"],
-        &["y"],
-        vec![AttributeProto {
-            name: "mode".to_string(),
-            r#type: AttributeType::String.into(),
-            s: b"reflect".to_vec(),
-            ..Default::default()
-        }],
-    );
-    let inputs = HashMap::from([
+fn run_pad(
+    data: &Tensor,
+    pads: &[i64],
+    mode: &str,
+    value: Option<Tensor>,
+    axes: Option<Tensor>,
+) -> Result<Tensor> {
+    let mut inputs = HashMap::from([
         ("data".to_string(), data.clone()),
         ("pads".to_string(), Tensor::new(pads, data.device())?),
     ]);
+    let mut names = vec!["data", "pads"];
+    if let Some(value) = value {
+        names.push("value");
+        inputs.insert("value".into(), value);
+    } else if axes.is_some() {
+        names.push("");
+    }
+    if let Some(axes) = axes {
+        names.push("axes");
+        inputs.insert("axes".into(), axes);
+    }
+    let model = make_graph_helper(
+        "Pad",
+        &names,
+        &["y"],
+        vec![AttributeProto {
+            name: "mode".into(),
+            r#type: AttributeType::String.into(),
+            s: mode.as_bytes().to_vec(),
+            ..Default::default()
+        }],
+    );
     Ok(simple_eval(&model, inputs)?["y"].clone())
+}
+
+fn reflect_pad(data: &Tensor, pads: &[i64]) -> Result<Tensor> {
+    run_pad(data, pads, "reflect", None, None)
+}
+
+#[test]
+fn test_pad_constant_axes() -> Result<()> {
+    let data = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], &Device::Cpu)?;
+    let axes = Tensor::new(&[-1i64, 0], &Device::Cpu)?;
+    let value = Tensor::new(-2f32, &Device::Cpu)?;
+    let y = run_pad(&data, &[1, 0, -1, 1], "constant", Some(value), Some(axes))?;
+    assert_eq!(
+        y.to_vec2::<f32>()?,
+        [[-2., 1., 2.], [-2., 4., 5.], [-2.; 3]]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_pad_constant_empty_and_overcrop() -> Result<()> {
+    let x = Tensor::new(&[1i32, 2, 3], &Device::Cpu)?;
+    let empty = run_pad(&x, &[-3, 0], "constant", None, None)?;
+    assert_eq!(empty.dims(), &[0]);
+    // Removing four items consumes one element of the two-element right pad.
+    let value = Tensor::new(-1i32, &Device::Cpu)?;
+    let y = run_pad(&x, &[-4, 2], "constant", Some(value), None)?;
+    assert_eq!(y.to_vec1::<i32>()?, [-1]);
+    let z = run_pad(&x, &[2, -4], "constant", None, None)?;
+    assert_eq!(z.to_vec1::<i32>()?, [0]);
+    Ok(())
+}
+
+#[test]
+fn test_pad_wrap_edge_and_reflect_axes() -> Result<()> {
+    let x = Tensor::new(&[[0i32, 1, 2, 3]], &Device::Cpu)?;
+    let axes = Tensor::new(&[-1i32], &Device::Cpu)?;
+    for (mode, expected) in [
+        ("wrap", [1, 2, 3, 1, 2]),
+        ("edge", [1, 2, 3, 3, 3]),
+        ("reflect", [1, 2, 3, 2, 1]),
+    ] {
+        let y = run_pad(&x, &[-1, 2], mode, None, Some(axes.clone()))?;
+        assert_eq!(y.to_vec2::<i32>()?, [expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pad_invalid_extents_and_axes() -> Result<()> {
+    let x = Tensor::new(&[1f32, 2., 3.], &Device::Cpu)?;
+    let axes = Tensor::new(&[-1i64, 0], &Device::Cpu)?;
+    assert!(run_pad(&x, &[1, 1, 1, 1], "constant", None, Some(axes)).is_err());
+    assert!(run_pad(&x, &[-4, 0], "constant", None, None).is_err());
+    assert!(run_pad(&x, &[-3, 2], "wrap", None, None).is_err());
+    assert!(run_pad(&x, &[i64::MAX, 1], "edge", None, None).is_err());
+    Ok(())
 }
 
 #[test]
