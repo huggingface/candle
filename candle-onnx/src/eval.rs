@@ -14,6 +14,7 @@ pub fn dtype(dt: DataType) -> Option<DType> {
         DataType::Uint32 => Some(DType::U32),
         DataType::Int64 => Some(DType::I64),
         DataType::Float16 => Some(DType::F16),
+        DataType::Bfloat16 => Some(DType::BF16),
         DataType::Float => Some(DType::F32),
         DataType::Double => Some(DType::F64),
         DataType::Bool => Some(DType::U8),
@@ -212,14 +213,16 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
                 } else if dt == DType::U32 && !t.uint64_data.is_empty() {
                     let data = t.uint64_data.iter().map(|&v| v as u32).collect();
                     Tensor::from_vec(data, dims, &Device::Cpu)
-                } else if dt == DType::F16 && !t.int32_data.is_empty() {
-                    // TensorProto stores the raw binary16 bits in each int32_data entry.
-                    let data = t
-                        .int32_data
-                        .iter()
-                        .flat_map(|&v| (v as u16).to_le_bytes())
-                        .collect::<Vec<_>>();
+                } else if matches!(dt, DType::F16 | DType::BF16) && !t.int32_data.is_empty() {
+                    // Each int32_data entry stores the 16-bit pattern of one element.
+                    let mut data = Vec::with_capacity(t.int32_data.len() * 2);
+                    for &v in &t.int32_data {
+                        let bits = u16::try_from(v).map_err(candle::Error::wrap)?;
+                        data.extend_from_slice(&bits.to_le_bytes());
+                    }
                     Tensor::from_raw_buffer(&data, dt, &dims, &Device::Cpu)
+                } else if matches!(dt, DType::F16 | DType::BF16) && t.raw_data.len() % 2 != 0 {
+                    bail!("invalid {dt:?} byte count for {name}")
                 } else {
                     Tensor::from_raw_buffer(
                         t.raw_data.as_slice(),

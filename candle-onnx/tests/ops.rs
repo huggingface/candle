@@ -1184,6 +1184,74 @@ fn test_constant_of_shape_typed_values() -> Result<()> {
 }
 
 #[test]
+fn test_bfloat16_tensor_storage() -> Result<()> {
+    // Include negative zero, a subnormal and a NaN payload to catch numeric conversions.
+    let bits = [0x3fc0u16, 0x8000, 0x0001, 0x7fc1];
+    let bytes: Vec<_> = bits.into_iter().flat_map(u16::to_le_bytes).collect();
+    let typed = TensorProto {
+        name: INPUT_X.into(),
+        dims: vec![2, 2],
+        data_type: DataType::Bfloat16.into(),
+        int32_data: bits.into_iter().map(i32::from).collect(),
+        ..Default::default()
+    };
+    let raw = TensorProto {
+        raw_data: bytes.clone(),
+        int32_data: vec![],
+        ..typed.clone()
+    };
+    let mut model = make_graph_helper(
+        "Constant",
+        &[],
+        &[OUTPUT_Z],
+        vec![AttributeProto {
+            name: "value".into(),
+            r#type: AttributeType::Tensor.into(),
+            t: Some(typed),
+            ..Default::default()
+        }],
+    );
+    let graph = model.graph.as_mut().unwrap();
+    graph.initializer.push(raw);
+    graph.output.push(ValueInfoProto {
+        name: INPUT_X.into(),
+        ..Default::default()
+    });
+    let outputs = simple_eval(&model, HashMap::new())?;
+    for name in [INPUT_X, OUTPUT_Z] {
+        let output = &outputs[name];
+        assert_eq!(output.dtype(), DType::BF16);
+        assert_eq!(output.dims(), &[2, 2]);
+        let mut actual = Vec::new();
+        output.write_bytes(&mut actual)?;
+        assert_eq!(actual, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_constant_of_shape_bfloat16() -> Result<()> {
+    let mut value = TensorProto {
+        dims: vec![1],
+        data_type: DataType::Bfloat16.into(),
+        int32_data: vec![0xbfc0],
+        ..Default::default()
+    };
+    let scalar = run_constant_of_shape(&[], value.clone())?;
+    assert_eq!(scalar.dtype(), DType::BF16);
+    assert_eq!(scalar.to_dtype(DType::F32)?.to_scalar::<f32>()?, -1.5);
+
+    for invalid in [-1, 65536] {
+        value.int32_data = vec![invalid];
+        assert!(run_constant_of_shape(&[], value.clone()).is_err());
+    }
+    value.int32_data.clear();
+    value.raw_data = vec![0xc0, 0xbf, 0];
+    assert!(run_constant_of_shape(&[], value).is_err());
+    Ok(())
+}
+
+#[test]
 fn test_constant_of_shape_rejects_invalid_inputs() -> Result<()> {
     let mut value = TensorProto {
         dims: vec![1],
