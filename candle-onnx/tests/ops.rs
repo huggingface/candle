@@ -4944,6 +4944,117 @@ fn test_lstm_optional_outputs() -> Result<()> {
     Ok(())
 }
 
+fn recurrent_model(op: &str, direction: &str, inputs: &[&str], outputs: &[&str]) -> ModelProto {
+    make_graph_helper(
+        op,
+        inputs,
+        outputs,
+        vec![
+            AttributeProto {
+                name: "hidden_size".into(),
+                r#type: AttributeType::Int.into(),
+                i: 1,
+                ..Default::default()
+            },
+            AttributeProto {
+                name: "direction".into(),
+                r#type: AttributeType::String.into(),
+                s: direction.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        ],
+    )
+}
+
+fn check_recurrent(y: &Tensor, expected: &[f32]) -> Result<()> {
+    let data = y.flatten_all()?.to_vec1::<f32>()?;
+    assert_eq!(data.len(), expected.len());
+    for (actual, expected) in data.iter().zip(expected) {
+        assert!((actual - expected).abs() < 2e-6, "{actual} vs {expected}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_recurrent_bidirectional_rnn() -> Result<()> {
+    let d = &Device::Cpu;
+    let m = recurrent_model("RNN", "bidirectional", &["x", "w", "r"], &["y", "h"]);
+    let inputs = HashMap::from([
+        ("x".into(), Tensor::new(&[[[0.5f32]], [[1.]], [[0.25]]], d)?),
+        ("w".into(), Tensor::new(&[[[1f32]], [[0.75]]], d)?),
+        ("r".into(), Tensor::new(&[[[0.5f32]], [[-0.25]]], d)?),
+    ]);
+    let out = simple_eval(&m, inputs)?;
+    assert_eq!(out["y"].dims(), &[3, 2, 1, 1]);
+    assert_eq!(out["h"].dims(), &[2, 1, 1]);
+    check_recurrent(
+        &out["y"],
+        &[
+            0.4621172, 0.21968734, 0.842886, 0.60669005, 0.5859282, 0.18533325,
+        ],
+    )?;
+    check_recurrent(&out["h"], &[0.5859282, 0.21968734])
+}
+
+#[test]
+fn test_recurrent_reverse_lstm_with_peepholes() -> Result<()> {
+    let d = &Device::Cpu;
+    let m = recurrent_model(
+        "LSTM",
+        "reverse",
+        &["x", "w", "r", "", "", "h0", "c0", "p"],
+        &["y", "h", "c"],
+    );
+    let inputs = HashMap::from([
+        ("x".into(), Tensor::new(&[[[0.5f32]], [[1.]], [[0.25]]], d)?),
+        (
+            "w".into(),
+            Tensor::new(&[[[0.25f32], [0.5], [0.75], [1.]]], d)?,
+        ),
+        (
+            "r".into(),
+            Tensor::new(&[[[0f32], [0.25], [0.5], [0.75]]], d)?,
+        ),
+        ("h0".into(), Tensor::new(&[[[0.25f32]]], d)?),
+        ("c0".into(), Tensor::new(&[[[0.5f32]]], d)?),
+        ("p".into(), Tensor::new(&[[0.25f32, -0.5, 0.75]], d)?),
+    ]);
+    let out = simple_eval(&m, inputs.clone())?;
+    check_recurrent(&out["y"], &[0.36024743, 0.38282397, 0.24158828])?;
+    check_recurrent(&out["h"], &[0.36024743])?;
+    check_recurrent(&out["c"], &[1.1123015])?;
+    let mut m = m;
+    let graph = m.graph.as_mut().unwrap();
+    graph.node[0].output[0].clear();
+    graph.node[0].output[1].clear();
+    graph.output.drain(..2);
+    let out = simple_eval(&m, inputs)?;
+    assert_eq!(out.len(), 1);
+    check_recurrent(&out["c"], &[1.1123015])
+}
+
+#[test]
+fn test_recurrent_reverse_lengths() -> Result<()> {
+    let d = &Device::Cpu;
+    let m = recurrent_model(
+        "RNN",
+        "reverse",
+        &["x", "w", "r", "", "lens", "h0"],
+        &["y", "h"],
+    );
+    let inputs = HashMap::from([
+        ("x".into(), Tensor::arange(0f32, 6., d)?.reshape((3, 2, 1))?),
+        ("w".into(), Tensor::ones((1, 1, 1), DType::F32, d)?),
+        ("r".into(), Tensor::ones((1, 1, 1), DType::F32, d)?),
+        ("lens".into(), Tensor::new(&[2i32, 0], d)?),
+        ("h0".into(), Tensor::ones((1, 2, 1), DType::F32, d)?),
+    ]);
+    let out = simple_eval(&m, inputs)?;
+    let first = 3f32.tanh();
+    check_recurrent(&out["y"], &[first.tanh(), 0., first, 0., 0., 0.])?;
+    check_recurrent(&out["h"], &[first.tanh(), 0.])
+}
+
 #[test]
 fn test_lstm() -> Result<()> {
     // values generated from pytorch, so at least it's close enough to what pytorch does
