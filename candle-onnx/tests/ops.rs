@@ -3845,6 +3845,115 @@ fn test_log() -> Result<()> {
     Ok(())
 }
 
+// "Conv"
+#[test]
+fn test_conv_auto_pad() -> Result<()> {
+    for (mode, expected) in [
+        ("SAME_UPPER", vec![6f32, 7.]),
+        ("SAME_LOWER", vec![3., 9.]),
+        ("VALID", vec![6.]),
+    ] {
+        let attrs = vec![
+            AttributeProto {
+                name: "auto_pad".into(),
+                r#type: AttributeType::String.into(),
+                s: mode.as_bytes().to_vec(),
+                ..Default::default()
+            },
+            AttributeProto {
+                name: "strides".into(),
+                r#type: AttributeType::Ints.into(),
+                ints: vec![2],
+                ..Default::default()
+            },
+        ];
+        let graph = make_graph_helper("Conv", &["x", "w"], &["y"], attrs);
+        let x = Tensor::arange(1f32, 5., &Device::Cpu)?.reshape((1, 1, 4))?;
+        let weights = Tensor::ones((1, 1, 3), DType::F32, &Device::Cpu)?;
+        let inputs = HashMap::from([("x".into(), x), ("w".into(), weights)]);
+        let outputs = simple_eval(&graph, inputs)?;
+        assert_eq!(outputs["y"].flatten_all()?.to_vec1::<f32>()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_conv_optional_bias_placeholder() -> Result<()> {
+    let graph = make_graph_helper("Conv", &["x", "w", ""], &["y"], vec![]);
+    let x = Tensor::new(&[[[1f32, 2., 3.]]], &Device::Cpu)?;
+    let weights = Tensor::ones((1, 1, 2), DType::F32, &Device::Cpu)?;
+    let inputs = HashMap::from([("x".into(), x), ("w".into(), weights)]);
+    let outputs = simple_eval(&graph, inputs)?;
+    assert_eq!(outputs["y"].flatten_all()?.to_vec1::<f32>()?, [3., 5.]);
+    Ok(())
+}
+
+#[test]
+fn test_conv_same_lower_different_strides() -> Result<()> {
+    let attrs = vec![
+        AttributeProto {
+            name: "auto_pad".into(),
+            r#type: AttributeType::String.into(),
+            s: b"SAME_LOWER".to_vec(),
+            ..Default::default()
+        },
+        AttributeProto {
+            name: "strides".into(),
+            r#type: AttributeType::Ints.into(),
+            ints: vec![1, 2],
+            ..Default::default()
+        },
+    ];
+    let graph = make_graph_helper("Conv", &["x", "w"], &["y"], attrs);
+    let x = Tensor::arange(1f32, 13., &Device::Cpu)?.reshape((1, 1, 3, 4))?;
+    let weights = Tensor::ones((1, 1, 2, 3), DType::F32, &Device::Cpu)?;
+    let inputs = HashMap::from([("x".into(), x), ("w".into(), weights)]);
+    let outputs = simple_eval(&graph, inputs)?;
+    assert_eq!(outputs["y"].dims(), &[1, 1, 3, 2]);
+    // The odd padding goes above the first row and before the first column.
+    assert_eq!(
+        outputs["y"].flatten_all()?.to_vec1::<f32>()?,
+        [3., 9., 14., 30., 30., 54.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_conv_grouped_per_axis_dilation() -> Result<()> {
+    let attrs = vec![
+        AttributeProto {
+            name: "strides".into(),
+            r#type: AttributeType::Ints.into(),
+            ints: vec![1, 2],
+            ..Default::default()
+        },
+        AttributeProto {
+            name: "dilations".into(),
+            r#type: AttributeType::Ints.into(),
+            ints: vec![2, 1],
+            ..Default::default()
+        },
+        AttributeProto {
+            name: "group".into(),
+            r#type: AttributeType::Int.into(),
+            i: 2,
+            ..Default::default()
+        },
+    ];
+    let graph = make_graph_helper("Conv", &["x", "w", "b"], &["y"], attrs);
+    let x = Tensor::arange(1f32, 41., &Device::Cpu)?.reshape((1, 2, 4, 5))?;
+    let weights = Tensor::ones((2, 1, 2, 2), DType::F32, &Device::Cpu)?;
+    let bias = Tensor::new(&[1f32, -1.], &Device::Cpu)?;
+    let inputs = HashMap::from([("x".into(), x), ("w".into(), weights), ("b".into(), bias)]);
+    let outputs = simple_eval(&graph, inputs)?;
+    assert_eq!(outputs["y"].dims(), &[1, 2, 2, 2]);
+    assert_eq!(
+        outputs["y"].flatten_all()?.to_vec1::<f32>()?,
+        [27., 35., 47., 55., 105., 113., 125., 133.]
+    );
+    Ok(())
+}
+
 // "Min"
 #[test]
 fn test_min() -> Result<()> {
