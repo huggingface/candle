@@ -1158,6 +1158,32 @@ fn test_unsqueeze() -> Result<()> {
 // "Clip"
 // #[test]
 
+#[test]
+fn test_gather_high_rank_indices() -> Result<()> {
+    let model = make_graph_helper(
+        "Gather",
+        &[INPUT_X, INPUT_Y],
+        &[OUTPUT_Z],
+        vec![AttributeProto {
+            name: "axis".to_string(),
+            r#type: AttributeType::Int as i32,
+            i: -2,
+            ..Default::default()
+        }],
+    );
+    let data = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((2, 3, 2))?;
+    let indices = Tensor::new(&[[[-1i64, 0]], [[1, -2]]], &Device::Cpu)?;
+    let inputs = HashMap::from([(INPUT_X.to_string(), data), (INPUT_Y.to_string(), indices)]);
+    let outputs = simple_eval(&model, inputs)?;
+    let y = &outputs[OUTPUT_Z];
+    assert_eq!(y.dims(), &[2, 2, 1, 2, 2]);
+    assert_eq!(
+        y.flatten_all()?.to_vec1::<f32>()?,
+        [4., 5., 0., 1., 2., 3., 2., 3., 10., 11., 6., 7., 8., 9., 8., 9.]
+    );
+    Ok(())
+}
+
 // "Gather"
 #[test]
 fn test_gather_operation() -> Result<()> {
