@@ -1288,6 +1288,43 @@ fn test_gather_operation() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_gather_elements_partial_dimensions() -> Result<()> {
+    let data = Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((2, 3, 4))?;
+    let run = |axis: i64, indices: Tensor| -> Result<Tensor> {
+        let model = make_graph_helper(
+            "GatherElements",
+            &[INPUT_X, INPUT_Y],
+            &[OUTPUT_Z],
+            vec![AttributeProto {
+                name: "axis".to_string(),
+                r#type: AttributeType::Int as i32,
+                i: axis,
+                ..Default::default()
+            }],
+        );
+        let inputs = HashMap::from([
+            (INPUT_X.to_string(), data.clone()),
+            (INPUT_Y.to_string(), indices),
+        ]);
+        Ok(simple_eval(&model, inputs)?[OUTPUT_Z].clone())
+    };
+
+    // A shorter trailing dimension changes the source stride between rows.
+    let indices = Tensor::new(&[[[0i64, -1], [1, 0]]], &Device::Cpu)?;
+    let y = run(0, indices)?;
+    assert_eq!(y.to_vec3::<f32>()?, [[[0., 13.], [16., 5.]]]);
+
+    // A shorter middle dimension also changes the stride between batches.
+    let indices = Tensor::new(&[[[0i64, 2]], [[1, 0]]], &Device::Cpu)?;
+    let y = run(-1, indices)?;
+    assert_eq!(y.to_vec3::<f32>()?, [[[0., 2.]], [[13., 12.]]]);
+
+    let too_wide = Tensor::zeros((1, 2, 5), DType::I64, &Device::Cpu)?;
+    assert!(run(0, too_wide).is_err());
+    Ok(())
+}
+
 // GatherElements
 #[test]
 fn test_gather_elements() -> Result<()> {
