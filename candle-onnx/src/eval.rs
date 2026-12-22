@@ -14,6 +14,7 @@ pub fn dtype(dt: DataType) -> Option<DType> {
         DataType::Uint32 => Some(DType::U32),
         DataType::Int64 => Some(DType::I64),
         DataType::Float16 => Some(DType::F16),
+        DataType::Bfloat16 => Some(DType::BF16),
         DataType::Float => Some(DType::F32),
         DataType::Double => Some(DType::F64),
         DataType::Bool => Some(DType::U8),
@@ -100,27 +101,21 @@ impl AttrOwned for Tensor {
             ),
         };
 
-        let dtype = match dtype(data_type) {
-            Some(value) => value,
-            None => bail!(
+        if dtype(data_type).is_none() {
+            bail!(
                 "attribute {} of type TENSOR has an unsupported data_type {}",
                 attr.name,
                 data_type.as_str_name()
-            ),
-        };
-
-        let mut dims = Vec::with_capacity(tensor_proto.dims.len());
-        for dim in &tensor_proto.dims {
-            if dim < &0 {
-                bail!(
-                    "attribute {} of type TENSOR has a negative dimension, which is unsupported",
-                    attr.name
-                )
-            }
-            dims.push(*dim as usize)
+            )
+        }
+        if tensor_proto.dims.iter().any(|&dim| dim < 0) {
+            bail!(
+                "attribute {} of type TENSOR has a negative dimension, which is unsupported",
+                attr.name
+            )
         }
 
-        Tensor::from_raw_buffer(&tensor_proto.raw_data, dtype, &dims, &Device::Cpu)
+        get_tensor(tensor_proto, &attr.name)
     }
 }
 
@@ -212,6 +207,22 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
                     Tensor::from_slice(&t.double_data, dims.as_slice(), &Device::Cpu)
                 } else if dt == DType::I64 && !t.int64_data.is_empty() {
                     Tensor::from_slice(&t.int64_data, dims.as_slice(), &Device::Cpu)
+                } else if dt == DType::U8 && !t.int32_data.is_empty() {
+                    let data = t.int32_data.iter().map(|&v| v as u8).collect();
+                    Tensor::from_vec(data, dims, &Device::Cpu)
+                } else if dt == DType::U32 && !t.uint64_data.is_empty() {
+                    let data = t.uint64_data.iter().map(|&v| v as u32).collect();
+                    Tensor::from_vec(data, dims, &Device::Cpu)
+                } else if matches!(dt, DType::F16 | DType::BF16) && !t.int32_data.is_empty() {
+                    // Each int32_data entry stores the 16-bit pattern of one element.
+                    let mut data = Vec::with_capacity(t.int32_data.len() * 2);
+                    for &v in &t.int32_data {
+                        let bits = u16::try_from(v).map_err(candle::Error::wrap)?;
+                        data.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    Tensor::from_raw_buffer(&data, dt, &dims, &Device::Cpu)
+                } else if matches!(dt, DType::F16 | DType::BF16) && t.raw_data.len() % 2 != 0 {
+                    bail!("invalid {dt:?} byte count for {name}")
                 } else {
                     Tensor::from_raw_buffer(
                         t.raw_data.as_slice(),
@@ -594,20 +605,22 @@ fn simple_eval_(
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#ConstantOfShape
             "ConstantOfShape" => {
                 let input = get(&node.input[0])?;
-                let value = get_attr_opt_owned::<Tensor>(node, "value")?.unwrap_or(Tensor::zeros(
-                    (),
-                    DType::F32,
-                    &Device::Cpu,
-                )?);
-
-                let shape_vec: Vec<usize> = input
+                let shape = input
                     .to_vec1::<i64>()?
-                    .iter()
-                    .map(|&x| x as usize)
-                    .collect();
+                    .into_iter()
+                    .map(usize::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(candle::Error::wrap)?;
 
-                let xs = Tensor::ones(shape_vec, value.dtype(), input.device())?
-                    .broadcast_mul(&value)?;
+                // A one-element fill tensor must not add an axis to a scalar output.
+                let xs = match get_attr_opt_owned::<Tensor>(node, "value")? {
+                    Some(value) => value
+                        .reshape(())?
+                        .to_device(input.device())?
+                        .broadcast_as(shape)?
+                        .contiguous()?,
+                    None => Tensor::zeros(shape, DType::F32, input.device())?,
+                };
                 values.insert(node.output[0].clone(), xs);
             }
             "Unsqueeze" => {
