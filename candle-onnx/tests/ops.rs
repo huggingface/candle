@@ -200,6 +200,76 @@ fn test_div_operation() -> Result<()> {
     Ok(())
 }
 
+fn eval_pow(base: Tensor, exponent: Tensor) -> Result<Tensor> {
+    let model = make_graph_helper("Pow", &[INPUT_X, INPUT_Y], &[OUTPUT_Z], vec![]);
+    let inputs = HashMap::from([(INPUT_X.to_string(), base), (INPUT_Y.to_string(), exponent)]);
+    Ok(simple_eval(&model, inputs)?[OUTPUT_Z].clone())
+}
+
+#[test]
+fn test_pow_integer_base() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let x = Tensor::new(&[-2i32, 3, 0], cpu)?;
+    let y = Tensor::new(&[[2i64], [3], [0]], cpu)?;
+    let z = eval_pow(x, y)?;
+    assert_eq!(z.to_vec2::<i32>()?, [[4, 9, 0], [-8, 27, 0], [1, 1, 1]]);
+
+    let x = Tensor::new(&[-2i64, 3, 0, -1, 2], cpu)?;
+    let y = Tensor::new(&[3f32, 0.5, 0., -3., -2.], cpu)?;
+    assert_eq!(eval_pow(x, y)?.to_vec1::<i64>()?, [-8, 1, 1, -1, 0]);
+
+    // Both squares exceed the exact integer range of f64.
+    let x = Tensor::new(&[100_000_001i64, 100_000_003], cpu)?;
+    let z = eval_pow(x, Tensor::new(2i32, cpu)?)?;
+    assert_eq!(
+        z.to_vec1::<i64>()?,
+        [10_000_000_200_000_001, 10_000_000_600_000_009]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_pow_mixed_exponents() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let x = Tensor::new(&[[-2f32], [2.]], cpu)?;
+    let y = Tensor::new(&[0i32, 3, -1], cpu)?;
+    let z = eval_pow(x, y)?;
+    assert_eq!(z.to_vec2::<f32>()?, [[1., -8., -0.5], [1., 8., 0.5]]);
+
+    let x = Tensor::new(&[1f64, 2., 3.], cpu)?;
+    let y = Tensor::new(&[4i64, 5, 6], cpu)?;
+    assert_eq!(eval_pow(x, y)?.to_vec1::<f64>()?, [1., 32., 729.]);
+
+    let x = Tensor::new(&[4f32, 9.], cpu)?;
+    let y = Tensor::new(&[[0.5f64]], cpu)?;
+    assert_eq!(eval_pow(x, y)?.to_vec2::<f32>()?, [[2., 3.]]);
+    Ok(())
+}
+
+#[test]
+fn test_pow_integer_limits() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let x = Tensor::new(&[[-1i64, 0], [1, 0]], cpu)?.narrow(1, 0, 1)?;
+    let y = Tensor::new(&[i64::MAX, i64::MAX - 1], cpu)?;
+    assert_eq!(eval_pow(x, y)?.to_vec2::<i64>()?, [[-1, 1], [1, 1]]);
+
+    let x = Tensor::new(2i32, cpu)?;
+    assert!(eval_pow(x, Tensor::new(31i64, cpu)?).is_err());
+    let x = Tensor::new(2i64, cpu)?;
+    assert!(eval_pow(x, Tensor::new(63i64, cpu)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_pow_broadcast_shapes() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let x = Tensor::zeros((0, 1), DType::I64, cpu)?;
+    let y = Tensor::new(&[1i32, 2, 3], cpu)?;
+    assert_eq!(eval_pow(x, y.clone())?.dims(), &[0, 3]);
+    assert!(eval_pow(Tensor::new(&[1f32, 2.], cpu)?, y).is_err());
+    Ok(())
+}
+
 // "Exp"
 #[test]
 fn test_exp_operation() -> Result<()> {
