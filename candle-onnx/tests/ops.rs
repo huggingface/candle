@@ -5725,6 +5725,226 @@ fn make_graph_helper(
     }))
 }
 
+fn run_resize(
+    x: Tensor,
+    parameter: Tensor,
+    roi: Option<Tensor>,
+    attrs: Vec<AttributeProto>,
+) -> Result<Tensor> {
+    let (name, mut inputs) = if parameter.dtype() == DType::I64 {
+        ("sizes", vec![INPUT_X, "", "", "sizes"])
+    } else {
+        ("scales", vec![INPUT_X, "", "scales"])
+    };
+    let mut values = HashMap::from([(INPUT_X.into(), x), (name.into(), parameter)]);
+    if let Some(roi) = roi {
+        inputs[1] = "roi";
+        values.insert("roi".into(), roi);
+    }
+    let model = make_graph_helper("Resize", &inputs, &[OUTPUT_Z], attrs);
+    Ok(simple_eval(&model, values)?[OUTPUT_Z].clone())
+}
+
+fn resize_axes(axes: &[i64]) -> AttributeProto {
+    AttributeProto {
+        name: "axes".into(),
+        r#type: AttributeType::Ints.into(),
+        ints: axes.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn resize_string(name: &str, value: &str) -> AttributeProto {
+    AttributeProto {
+        name: name.into(),
+        r#type: AttributeType::String.into(),
+        s: value.as_bytes().to_vec(),
+        ..Default::default()
+    }
+}
+
+fn run_resize_nearest(axes: Option<&[i64]>, parameter: Tensor) -> Result<Tensor> {
+    let x = Tensor::new(&[[[[1f32, 2., 3.], [4., 5., 6.]]]], &Device::Cpu)?;
+    run_resize(
+        x,
+        parameter,
+        None,
+        axes.into_iter().map(resize_axes).collect(),
+    )
+}
+
+#[test]
+fn test_resize_nearest_aspect_ratio() -> Result<()> {
+    let x = Tensor::arange(1f32, 9., &Device::Cpu)?.reshape((1, 1, 2, 4))?;
+    let sizes = Tensor::new(&[1i64, 3], &Device::Cpu)?;
+    for (policy, expected) in [
+        ("not_larger", vec![1., 3.]),
+        ("not_smaller", vec![1., 2., 4., 5., 6., 8.]),
+    ] {
+        let attrs = vec![
+            resize_axes(&[2, 3]),
+            resize_string("keep_aspect_ratio_policy", policy),
+        ];
+        let y = run_resize(x.clone(), sizes.clone(), None, attrs)?;
+        assert_eq!(y.flatten_all()?.to_vec1::<f32>()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_rounding() -> Result<()> {
+    for (transform, rounding, expected) in [
+        ("half_pixel", "ceil", [1., 2., 2., 2.]),
+        ("asymmetric", "round_prefer_ceil", [1., 2., 2., 2.]),
+        ("align_corners", "floor", [1., 1., 1., 2.]),
+    ] {
+        let x = Tensor::new(&[[[[1f32, 2.]]]], &Device::Cpu)?;
+        let attrs = vec![
+            resize_string("coordinate_transformation_mode", transform),
+            resize_string("nearest_mode", rounding),
+        ];
+        let sizes = Tensor::new(&[1i64, 1, 1, 4], &Device::Cpu)?;
+        let y = run_resize(x, sizes, None, attrs)?;
+        assert_eq!(y.flatten_all()?.to_vec1::<f32>()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_resize_linear_fractional_scale() -> Result<()> {
+    let x = Tensor::arange(1f32, 9., &Device::Cpu)?.reshape((1, 1, 2, 4))?;
+    let scales = Tensor::new(&[1f32, 1., 0.6, 0.6], &Device::Cpu)?;
+    let y = run_resize(x, scales, None, vec![resize_string("mode", "linear")])?;
+    assert_eq!(y.dims(), &[1, 1, 1, 2]);
+    assert_eq!(to_vec2_round(&y.reshape((1, 2))?, 4)?, [[2.6667, 4.3333]]);
+    Ok(())
+}
+
+#[test]
+fn test_resize_cubic_antialias() -> Result<()> {
+    let x = Tensor::arange(1f32, 17., &Device::Cpu)?.reshape((1, 1, 4, 4))?;
+    let scales = Tensor::new(&[1f32, 1., 0.6, 0.6], &Device::Cpu)?;
+    let attrs = vec![
+        resize_string("mode", "cubic"),
+        AttributeProto {
+            name: "antialias".into(),
+            r#type: AttributeType::Int.into(),
+            i: 1,
+            ..Default::default()
+        },
+    ];
+    let y = run_resize(x, scales, None, attrs)?;
+    assert_eq!(
+        to_vec2_round(&y.reshape((2, 2))?, 4)?,
+        [[2.5181, 4.2859], [9.5893, 11.3571]]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_resize_crop_extrapolation() -> Result<()> {
+    let x = Tensor::new(&[[[[1f32, 2., 3., 4.]]]], &Device::Cpu)?;
+    let sizes = Tensor::new(&[3i64], &Device::Cpu)?;
+    let roi = Tensor::new(&[0.5f32, 1.5], &Device::Cpu)?;
+    let attrs = vec![
+        resize_axes(&[-1]),
+        resize_string("mode", "linear"),
+        resize_string("coordinate_transformation_mode", "tf_crop_and_resize"),
+        AttributeProto {
+            name: "extrapolation_value".into(),
+            r#type: AttributeType::Float.into(),
+            f: -2.,
+            ..Default::default()
+        },
+    ];
+    let y = run_resize(x, sizes, Some(roi), attrs)?;
+    assert_eq!(y.flatten_all()?.to_vec1::<f32>()?, [2.5, 4., -2.]);
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_scales_axes() -> Result<()> {
+    for (axes, scales) in [
+        ([2, 3], [2f32, 3.]),
+        ([3, 2], [3., 2.]),
+        ([-1, -2], [3., 2.]),
+    ] {
+        let out = run_resize_nearest(Some(&axes), Tensor::new(&scales, &Device::Cpu)?)?;
+        assert_eq!(out.dims(), &[1, 1, 4, 9]);
+        let first = vec![1f32, 1., 1., 2., 2., 2., 3., 3., 3.];
+        let last = vec![4f32, 4., 4., 5., 5., 5., 6., 6., 6.];
+        assert_eq!(
+            out.reshape((4, 9))?.to_vec2::<f32>()?,
+            vec![first.clone(), first, last.clone(), last]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_sizes_axes() -> Result<()> {
+    let sizes = Tensor::new(&[4i64, 3], &Device::Cpu)?;
+    let out = run_resize_nearest(Some(&[3, 2]), sizes)?;
+    assert_eq!(out.dims(), &[1, 1, 3, 4]);
+    // The middle output row is halfway between the two input rows. Prefer the first.
+    assert_eq!(
+        out.flatten_all()?.to_vec1::<f32>()?,
+        [1., 2., 2., 3., 1., 2., 2., 3., 4., 5., 5., 6.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_fractional_scale() -> Result<()> {
+    // A scale of 0.8 picks columns 0 and 1. Recomputing it from 2 / 3 picks 0 and 2.
+    let scales = Tensor::new(&[1f32, 1., 1., 0.8], &Device::Cpu)?;
+    let out = run_resize_nearest(None, scales)?;
+    assert_eq!(out.dims(), &[1, 1, 2, 2]);
+    assert_eq!(out.flatten_all()?.to_vec1::<f32>()?, [1., 2., 4., 5.]);
+
+    // The scale still applies when floor(3 * 1.3) leaves the width unchanged.
+    let out = run_resize_nearest(Some(&[3]), Tensor::new(&[1.3f32], &Device::Cpu)?)?;
+    assert_eq!(
+        out.flatten_all()?.to_vec1::<f32>()?,
+        [1., 2., 2., 4., 5., 5.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_sizes_tie() -> Result<()> {
+    let model = make_graph_helper("Resize", &[INPUT_X, "", "", "sizes"], &[OUTPUT_Z], vec![]);
+    let x = Tensor::arange(0f32, 14., &Device::Cpu)?.reshape((1, 1, 1, 14))?;
+    let sizes = Tensor::new(&[1i64, 1, 1, 19], &Device::Cpu)?;
+    let inputs = HashMap::from([(INPUT_X.into(), x), ("sizes".into(), sizes)]);
+    let out = simple_eval(&model, inputs)?;
+    // Using a rounded float32 scale of 19 / 14 moves this tie just above 6.5.
+    assert_eq!(out[OUTPUT_Z].flatten_all()?.to_vec1::<f32>()?[9], 6.);
+    Ok(())
+}
+
+#[test]
+fn test_resize_oversized_workspace() -> Result<()> {
+    // A length can fit in an ONNX int64 while the coordinate table cannot.
+    let sizes = Tensor::new(&[i64::MAX], &Device::Cpu)?;
+    assert!(run_resize_nearest(Some(&[3]), sizes).is_err());
+
+    let input = Tensor::ones((1, 1, 2, 2), DType::F32, &Device::Cpu)?;
+    let scales = Tensor::new(&[f32::MAX], &Device::Cpu)?;
+    let attrs = vec![resize_axes(&[2]), resize_string("mode", "cubic")];
+    assert!(run_resize(input, scales, None, attrs).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_resize_nearest_invalid_axes() -> Result<()> {
+    let scales = Tensor::new(&[2f32, 3.], &Device::Cpu)?;
+    for axes in [&[3i64][..], &[2, -2], &[0, 4]] {
+        assert!(run_resize_nearest(Some(axes), scales.clone()).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn test_expand_dim_unchanged() -> Result<()> {
     // Create a manual graph for the Expand operation
