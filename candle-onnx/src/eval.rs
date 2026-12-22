@@ -1300,6 +1300,11 @@ fn simple_eval_(
                     }
 
                     let p = to_scalar_flexible::<i64>(&steps.get(i)?)?;
+                    // A reverse slice of an empty axis has no valid start to clamp to.
+                    // Keep that axis empty and continue slicing the remaining axes.
+                    if p < 0 && data_dim == 0 {
+                        continue;
+                    }
                     // starts[i] is clamped into the range [0, dims[axes[i]]]
                     // for positive stepping and [0, dims[axes[i]]-1] for
                     // negative stepping.
