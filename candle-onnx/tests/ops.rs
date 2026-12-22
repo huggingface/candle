@@ -5626,6 +5626,29 @@ fn test_rnn() -> Result<()> {
 }
 
 #[test]
+fn test_broadcast_zero_dimensions() -> Result<()> {
+    let device = &Device::Cpu;
+    let row = Tensor::ones((1, 3), DType::F32, device)?;
+    let empty = Tensor::zeros((0, 3), DType::F32, device)?;
+    let expand = make_graph_helper("Expand", &["x", "shape"], &["y"], vec![]);
+    for (x, rows) in [(row.clone(), 0i64), (empty.clone(), 1)] {
+        let shape = Tensor::new(&[rows, 3], device)?;
+        let inputs = HashMap::from([("x".into(), x), ("shape".into(), shape)]);
+        let result = simple_eval(&expand, inputs)?;
+        assert_eq!(result["y"].dims(), &[0, 3]);
+    }
+
+    let select = make_graph_helper("Where", &["cond", "x", "y"], &["z"], vec![]);
+    let inputs = HashMap::from([
+        ("cond".into(), Tensor::ones((1, 3), DType::U8, device)?),
+        ("x".into(), empty),
+        ("y".into(), row),
+    ]);
+    assert_eq!(simple_eval(&select, inputs)?["z"].dims(), &[0, 3]);
+    Ok(())
+}
+
+#[test]
 fn test_expand_dim_changed() -> Result<()> {
     // Create a manual graph for the Expand operation
     let manual_graph = create_model_proto_with_graph(Some(GraphProto {
