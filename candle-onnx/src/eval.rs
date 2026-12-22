@@ -390,7 +390,22 @@ fn simple_eval_(
             "MatMul" => {
                 let input0 = get(&node.input[0])?;
                 let input1 = get(&node.input[1])?;
-                let output = input0.broadcast_matmul(input1)?;
+                // MatMul promotes vectors to row/column matrices, then removes
+                // only the dimensions added here, preserving singleton batch axes.
+                let output = match (input0.rank(), input1.rank()) {
+                    (1, 1) => input0
+                        .unsqueeze(0)?
+                        .broadcast_matmul(&input1.unsqueeze(1)?)?
+                        .reshape(())?,
+                    (1, _) => input0
+                        .unsqueeze(0)?
+                        .broadcast_matmul(input1)?
+                        .squeeze(candle::D::Minus2)?,
+                    (_, 1) => input0
+                        .broadcast_matmul(&input1.unsqueeze(1)?)?
+                        .squeeze(candle::D::Minus1)?,
+                    _ => input0.broadcast_matmul(input1)?,
+                };
                 values.insert(node.output[0].clone(), output);
             }
             "Reshape" => {
