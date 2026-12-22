@@ -1134,15 +1134,43 @@ fn simple_eval_(
                     .copied()
                     .unwrap_or(0);
                 let reverse = get_attr_opt::<i64>(node, "reverse")?.copied().unwrap_or(0);
-                if exclusive != 0 {
-                    bail!("only exclusive == 0 is supported in CumSum")
-                }
-                if reverse != 0 {
-                    bail!("only reverse == 0 is supported in CumSum")
+                if !matches!(exclusive, 0 | 1) || !matches!(reverse, 0 | 1) {
+                    bail!("CumSum expects exclusive and reverse to be 0 or 1")
                 }
                 let input = get(&node.input[0])?;
-                let axis = to_vec0_flexible::<u32>(&get(&node.input[1])?.to_dtype(DType::U32)?)?;
-                let output = input.cumsum(axis as usize)?;
+                let axis = to_vec0_flexible::<i64>(&get(&node.input[1])?.to_dtype(DType::I64)?)?;
+                let axis = input.normalize_axis(axis)?;
+                let exclusive = exclusive == 1;
+                let reverse = reverse == 1;
+                let output = if input.elem_count() == 0 {
+                    input.clone()
+                } else if !input.device().is_cpu()
+                    && input.dtype().is_float()
+                    && !exclusive
+                    && !reverse
+                {
+                    // Keep the default floating-point path on the accelerator.
+                    input.cumsum(axis)?
+                } else {
+                    match input.dtype() {
+                        DType::I32 => {
+                            cumsum_host(input, axis, exclusive, reverse, i32::wrapping_add)?
+                        }
+                        DType::I64 => {
+                            cumsum_host(input, axis, exclusive, reverse, i64::wrapping_add)?
+                        }
+                        DType::U32 => {
+                            cumsum_host(input, axis, exclusive, reverse, u32::wrapping_add)?
+                        }
+                        DType::F16 | DType::BF16 | DType::F32 => {
+                            cumsum_host(input, axis, exclusive, reverse, |a: f32, b| a + b)?
+                        }
+                        DType::F64 => {
+                            cumsum_host(input, axis, exclusive, reverse, |a: f64, b| a + b)?
+                        }
+                        dtype => bail!("unsupported CumSum dtype {dtype:?}"),
+                    }
+                };
                 values.insert(node.output[0].clone(), output);
             }
             //  https://github.com/onnx/onnx/blob/main/docs/Operators.md#flatten
@@ -2575,6 +2603,33 @@ fn simple_eval_(
             Some(value) => Ok((output.name.clone(), value)),
         })
         .collect()
+}
+
+/// Scan each lane in order, preserving float accumulation order and integer wraparound.
+/// The host path also supports non-contiguous inputs and returns to the original device.
+fn cumsum_host<T: candle::WithDType + Default>(
+    input: &Tensor,
+    axis: usize,
+    exclusive: bool,
+    reverse: bool,
+    add: impl Fn(T, T) -> T,
+) -> Result<Tensor> {
+    let len = input.dim(axis)?;
+    let stride = input.dims()[axis + 1..].iter().product::<usize>();
+    let mut data = input.to_dtype(T::DTYPE)?.flatten_all()?.to_vec1::<T>()?;
+    for block in data.chunks_exact_mut(len * stride) {
+        for offset in 0..stride {
+            let mut sum = T::default();
+            for i in 0..len {
+                let pos = if reverse { len - 1 - i } else { i };
+                let value = &mut block[pos * stride + offset];
+                let next = add(sum, *value);
+                *value = if exclusive { sum } else { next };
+                sum = next;
+            }
+        }
+    }
+    Tensor::from_vec(data, input.dims(), input.device())?.to_dtype(input.dtype())
 }
 
 fn broadcast_shape(shape_a: &[usize], shape_b: &[usize]) -> Result<Vec<usize>> {

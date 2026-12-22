@@ -4067,6 +4067,86 @@ fn test_floor() -> Result<()> {
     Ok(())
 }
 
+fn cumsum_on_axis_zero(x: Tensor) -> Result<Tensor> {
+    let model = make_graph_helper("CumSum", &["x", "axis"], &["y"], vec![]);
+    let axis = Tensor::new(0i64, &Device::Cpu)?;
+    let outputs = simple_eval(
+        &model,
+        HashMap::from([("x".into(), x), ("axis".into(), axis)]),
+    )?;
+    Ok(outputs["y"].clone())
+}
+
+#[test]
+fn test_cumsum_float_accumulation() -> Result<()> {
+    // Reordering these additions loses the last three terms.
+    let x = Tensor::new(&[1e10f32, -1e10, 1., 1., 2.], &Device::Cpu)?;
+    assert_eq!(
+        cumsum_on_axis_zero(x)?.to_vec1::<f32>()?,
+        [1e10, 0., 1., 2., 4.]
+    );
+
+    // Keep the accumulator in f32 while rounding each output to f16.
+    let x = Tensor::new(&[2048f32, 1., 1., -2048.], &Device::Cpu)?.to_dtype(DType::F16)?;
+    let y = cumsum_on_axis_zero(x)?;
+    assert_eq!(y.dtype(), DType::F16);
+    assert_eq!(
+        y.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+        [2048., 2048., 2050., 2.]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cumsum_integer_overflow() -> Result<()> {
+    let x = Tensor::new(&[i64::MAX, 1], &Device::Cpu)?;
+    assert_eq!(
+        cumsum_on_axis_zero(x)?.to_vec1::<i64>()?,
+        [i64::MAX, i64::MIN]
+    );
+    let x = Tensor::new(&[i32::MIN, -1], &Device::Cpu)?;
+    assert_eq!(
+        cumsum_on_axis_zero(x)?.to_vec1::<i32>()?,
+        [i32::MIN, i32::MAX]
+    );
+    let x = Tensor::new(&[u32::MAX, 1], &Device::Cpu)?;
+    assert_eq!(cumsum_on_axis_zero(x)?.to_vec1::<u32>()?, [u32::MAX, 0]);
+    Ok(())
+}
+
+#[test]
+fn test_cumsum_directions() -> Result<()> {
+    for (exclusive, reverse, expected) in [
+        (0, 0, [1i64, 3, 6]),
+        (1, 0, [0, 1, 3]),
+        (0, 1, [6, 5, 3]),
+        (1, 1, [5, 3, 0]),
+    ] {
+        let attr = |name: &str, i| AttributeProto {
+            name: name.into(),
+            r#type: AttributeType::Int.into(),
+            i,
+            ..Default::default()
+        };
+        let op = make_graph_helper(
+            "CumSum",
+            &["x", "axis"],
+            &["y"],
+            vec![attr("exclusive", exclusive), attr("reverse", reverse)],
+        );
+        let x = Tensor::new(&[[1i64, 2, 3], [1, 2, 3]], &Device::Cpu)?.t()?;
+        let axis = Tensor::new(-2i32, &Device::Cpu)?;
+        let y = simple_eval(&op, HashMap::from([("x".into(), x), ("axis".into(), axis)]))?;
+        assert_eq!(y["y"].t()?.to_vec2::<i64>()?, [expected, expected]);
+
+        let x = Tensor::new(&[1f32, 2., 3.], &Device::Cpu)?;
+        let axis = Tensor::new(0i64, &Device::Cpu)?;
+        let y = simple_eval(&op, HashMap::from([("x".into(), x), ("axis".into(), axis)]))?;
+        assert_eq!(y["y"].to_vec1::<f32>()?, expected.map(|v| v as f32));
+    }
+    Ok(())
+}
+
 #[test]
 fn test_ceil() -> Result<()> {
     let manual_graph = create_model_proto_with_graph(Some(GraphProto {
