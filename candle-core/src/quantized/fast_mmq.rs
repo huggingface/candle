@@ -9,7 +9,7 @@ use super::GgmlDType;
 use crate::cuda_backend::DeviceId;
 use crate::{backend::BackendStorage, CudaDevice, CudaStorage, DType, Result, Shape};
 
-use cudarc::driver::{CudaSlice, DevicePtr};
+use cudarc::driver::DevicePtr;
 
 const QK8_1: usize = 32;
 const BLOCK_Q8_1_MMQ_SIZE: usize = 4 * QK8_1 + 4 * 4; // 128 qs + 16 scale bytes = 144
@@ -126,51 +126,6 @@ fn mmq_launcher(dtype: GgmlDType) -> Option<MmqLauncher> {
         _ => return None,
     };
     Some(f)
-}
-
-// ---------------------------------------------------------------------------
-// Per-device workspaces (grows-only, reused across calls).
-// ---------------------------------------------------------------------------
-
-struct WorkspaceSlot {
-    slice: CudaSlice<u8>,
-    cap: usize,
-}
-
-type WsMap = Mutex<HashMap<DeviceId, &'static Mutex<WorkspaceSlot>>>;
-
-static MMQ_WORKSPACE: OnceLock<WsMap> = OnceLock::new();
-static FIXUP_WORKSPACE: OnceLock<WsMap> = OnceLock::new();
-
-fn workspace_ensure(
-    ws: &'static OnceLock<WsMap>,
-    dev: &CudaDevice,
-    bytes: usize,
-) -> Result<(u64, std::sync::MutexGuard<'static, WorkspaceSlot>)> {
-    let map = ws.get_or_init(|| Mutex::new(HashMap::new()));
-    let device_key = dev.id();
-    let device_mtx: &'static Mutex<WorkspaceSlot> = {
-        let mut guard = map.lock().unwrap();
-        match guard.get(&device_key).copied() {
-            Some(mtx) => mtx,
-            None => {
-                let slice = unsafe { dev.alloc::<u8>(bytes.max(1))? };
-                let leaked = Box::leak(Box::new(Mutex::new(WorkspaceSlot {
-                    slice,
-                    cap: bytes.max(1),
-                })));
-                guard.insert(device_key, leaked);
-                leaked
-            }
-        }
-    };
-    let mut slot = device_mtx.lock().unwrap();
-    if slot.cap < bytes {
-        slot.slice = unsafe { dev.alloc::<u8>(bytes)? };
-        slot.cap = bytes;
-    }
-    let ptr = slot.slice.device_ptr(slot.slice.stream()).0;
-    Ok((ptr, slot))
 }
 
 // ---------------------------------------------------------------------------
@@ -326,16 +281,19 @@ pub fn try_fwd(
     let workspace_extra = 128 * BLOCK_Q8_1_MMQ_SIZE;
     let workspace_bytes = workspace_main + workspace_extra;
 
-    let (scratch_ptr, _workspace_guard) = workspace_ensure(&MMQ_WORKSPACE, dev, workspace_bytes)?;
-    let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
+    // The scratch buffers must be private to this call: `Device::new_cuda` uses the per-thread
+    // stream, so kernels launched from different threads can overlap on the GPU. They are
+    // allocated and released on the stream that runs the kernels, so they outlive them.
+    let scratch = unsafe { dev.alloc::<u8>(workspace_bytes)? };
+    let scratch_ptr = scratch.device_ptr(&stream).0 as *mut std::ffi::c_void;
 
     // Stream-k fixup workspace
     const MMQ_X_MAX: usize = 128;
     const MMQ_Y_MAX: usize = 128;
     const MAX_SMS: usize = 256;
     let fixup_bytes = MAX_SMS * MMQ_X_MAX * MMQ_Y_MAX * std::mem::size_of::<f32>();
-    let (fixup_ptr, _fixup_guard) = workspace_ensure(&FIXUP_WORKSPACE, dev, fixup_bytes)?;
-    let fixup_ptr = fixup_ptr as *mut std::ffi::c_void;
+    let fixup = unsafe { dev.alloc::<u8>(fixup_bytes)? };
+    let fixup_ptr = fixup.device_ptr(&stream).0 as *mut std::ffi::c_void;
 
     let weight_ptr = qstorage.device_ptr()? as *const std::ffi::c_void;
     let stride_row_x = (k / qk) as i64;
