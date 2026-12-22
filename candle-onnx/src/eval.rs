@@ -2586,8 +2586,11 @@ fn broadcast_shape(shape_a: &[usize], shape_b: &[usize]) -> Result<Vec<usize>> {
     let diff = longest.len() - shortest.len();
     let mut target_shape = longest[0..diff].to_vec();
     for (dim1, dim2) in longest[diff..].iter().zip(shortest.iter()) {
-        if *dim1 == *dim2 || *dim2 == 1 || *dim1 == 1 {
-            target_shape.push(usize::max(*dim1, *dim2));
+        // A singleton expands to the other extent, including zero.
+        if *dim1 == 1 {
+            target_shape.push(*dim2);
+        } else if *dim2 == 1 || dim1 == dim2 {
+            target_shape.push(*dim1);
         } else {
             bail!(
                 "Expand: incompatible shapes for broadcast, {:?} and {:?}",
