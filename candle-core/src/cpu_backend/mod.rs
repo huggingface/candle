@@ -344,6 +344,40 @@ impl ReduceSum<'_> {
                     }
                     return Ok(dst);
                 };
+                // Reducing over consecutive dimensions that do not include the last one is
+                // common too, e.g. when backpropagating through a broadcast. The source is
+                // then a sequence of blocks of `reduce_sz` rows of `inner_sz` elements, each
+                // block being summed row by row into `inner_sz` elements of the destination.
+                // This avoids computing a destination index for every element.
+                let reduce_over_consecutive_dims = !self.reduce_dims.is_empty()
+                    && self.reduce_dims.windows(2).all(|w| w[1] == w[0] + 1);
+                if reduce_over_consecutive_dims {
+                    let reduce_sz = self
+                        .reduce_dims_and_stride
+                        .iter()
+                        .map(|(u, _)| u)
+                        .product::<usize>();
+                    let inner_sz = self
+                        .reduce_dims_and_stride
+                        .iter()
+                        .map(|(_, stride)| *stride)
+                        .min()
+                        .unwrap_or(1);
+                    if reduce_sz * inner_sz == 0 {
+                        return Ok(dst);
+                    }
+                    for (block, dst) in src
+                        .chunks_exact(reduce_sz * inner_sz)
+                        .zip(dst.chunks_exact_mut(inner_sz))
+                    {
+                        for row in block.chunks_exact(inner_sz) {
+                            for (d, &s) in dst.iter_mut().zip(row) {
+                                *d += s;
+                            }
+                        }
+                    }
+                    return Ok(dst);
+                }
                 for (unstr_index, &src) in src.iter().enumerate() {
                     let mut dst_index = unstr_index;
                     // Set the reduce_dims indexes to 0.

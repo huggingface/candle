@@ -527,6 +527,28 @@ fn sum(device: &Device) -> Result<()> {
         &[[3998000, 4000000]]
     );
 
+    // Sum over consecutive dimensions that do not include the last one, compared to the same
+    // sum computed over the last dimensions.
+    let data: Vec<u32> = (0..2 * 3 * 4 * 5).collect();
+    let t4 = Tensor::new(data.as_slice(), device)?.reshape((2, 3, 4, 5))?;
+    for dims in [
+        vec![0],
+        vec![1],
+        vec![2],
+        vec![0, 1],
+        vec![1, 2],
+        vec![0, 1, 2],
+    ] {
+        let last: Vec<usize> = (4 - dims.len()..4).collect();
+        let kept: Vec<usize> = (0..4).filter(|d| !dims.contains(d)).collect();
+        let perm: Vec<usize> = kept.iter().chain(dims.iter()).copied().collect();
+        let expected = t4.permute(perm)?.contiguous()?.sum(last)?.flatten_all()?;
+        assert_eq!(
+            t4.sum(dims)?.flatten_all()?.to_vec1::<u32>()?,
+            expected.to_vec1::<u32>()?
+        );
+    }
+
     // Make the tensor non contiguous.
     let tensor = tensor.t()?.contiguous()?.t()?;
     assert_eq!(tensor.sum_keepdim((0, 1))?.to_vec2::<u32>()?, &[[7998000]]);
