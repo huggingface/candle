@@ -329,6 +329,32 @@ fn test_not_operation() -> Result<()> {
 
 // "MatMul"
 #[test]
+fn test_matmul_vector_operands() -> Result<()> {
+    let model = make_graph_helper("MatMul", &[INPUT_X, INPUT_Y], &[OUTPUT_Z], vec![]);
+    let matmul = |x: &Tensor, y: &Tensor| -> Result<Tensor> {
+        let inputs = HashMap::from([(INPUT_X.into(), x.clone()), (INPUT_Y.into(), y.clone())]);
+        Ok(simple_eval(&model, inputs)?[OUTPUT_Z].clone())
+    };
+
+    let v = Tensor::new(&[1f32, 2.], &Device::Cpu)?;
+    let m = Tensor::new(&[[1f32, 2.], [3., 4.]], &Device::Cpu)?;
+    assert_eq!(matmul(&v, &v)?.to_scalar::<f32>()?, 5.);
+    assert_eq!(matmul(&v, &m)?.to_vec1::<f32>()?, [7., 10.]);
+    assert_eq!(matmul(&m, &v)?.to_vec1::<f32>()?, [5., 11.]);
+
+    // Only remove the dimension added for the vector, even for singleton batches.
+    let batch = m.reshape((2, 1, 2, 1))?;
+    let lhs = matmul(&v, &batch)?;
+    assert_eq!(lhs.dims(), &[2, 1, 1]);
+    assert_eq!(lhs.flatten_all()?.to_vec1::<f32>()?, [5., 11.]);
+    let rhs = matmul(&batch.reshape((2, 1, 1, 2))?, &v)?;
+    assert_eq!(rhs.dims(), &[2, 1, 1]);
+    assert_eq!(rhs.flatten_all()?.to_vec1::<f32>()?, [5., 11.]);
+    assert!(matmul(&v, &Tensor::new(1f32, &Device::Cpu)?).is_err());
+    Ok(())
+}
+
+#[test]
 fn test_matmul_operation() -> Result<()> {
     let manual_graph = create_model_proto_with_graph(Some(GraphProto {
         node: vec![NodeProto {
