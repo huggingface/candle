@@ -359,17 +359,21 @@ fn simple_eval_(
                 values.insert(node.output[0].clone(), output);
             }
             "Pow" => {
-                let input0 = get(&node.input[0])?;
-                let input1 = get(&node.input[1])?;
-                // HACK: current implementation of broadcast_pow cannot handle negative base,
-                // so we use powf where we can, which *does* correctly handle negative base.
-                if let Ok(exp) = to_scalar_flexible::<f64>(&input1.to_dtype(DType::F64)?) {
-                    let output = input0.powf(exp)?;
-                    values.insert(node.output[0].clone(), output);
+                let base = get(&node.input[0])?;
+                let exponent = get(&node.input[1])?;
+                let output = if base.dtype().is_float() && exponent.elem_count() == 1 {
+                    // powf handles negative bases. A singleton exponent may add leading axes.
+                    let exp = to_scalar_flexible::<f64>(&exponent.to_dtype(DType::F64)?)?;
+                    let shape = base
+                        .shape()
+                        .broadcast_shape_binary_op(exponent.shape(), "Pow")?;
+                    base.powf(exp)?.broadcast_as(shape)?
+                } else if base.dtype().is_float() && base.dtype() == exponent.dtype() {
+                    base.broadcast_pow(exponent)?
                 } else {
-                    let output = input0.broadcast_pow(input1)?;
-                    values.insert(node.output[0].clone(), output);
-                }
+                    mixed_pow(base, exponent)?
+                };
+                values.insert(node.output[0].clone(), output);
             }
             "Exp" => {
                 let xs = get(&node.input[0])?;
@@ -2608,6 +2612,85 @@ fn broadcast_shape_from_many(shapes: &[&[usize]]) -> Result<Vec<usize>> {
         shape_out = broadcast_shape(&shape_out, shape)?;
     }
     Ok(shape_out)
+}
+
+// Pow-12 allows different input types and requires the output to have the base type.
+// Use a CPU fallback for integer bases and mixed types, iterating broadcast strides
+// so neither input has to be expanded to the full output size.
+fn mixed_pow(base: &Tensor, exponent: &Tensor) -> Result<Tensor> {
+    use candle::{CpuStorage, Storage};
+
+    let shape = base
+        .shape()
+        .broadcast_shape_binary_op(exponent.shape(), "Pow")?;
+    let integer_base = match base.dtype() {
+        DType::I32 | DType::I64 => true,
+        dt if dt.is_float() => false,
+        dt => bail!("unsupported Pow base type {dt:?}"),
+    };
+    let promote = |t: &Tensor| {
+        let dtype = if integer_base && t.dtype().is_int() {
+            DType::I64
+        } else {
+            DType::F64
+        };
+        t.to_device(&Device::Cpu)?
+            .to_dtype(dtype)?
+            .broadcast_as(&shape)
+    };
+    let x = promote(base)?;
+    let y = promote(exponent)?;
+    let indices = x.strided_index().zip(y.strided_index());
+    let (xs, _) = x.storage_and_layout();
+    let (ys, _) = y.storage_and_layout();
+    let (Storage::Cpu(xs), Storage::Cpu(ys)) = (&*xs, &*ys) else {
+        bail!("Pow expected CPU operands")
+    };
+
+    let output = if integer_base {
+        let xs = xs.as_slice::<i64>()?;
+        let mut values = Vec::with_capacity(shape.elem_count());
+        for (i, j) in indices {
+            let x = xs[i];
+            let value = match ys {
+                CpuStorage::I64(ys) => integer_pow(x, ys[j]),
+                CpuStorage::F64(ys) => {
+                    let y = ys[j];
+                    if y.fract() == 0. && (0.0..=u32::MAX as f64).contains(&y) {
+                        x.checked_pow(y as u32)
+                    } else {
+                        let v = (x as f64).powf(y).trunc();
+                        (i64::MIN as f64..-(i64::MIN as f64))
+                            .contains(&v)
+                            .then_some(v as i64)
+                    }
+                }
+                _ => bail!("unsupported Pow exponent"),
+            };
+            match value {
+                Some(v) if base.dtype() == DType::I64 || i32::try_from(v).is_ok() => values.push(v),
+                _ => bail!("Pow result out of range for {:?}", base.dtype()),
+            }
+        }
+        Tensor::from_vec(values, shape, &Device::Cpu)?
+    } else {
+        let xs = xs.as_slice::<f64>()?;
+        let ys = ys.as_slice::<f64>()?;
+        let values = indices.map(|(i, j)| xs[i].powf(ys[j])).collect();
+        Tensor::from_vec(values, shape, &Device::Cpu)?
+    };
+    output.to_dtype(base.dtype())?.to_device(base.device())
+}
+
+fn integer_pow(x: i64, y: i64) -> Option<i64> {
+    match (x, y) {
+        (_, 0) | (1, _) => Some(1),
+        (-1, _) => Some(if y % 2 == 0 { 1 } else { -1 }),
+        (0, _) => (y > 0).then_some(0),
+        // Integer outputs truncate reciprocals toward zero.
+        _ if y < 0 => Some(0),
+        _ => x.checked_pow(u32::try_from(y).ok()?),
+    }
 }
 
 /// Extract scalar from tensors that may be wrapped in extra dimensions.
