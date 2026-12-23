@@ -32,7 +32,7 @@
 //! # }
 //! ```
 
-use minijinja::{context, value::Serde, Environment};
+use minijinja::{context, value::Serde, Environment, UndefinedBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -222,6 +222,14 @@ impl ChatTemplate {
         Self::new(template, bos, eos)
     }
 
+    /// Presets only use variables that `apply` always sets, so an undefined value is a typo: return
+    /// an error rather than silently rendering an empty string.
+    fn preset(template: &str, bos_token: &str, eos_token: &str) -> Self {
+        let mut preset = Self::new(template, bos_token, eos_token).unwrap();
+        preset.env.set_undefined_behavior(UndefinedBehavior::Strict);
+        preset
+    }
+
     /// ChatML template used by SmolLM, Qwen, and many other models
     pub fn chatml() -> Self {
         let template = r#"
@@ -232,7 +240,7 @@ impl ChatTemplate {
 {{- '<|im_start|>assistant\n' }}
 {%- endif %}
 "#;
-        Self::new(template, "", "<|im_end|>").unwrap()
+        Self::preset(template, "", "<|im_end|>")
     }
 
     /// ChatML template with thinking/reasoning support
@@ -249,7 +257,7 @@ impl ChatTemplate {
 {%- endif %}
 {%- endif %}
 "#;
-        Self::new(template, "", "<|im_end|>").unwrap()
+        Self::preset(template, "", "<|im_end|>")
     }
 
     /// Llama 2 chat template
@@ -274,7 +282,7 @@ impl ChatTemplate {
     {%- endif %}
 {%- endfor %}
 "#;
-        Self::new(template, "<s>", "</s>").unwrap()
+        Self::preset(template, "<s>", "</s>")
     }
 
     /// Llama 3 / 3.1 chat template
@@ -293,7 +301,7 @@ impl ChatTemplate {
     {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}
 {%- endif %}
 "#;
-        Self::new(template, "<|begin_of_text|>", "<|eot_id|>").unwrap()
+        Self::preset(template, "<|begin_of_text|>", "<|eot_id|>")
     }
 
     /// Mistral Instruct template
@@ -308,7 +316,7 @@ impl ChatTemplate {
     {%- endif %}
 {%- endfor %}
 "#;
-        Self::new(template, "<s>", "</s>").unwrap()
+        Self::preset(template, "<s>", "</s>")
     }
 
     /// Gemma template
@@ -325,7 +333,7 @@ impl ChatTemplate {
     {{- '<start_of_turn>model\n' }}
 {%- endif %}
 "#;
-        Self::new(template, "<bos>", "<eos>").unwrap()
+        Self::preset(template, "<bos>", "<eos>")
     }
 
     /// Apply the chat template to messages
@@ -528,5 +536,126 @@ mod tests {
         let result = template.apply_for_generation(&messages).unwrap();
 
         assert!(result.contains("user: test"));
+    }
+
+    fn chat(with_system: bool) -> Vec<Message> {
+        let mut messages = vec![
+            Message::user("Hello"),
+            Message::assistant("Hi"),
+            Message::user("Bye"),
+        ];
+        if with_system {
+            messages.insert(0, Message::system("Sys"));
+        }
+        messages
+    }
+
+    /// Checks the whole prompt, without and with the generation prompt.
+    fn assert_preset(
+        template: &ChatTemplate,
+        messages: &[Message],
+        prompt: &str,
+        generation_prompt: &str,
+    ) {
+        let result = template
+            .apply(messages, &ChatTemplateOptions::for_training())
+            .unwrap();
+        assert_eq!(result, prompt);
+        let result = template.apply_for_generation(messages).unwrap();
+        assert_eq!(result, format!("{prompt}{generation_prompt}"));
+    }
+
+    const CHATML_PROMPT: &str = "<|im_start|>system\nSys<|im_end|>\n\
+                                 <|im_start|>user\nHello<|im_end|>\n\
+                                 <|im_start|>assistant\nHi<|im_end|>\n\
+                                 <|im_start|>user\nBye<|im_end|>\n";
+
+    #[test]
+    fn test_chatml_exact_output() {
+        let template = ChatTemplate::chatml();
+        let generation_prompt = "<|im_start|>assistant\n";
+        assert_preset(&template, &chat(true), CHATML_PROMPT, generation_prompt);
+    }
+
+    #[test]
+    fn test_chatml_with_thinking_exact_output() {
+        let template = ChatTemplate::chatml_with_thinking();
+        let generation_prompt = "<|im_start|>assistant\n";
+        assert_preset(&template, &chat(true), CHATML_PROMPT, generation_prompt);
+
+        let options = ChatTemplateOptions::for_generation().with_thinking();
+        assert_eq!(
+            template.apply(&chat(true), &options).unwrap(),
+            format!("{CHATML_PROMPT}<|im_start|>assistant\n<think>\n")
+        );
+    }
+
+    #[test]
+    fn test_llama2_exact_output() {
+        let template = ChatTemplate::llama2();
+        let prompt = "<s>[INST] Hello [/INST] Hi </s><s>[INST] Bye [/INST]";
+        assert_preset(&template, &chat(false), prompt, "");
+
+        let prompt = "<s>[INST] <<SYS>>\nSys\n<</SYS>>\n\nHello [/INST] Hi </s>\
+                      <s>[INST] Bye [/INST]";
+        assert_preset(&template, &chat(true), prompt, "");
+    }
+
+    #[test]
+    fn test_llama3_exact_output() {
+        let prompt = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nSys<|eot_id|>\
+                      <|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>\
+                      <|start_header_id|>assistant<|end_header_id|>\n\nHi<|eot_id|>\
+                      <|start_header_id|>user<|end_header_id|>\n\nBye<|eot_id|>";
+        let generation_prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        let template = ChatTemplate::llama3();
+        assert_preset(&template, &chat(true), prompt, generation_prompt);
+    }
+
+    #[test]
+    fn test_mistral_exact_output() {
+        let prompt = "<s>[INST] Hello [/INST] Hi</s>[INST] Bye [/INST]";
+        assert_preset(&ChatTemplate::mistral(), &chat(false), prompt, "");
+    }
+
+    #[test]
+    fn test_gemma_exact_output() {
+        let prompt = "<start_of_turn>user\nHello<end_of_turn>\n\
+                      <start_of_turn>model\nHi<end_of_turn>\n\
+                      <start_of_turn>user\nBye<end_of_turn>\n";
+        let template = ChatTemplate::gemma();
+        assert_preset(&template, &chat(false), prompt, "<start_of_turn>model\n");
+    }
+
+    /// Model templates probe for variables that we don't supply, so they must stay lenient.
+    #[test]
+    fn test_config_template_allows_undefined() {
+        let json = r#"{
+            "chat_template": "{% if tools %}tools{% endif %}{{ date_string }}{% for m in messages %}{{ m.content }}{% endfor %}"
+        }"#;
+        let template = ChatTemplate::from_tokenizer_config_str(json).unwrap();
+        assert_eq!(
+            template.apply_for_generation(&chat(false)).unwrap(),
+            "HelloHiBye"
+        );
+    }
+
+    #[test]
+    fn test_preset_rejects_undefined() {
+        for (template, name) in [
+            (
+                "{% for message in messages %}{{ message.contnet | trim }}{% endfor %}",
+                "message.contnet",
+            ),
+            (
+                "{% if add_generatoin_prompt %}x{% endif %}",
+                "add_generatoin_prompt",
+            ),
+        ] {
+            let err = ChatTemplate::preset(template, "", "")
+                .apply_for_generation(&[Message::user("Hello")])
+                .unwrap_err();
+            assert!(matches!(&err, ChatTemplateError::RenderError(e) if e.contains(name)));
+        }
     }
 }
