@@ -308,12 +308,25 @@ struct ReduceSum<'a> {
 }
 
 impl ReduceSum<'_> {
+    /// Sums `src` into `dst_shape`. The reductions that do not go through `vec_reduce_sum`
+    /// accumulate in `A`, which `f` picks as f32 for the half-precision types.
     #[inline(always)]
-    fn fold_impl<T>(&self, src: &[T], src_l: &Layout, start_elt: T) -> Result<Vec<T>>
+    fn fold_impl<S, A, T, F, G>(
+        &self,
+        src: &[S],
+        src_l: &Layout,
+        to_acc: F,
+        from_acc: G,
+    ) -> Result<Vec<T>>
     where
+        S: WithDType,
+        A: WithDType,
         T: WithDType,
+        F: Fn(S) -> A,
+        G: Fn(A) -> T,
     {
-        let mut dst = vec![start_elt; self.dst_shape.elem_count()];
+        let dst_len = self.dst_shape.elem_count();
+        let mut acc = vec![A::zero(); dst_len];
         match src_l.contiguous_offsets() {
             Some((o1, o2)) => {
                 let src = &src[o1..o2];
@@ -332,15 +345,18 @@ impl ReduceSum<'_> {
                         .iter()
                         .map(|(u, _)| u)
                         .product::<usize>();
+                    let mut dst = vec![T::zero(); dst_len];
                     for (dst_i, dst_v) in dst.iter_mut().enumerate() {
                         let src_i = dst_i * reduce_sz;
+                        let mut sum = S::zero();
                         unsafe {
-                            T::vec_reduce_sum(
+                            S::vec_reduce_sum(
                                 src[src_i..src_i + reduce_sz].as_ptr(),
-                                dst_v,
+                                &mut sum,
                                 reduce_sz,
                             )
                         };
+                        *dst_v = from_acc(to_acc(sum));
                     }
                     return Ok(dst);
                 };
@@ -352,7 +368,7 @@ impl ReduceSum<'_> {
                         let (pre, post) = (dst_index / stride, dst_index % stride);
                         dst_index = (pre / dim) * stride + post;
                     }
-                    dst[dst_index] += src;
+                    acc[dst_index] += to_acc(src);
                 }
             }
             None => {
@@ -364,18 +380,44 @@ impl ReduceSum<'_> {
                         let (pre, post) = (dst_index / stride, dst_index % stride);
                         dst_index = (pre / dim) * stride + post;
                     }
-                    dst[dst_index] += src[src_index];
+                    acc[dst_index] += to_acc(src[src_index]);
                 }
             }
         }
-        Ok(dst)
+        Ok(acc.into_iter().map(from_acc).collect())
     }
+}
+
+/// `src` as a slice of `U` when `T` is `U`, so that a generic path can run a monomorphic one.
+fn slice_as<T: 'static, U: 'static>(src: &[T]) -> Option<&[U]> {
+    (std::any::TypeId::of::<T>() == std::any::TypeId::of::<U>()).then(|| {
+        // SAFETY: T and U are the same type, so the slice already has U's layout and length.
+        unsafe { std::slice::from_raw_parts(src.as_ptr() as *const U, src.len()) }
+    })
 }
 
 impl Map1 for ReduceSum<'_> {
     #[inline(always)]
     fn f<T: WithDType>(&self, src: &[T], src_l: &Layout) -> Result<Vec<T>> {
-        self.fold_impl(src, src_l, T::zero())
+        // A running sum in f16 or bf16 stops growing once it is 2^11 (2^8) times the addend,
+        // and f16 overflows past 65504, so the half types accumulate in f32 and narrow once.
+        if let Some(src) = slice_as::<T, f16>(src) {
+            self.fold_impl(
+                src,
+                src_l,
+                |v: f16| v.to_f32(),
+                |a: f32| T::from_f64(a as f64),
+            )
+        } else if let Some(src) = slice_as::<T, bf16>(src) {
+            self.fold_impl(
+                src,
+                src_l,
+                |v: bf16| v.to_f32(),
+                |a: f32| T::from_f64(a as f64),
+            )
+        } else {
+            self.fold_impl(src, src_l, |v| v, |a| a)
+        }
     }
 }
 

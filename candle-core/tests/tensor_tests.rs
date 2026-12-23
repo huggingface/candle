@@ -2224,6 +2224,78 @@ fn tensor_norm() -> Result<()> {
     Ok(())
 }
 
+// The CPU sum accumulated in the tensor's own type, so f16 and bf16 sums of a few thousand
+// elements stalled (2^-10 summed 2^22 times gave 2 in f16 and 0.25 in bf16, not 4096) and
+// f16 sums of large values overflowed to inf. The trailing-dimension path goes through
+// vec_reduce_sum; the leading-dimension and strided paths go through the fold.
+#[test]
+fn sum_f16_accumulates_in_f32_cpu() -> Result<()> {
+    use half::f16;
+    let device = Device::Cpu;
+
+    // Exact sum 0: lanes below 512 add +20000 four times, the others -20000.
+    let data: Vec<f16> = (0..4096)
+        .map(|i| f16::from_f32(if i % 1024 < 512 { 20000.0 } else { -20000.0 }))
+        .collect();
+    let t = Tensor::from_vec(data, 4096, &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<f16>()?.to_f32(), 0.0);
+
+    // 2^-10 summed 2^22 times is 4096, exact in f16; an f16 running sum stops at 2.
+    let t = Tensor::full(f16::from_f32(1.0 / 1024.0), (4096, 1024), &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<f16>()?.to_f32(), 4096.0);
+    assert_eq!(t.mean_all()?.to_scalar::<f16>()?.to_f32(), 1.0 / 1024.0);
+    // Trailing dimension: 1024 x 2^-10 = 1 per row.
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(1.0); 4096]
+    );
+    // Leading dimension: 4096 x 2^-10 = 4 per column.
+    assert_eq!(
+        t.sum_keepdim(0)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(4.0); 1024]
+    );
+
+    // Same through a transposed (strided) view.
+    let t = Tensor::full(f16::from_f32(1.0 / 1024.0), (1 << 22, 2), &device)?.t()?;
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(4096.0); 2]
+    );
+    Ok(())
+}
+
+#[test]
+fn sum_bf16_accumulates_in_f32_cpu() -> Result<()> {
+    use half::bf16;
+    let device = Device::Cpu;
+
+    let data: Vec<bf16> = (0..4096)
+        .map(|i| bf16::from_f32(if i % 1024 < 512 { 20000.0 } else { -20000.0 }))
+        .collect();
+    let t = Tensor::from_vec(data, 4096, &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<bf16>()?.to_f32(), 0.0);
+
+    // A bf16 running sum of 2^-10 stops at 0.25.
+    let t = Tensor::full(bf16::from_f32(1.0 / 1024.0), (4096, 1024), &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<bf16>()?.to_f32(), 4096.0);
+    assert_eq!(t.mean_all()?.to_scalar::<bf16>()?.to_f32(), 1.0 / 1024.0);
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<bf16>()?,
+        vec![bf16::from_f32(1.0); 4096]
+    );
+    assert_eq!(
+        t.sum_keepdim(0)?.flatten_all()?.to_vec1::<bf16>()?,
+        vec![bf16::from_f32(4.0); 1024]
+    );
+
+    let t = Tensor::full(bf16::from_f32(1.0 / 1024.0), (1 << 22, 2), &device)?.t()?;
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<bf16>()?,
+        vec![bf16::from_f32(4096.0); 2]
+    );
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn transfers_cuda_to_device() -> Result<()> {

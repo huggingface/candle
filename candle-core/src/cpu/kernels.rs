@@ -146,6 +146,13 @@ impl VecOps for half::f16 {
         super::vec_dot_f16(lhs, rhs, &mut res_f32, len);
         *res = half::f16::from_f32(res_f32);
     }
+
+    #[inline(always)]
+    unsafe fn vec_reduce_sum(xs: *const Self, res: *mut Self, len: usize) {
+        let mut res_f32 = 0f32;
+        super::vec_sum_f16(xs, &mut res_f32, len);
+        *res = half::f16::from_f32(res_f32);
+    }
 }
 
 impl VecOps for f64 {
@@ -201,6 +208,13 @@ impl VecOps for half::bf16 {
     unsafe fn vec_dot(lhs: *const Self, rhs: *const Self, res: *mut Self, len: usize) {
         let mut res_f32 = 0f32;
         super::vec_dot_bf16(lhs, rhs, &mut res_f32, len);
+        *res = half::bf16::from_f32(res_f32);
+    }
+
+    #[inline(always)]
+    unsafe fn vec_reduce_sum(xs: *const Self, res: *mut Self, len: usize) {
+        let mut res_f32 = 0f32;
+        super::vec_sum_bf16(xs, &mut res_f32, len);
         *res = half::bf16::from_f32(res_f32);
     }
 }
