@@ -393,39 +393,25 @@ impl Model {
         })
     }
 
-    /// Causal (+ optional sliding-window) attention mask.
-    ///
-    /// Rows are queries in the current step (absolute pos = `seqlen_offset + i`).
-    /// Columns are all key positions `0..tgt_len + seqlen_offset`.
-    /// Masks key `j` when `j > q_pos` (causal) or `q_pos - j >= sliding_window`.
+    /// Causal attention mask, limited to `sliding_window` keys when it is set.
     fn prepare_decoder_attention_mask(
         &self,
-        b_size: usize,
         tgt_len: usize,
         seqlen_offset: usize,
     ) -> Result<Tensor> {
-        let total_len = tgt_len + seqlen_offset;
-        let sliding_window = self.sliding_window;
-        let mask: Vec<_> = (0..tgt_len)
-            .flat_map(|i| {
-                let q_pos = seqlen_offset + i;
-                (0..total_len).map(move |j| {
-                    let masked = j > q_pos || sliding_window.is_some_and(|w| q_pos - j >= w);
-                    if masked {
-                        f32::NEG_INFINITY
-                    } else {
-                        0.
-                    }
-                })
-            })
-            .collect();
-        let mask = Tensor::from_slice(&mask, (tgt_len, total_len), &self.device)?;
-        mask.expand((b_size, 1, tgt_len, total_len))?
-            .to_dtype(self.dtype)
+        // The helper counts the keys before the query. The window in the config
+        // also counts the query itself.
+        crate::utils::build_additive_causal_mask(
+            tgt_len,
+            seqlen_offset,
+            self.sliding_window.map(|w| w.saturating_sub(1)),
+            &self.device,
+            self.dtype,
+        )
     }
 
     pub fn forward(&mut self, input_ids: &Tensor, seqlen_offset: usize) -> Result<Tensor> {
-        let (b_size, seq_len) = input_ids.dims2()?;
+        let (_b_size, seq_len) = input_ids.dims2()?;
         // Always build a mask for multi-token steps. For single-token decode, still
         // apply a mask once the KV length exceeds the sliding window so generation
         // past the window stays in-distribution for the model.
@@ -434,7 +420,7 @@ impl Model {
                 .sliding_window
                 .is_some_and(|w| seqlen_offset + seq_len > w);
         let attention_mask = if need_mask {
-            let mask = self.prepare_decoder_attention_mask(b_size, seq_len, seqlen_offset)?;
+            let mask = self.prepare_decoder_attention_mask(seq_len, seqlen_offset)?;
             Some(mask)
         } else {
             None
@@ -569,7 +555,7 @@ mod tests {
     fn prepare_mask_applies_sliding_window() {
         let model = tiny_model(Some(4));
         let mask = model
-            .prepare_decoder_attention_mask(/*b*/ 1, /*tgt*/ 6, /*offset*/ 0)
+            .prepare_decoder_attention_mask(/*tgt*/ 6, /*offset*/ 0)
             .unwrap()
             .to_dtype(DType::F32)
             .unwrap()
@@ -598,7 +584,7 @@ mod tests {
         let model = tiny_model(Some(4));
         // One new token at absolute position 10 (offset=10, tgt=1) → total keys 11.
         let mask = model
-            .prepare_decoder_attention_mask(1, 1, 10)
+            .prepare_decoder_attention_mask(1, 10)
             .unwrap()
             .to_dtype(DType::F32)
             .unwrap()
