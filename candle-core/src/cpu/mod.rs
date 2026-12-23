@@ -231,6 +231,46 @@ pub(crate) unsafe fn vec_sum(row: *const f32, b: *mut f32, k: usize) {
     }
 }
 
+/// Sum of `k` f16 values accumulated in f32. A running sum kept in f16 stops growing once it
+/// reaches 2^11 times the addend and overflows past 65504, so each value is widened on load
+/// and the total is narrowed once by the caller.
+#[inline(always)]
+pub(crate) unsafe fn vec_sum_f16(xs: *const f16, res: *mut f32, k: usize) {
+    const LANES: usize = 8;
+    let mut acc = [0f32; LANES];
+    let full = k / LANES * LANES;
+    let mut i = 0;
+    while i < full {
+        for (j, a) in acc.iter_mut().enumerate() {
+            *a += (*xs.add(i + j)).to_f32();
+        }
+        i += LANES;
+    }
+    for j in 0..(k - full) {
+        acc[j] += (*xs.add(full + j)).to_f32();
+    }
+    *res = acc.iter().sum();
+}
+
+/// Sum of `k` bf16 values accumulated in f32; see [`vec_sum_f16`].
+#[inline(always)]
+pub(crate) unsafe fn vec_sum_bf16(xs: *const bf16, res: *mut f32, k: usize) {
+    const LANES: usize = 8;
+    let mut acc = [0f32; LANES];
+    let full = k / LANES * LANES;
+    let mut i = 0;
+    while i < full {
+        for (j, a) in acc.iter_mut().enumerate() {
+            *a += (*xs.add(i + j)).to_f32();
+        }
+        i += LANES;
+    }
+    for j in 0..(k - full) {
+        acc[j] += (*xs.add(full + j)).to_f32();
+    }
+    *res = acc.iter().sum();
+}
+
 #[inline(always)]
 pub(crate) unsafe fn vec_dot_f16(a_row: *const f16, b_row: *const f16, c: *mut f32, k: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
