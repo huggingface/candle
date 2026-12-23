@@ -17,6 +17,8 @@ use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape, Wit
 
 const DEFAULT_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_RNG_SEED: u64 = 299_792_458;
+const INFLIGHT_RECLAIM_COUNT: usize = 256;
+const INFLIGHT_RECLAIM_BYTES: usize = 512 * 1024 * 1024;
 
 static NEXT_DEVICE_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -57,6 +59,12 @@ struct RngState {
     offset: u64,
 }
 
+#[derive(Debug, Default)]
+struct InflightPool {
+    bufs: Vec<DeviceBuffer>,
+    total_bytes: usize,
+}
+
 #[derive(Clone)]
 pub struct CannDevice {
     id: DeviceId,
@@ -64,6 +72,7 @@ pub struct CannDevice {
     rt: Arc<CannRuntime>,
     ws: Arc<Mutex<WorkspaceArena>>,
     rng: Arc<Mutex<RngState>>,
+    inflight: Arc<Mutex<InflightPool>>,
 }
 
 impl std::fmt::Debug for CannDevice {
@@ -103,11 +112,57 @@ impl CannDevice {
         (seed, offset)
     }
 
+    fn defer_free(&self, buf: DeviceBuffer) {
+        if buf.is_empty() || !buf.is_unique() {
+            return;
+        }
+        let byte_len = buf.byte_len();
+        let mut pool = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.total_bytes = pool.total_bytes.saturating_add(byte_len);
+        pool.bufs.push(buf);
+    }
+
+    fn take_inflight(&self) -> Vec<DeviceBuffer> {
+        let mut pool = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.total_bytes = 0;
+        std::mem::take(&mut pool.bufs)
+    }
+
+    fn restore_inflight(&self, pending: Vec<DeviceBuffer>) {
+        if pending.is_empty() {
+            return;
+        }
+        let added: usize = pending.iter().map(DeviceBuffer::byte_len).sum();
+        let mut pool = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.total_bytes = pool.total_bytes.saturating_add(added);
+        pool.bufs.extend(pending);
+    }
+
+    fn needs_reclaim(&self) -> bool {
+        let pool = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.bufs.len() >= INFLIGHT_RECLAIM_COUNT || pool.total_bytes >= INFLIGHT_RECLAIM_BYTES
+    }
+
     fn alloc_storage(&self, count: usize, dtype: DType) -> Result<CannStorage> {
         let byte_len = checked_byte_len(count, dtype)?;
         let buf = if byte_len == 0 {
             None
         } else {
+            if self.needs_reclaim() {
+                self.synchronize()?;
+            }
             Some(self.rt.alloc_device(byte_len).map_err(map_err)?)
         };
         Ok(CannStorage {
@@ -146,6 +201,14 @@ pub struct CannStorage {
     device: CannDevice,
     count: usize,
     dtype: DType,
+}
+
+impl Drop for CannStorage {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.device.defer_free(buf);
+        }
+    }
 }
 
 impl CannStorage {
@@ -235,17 +298,14 @@ impl CannStorage {
         }
     }
 
-    fn ensure_bool_tensor(&self, layout: &Layout, op: &'static str) -> Result<(DeviceBuffer, Vec<i64>)> {
+    fn ensure_bool_tensor(&self, layout: &Layout, op: &'static str) -> Result<(CannStorage, Vec<i64>)> {
         let contig = self.contiguous_storage(layout)?;
         let n = layout.shape().elem_count();
         let dims = dims_to_i64(layout.dims());
         let src_view = contig.contiguous_view(layout.dims(), op)?;
-        let bool_buf = self
-            .device
-            .rt
-            .alloc_device(n)
-            .map_err(map_err)?;
-        let bool_view = TensorView::contiguous(bool_buf.clone(), dims.clone(), CannDType::Bool)
+        let bool_storage = self.device.alloc_storage(n, DType::U8)?;
+        let bool_buf = bool_storage.require_buf(op)?.clone();
+        let bool_view = TensorView::contiguous(bool_buf, dims.clone(), CannDType::Bool)
             .map_err(map_err)?;
         self.device.with_ws(|ws| {
             self.device
@@ -253,7 +313,7 @@ impl CannStorage {
                 .ops()
                 .cast(&src_view, CannDType::Bool, &bool_view, ws, self.device.rt.default_stream())
         })?;
-        Ok((bool_buf, dims))
+        Ok((bool_storage, dims))
     }
 
     fn run_unary_simple(
@@ -563,6 +623,7 @@ impl BackendDevice for CannDevice {
                 seed: DEFAULT_RNG_SEED,
                 offset: 0,
             })),
+            inflight: Arc::new(Mutex::new(InflightPool::default())),
         })
     }
 
@@ -670,7 +731,14 @@ impl BackendDevice for CannDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
-        self.rt.default_stream().synchronize().map_err(map_err)
+        let pending = self.take_inflight();
+        let res = self.rt.default_stream().synchronize().map_err(map_err);
+        if res.is_err() {
+            self.restore_inflight(pending);
+            return res;
+        }
+        drop(pending);
+        Ok(())
     }
 }
 
@@ -899,8 +967,13 @@ impl BackendStorage for CannStorage {
         let dims = dims_to_i64(lhs_l.dims());
         let lv = self.view_from_layout(lhs_l, "cmp")?;
         let rv = rhs.view_from_layout(rhs_l, "cmp")?;
-        let tmp_bool = self.device.rt.alloc_device(n).map_err(map_err)?;
-        let bv = TensorView::contiguous(tmp_bool, dims.clone(), CannDType::Bool).map_err(map_err)?;
+        let tmp_bool = self.device.alloc_storage(n, DType::U8)?;
+        let bv = TensorView::contiguous(
+            tmp_bool.require_buf("cmp")?.clone(),
+            dims.clone(),
+            CannDType::Bool,
+        )
+        .map_err(map_err)?;
         let out = self.device.alloc_storage(n, DType::U8)?;
         let ov = out.contiguous_view(lhs_l.dims(), "cmp")?;
         self.device.with_ws(|ws| {
@@ -1065,8 +1138,13 @@ impl BackendStorage for CannStorage {
         if n == 0 {
             return self.device.alloc_storage(0, t.dtype);
         }
-        let (cond_buf, cond_dims) = self.ensure_bool_tensor(layout, "where_cond")?;
-        let cv = TensorView::contiguous(cond_buf, cond_dims, CannDType::Bool).map_err(map_err)?;
+        let (cond_storage, cond_dims) = self.ensure_bool_tensor(layout, "where_cond")?;
+        let cv = TensorView::contiguous(
+            cond_storage.require_buf("where_cond")?.clone(),
+            cond_dims,
+            CannDType::Bool,
+        )
+        .map_err(map_err)?;
         let tv = t.view_from_layout(t_l, "where_cond")?;
         let fv = f.view_from_layout(f_l, "where_cond")?;
         let out = self.device.alloc_storage(n, t.dtype)?;
