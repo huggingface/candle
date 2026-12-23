@@ -648,7 +648,7 @@ impl Tensor {
                 dst = Some(self.storage_mut());
             }
             // Two sources sharing the same allocation, but distinct from dst.
-            // `read_recursive` allows for shared read access
+            // The storage lock is recursive, so the shared read access cannot deadlock.
             guards[i] = Some(srcs[i].storage());
         }
         // If `dst` is not yet set we acquire it from `self` now.
