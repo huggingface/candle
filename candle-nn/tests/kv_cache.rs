@@ -121,3 +121,23 @@ fn rotating_kv_cache() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rotating_kv_cache_positions_full_chunk() -> Result<()> {
+    // When a chunk is exactly `max_seq_len` long, `append` returns it in order, so
+    // `positions` must also return the positions in order.
+    for prefill in 0..6 {
+        let mut cache = candle_nn::kv_cache::RotatingCache::new(0, 4);
+        if prefill > 0 {
+            let t = Tensor::arange(0f32, prefill as f32, &Device::Cpu)?;
+            cache.append(&t)?;
+        }
+        let positions = cache.positions(4);
+        let start = prefill as f32;
+        let t = Tensor::arange(start, start + 4., &Device::Cpu)?;
+        let data = cache.append(&t)?.to_vec1::<f32>()?;
+        let data: Vec<usize> = data.into_iter().map(|v| v as usize).collect();
+        assert_eq!(positions, data, "prefill {prefill}");
+    }
+    Ok(())
+}
