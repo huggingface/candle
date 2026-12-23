@@ -51,6 +51,8 @@
 mod accelerate;
 pub mod backend;
 pub mod backprop;
+#[cfg(feature = "cann")]
+pub mod cann_backend;
 pub mod conv;
 mod convert;
 pub mod cpu;
@@ -61,6 +63,7 @@ mod custom_op;
 mod device;
 pub mod display;
 mod dtype;
+mod dummy_cann_backend;
 pub mod dummy_cuda_backend;
 pub mod dummy_dtype;
 mod dummy_metal_backend;
@@ -123,6 +126,12 @@ pub use metal_backend::{MetalDevice, MetalError, MetalStorage};
 
 #[cfg(not(feature = "metal"))]
 pub use dummy_metal_backend::{MetalDevice, MetalError, MetalStorage};
+
+#[cfg(feature = "cann")]
+pub use cann_backend::{CannDevice, CannError, CannStorage};
+
+#[cfg(not(feature = "cann"))]
+pub use dummy_cann_backend::{CannDevice, CannError, CannStorage};
 
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;

@@ -1,7 +1,10 @@
 use crate::layout::LayoutRelation;
 use crate::op::{BackpropOp, Op};
 use crate::tensor::from_storage;
-use crate::{bail, CpuStorage, CudaStorage, Layout, MetalStorage, Result, Shape, Storage, Tensor};
+use crate::{
+    bail, CannStorage, CpuStorage, CudaStorage, Layout, MetalStorage, Result, Shape, Storage,
+    Tensor,
+};
 use std::sync::Arc;
 
 /// Unary ops that can be defined in user-land.
@@ -30,6 +33,17 @@ pub trait CustomOp1 {
     ) -> Result<(MetalStorage, Shape)> {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
+        ))
+    }
+
+    /// The forward pass, as run on an Ascend CANN NPU device.
+    fn cann_fwd(
+        &self,
+        _storage: &CannStorage,
+        _layout: &Layout,
+    ) -> Result<(CannStorage, Shape)> {
+        Err(crate::Error::Cann(
+            format!("no cann implementation for {}", self.name()).into(),
         ))
     }
 
@@ -79,6 +93,19 @@ pub trait CustomOp2 {
     ) -> Result<(MetalStorage, Shape)> {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
+        ))
+    }
+
+    /// The forward pass, as run on an Ascend CANN NPU device.
+    fn cann_fwd(
+        &self,
+        _: &CannStorage,
+        _: &Layout,
+        _: &CannStorage,
+        _: &Layout,
+    ) -> Result<(CannStorage, Shape)> {
+        Err(crate::Error::Cann(
+            format!("no cann implementation for {}", self.name()).into(),
         ))
     }
 
@@ -137,6 +164,21 @@ pub trait CustomOp3 {
     ) -> Result<(MetalStorage, Shape)> {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
+        ))
+    }
+
+    /// The forward pass, as run on an Ascend CANN NPU device.
+    fn cann_fwd(
+        &self,
+        _: &CannStorage,
+        _: &Layout,
+        _: &CannStorage,
+        _: &Layout,
+        _: &CannStorage,
+        _: &Layout,
+    ) -> Result<(CannStorage, Shape)> {
+        Err(crate::Error::Cann(
+            format!("no cann implementation for {}", self.name()).into(),
         ))
     }
 
@@ -271,6 +313,13 @@ pub trait InplaceOp1 {
             format!("no metal implementation for {}", self.name()).into(),
         ))
     }
+
+    /// The forward pass, as run on an Ascend CANN NPU device.
+    fn cann_fwd(&self, _storage: &mut CannStorage, _layout: &Layout) -> Result<()> {
+        Err(crate::Error::Cann(
+            format!("no cann implementation for {}", self.name()).into(),
+        ))
+    }
 }
 
 /// In-place ops that can be defined in user-land.
@@ -342,6 +391,26 @@ pub trait InplaceOpN<const N: usize> {
     ) -> Result<()> {
         let _ = (dst, dst_l, srcs);
         bail!("no aliased metal implementation for {}", self.name())
+    }
+
+    fn cann_fwd(
+        &self,
+        dst: &mut CannStorage,
+        dst_l: &Layout,
+        srcs: [(&CannStorage, &Layout); N],
+    ) -> Result<()> {
+        let _ = (dst, dst_l, srcs);
+        bail!("no cann implementation for {}", self.name())
+    }
+
+    fn cann_fwd_aliased(
+        &self,
+        dst: &mut CannStorage,
+        dst_l: &Layout,
+        srcs: [(Src<'_, CannStorage>, &Layout); N],
+    ) -> Result<()> {
+        let _ = (dst, dst_l, srcs);
+        bail!("no aliased cann implementation for {}", self.name())
     }
 }
 
@@ -428,6 +497,7 @@ impl<C: InplaceOp1> InplaceOpN<0> for C {
     forward_op1!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op1!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op1!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    forward_op1!(cann_fwd, cann_fwd_aliased, CannStorage);
 }
 
 macro_rules! forward_op2 {
@@ -467,6 +537,7 @@ impl<C: InplaceOp2> InplaceOpN<1> for C {
     forward_op2!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op2!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op2!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    forward_op2!(cann_fwd, cann_fwd_aliased, CannStorage);
 }
 
 pub trait InplaceOp2 {
@@ -504,6 +575,20 @@ pub trait InplaceOp2 {
         _ = (s1, l1, s2, l2);
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
+        ))
+    }
+
+    /// The forward pass, as run on an Ascend CANN NPU device.
+    fn cann_fwd(
+        &self,
+        s1: &mut CannStorage,
+        l1: &Layout,
+        s2: &CannStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        _ = (s1, l1, s2, l2);
+        Err(crate::Error::Cann(
+            format!("no cann implementation for {}", self.name()).into(),
         ))
     }
 }
@@ -547,6 +632,7 @@ impl<C: InplaceOp3> InplaceOpN<2> for C {
     forward_op3!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op3!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op3!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    forward_op3!(cann_fwd, cann_fwd_aliased, CannStorage);
 }
 
 pub trait InplaceOp3 {
@@ -593,6 +679,21 @@ pub trait InplaceOp3 {
     ) -> Result<()> {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
+        ))
+    }
+
+    /// The forward pass, as run on an Ascend CANN NPU device.
+    fn cann_fwd(
+        &self,
+        _: &mut CannStorage,
+        _: &Layout,
+        _: &CannStorage,
+        _: &Layout,
+        _: &CannStorage,
+        _: &Layout,
+    ) -> Result<()> {
+        Err(crate::Error::Cann(
+            format!("no cann implementation for {}", self.name()).into(),
         ))
     }
 }

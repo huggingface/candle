@@ -215,6 +215,9 @@ impl candle::CustomOp1 for Sigmoid {
 }
 
 pub fn sigmoid(xs: &Tensor) -> Result<Tensor> {
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return (xs.neg()?.exp()? + 1.0)?.recip();
+    }
     xs.apply_op1(Sigmoid)
 }
 
@@ -435,6 +438,9 @@ impl candle::CustomOp1 for SoftmaxLastDim {
 }
 
 pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return softmax(xs, D::Minus1);
+    }
     xs.apply_op1_no_bwd(&SoftmaxLastDim)
 }
 
@@ -680,6 +686,9 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
             xs.shape(),
             alpha.shape()
         )
+    }
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return rms_norm_slow(xs, alpha, eps);
     }
     xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
 }
@@ -940,6 +949,9 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
             alpha.shape(),
             beta.shape()
         )
+    }
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return layer_norm_slow(xs, alpha, beta, eps);
     }
     xs.apply_op3_no_bwd(alpha, beta, &LayerNorm { eps })
 }
