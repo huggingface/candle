@@ -22,6 +22,10 @@ const INFLIGHT_RECLAIM_BYTES: usize = 512 * 1024 * 1024;
 
 static NEXT_DEVICE_ID: AtomicUsize = AtomicUsize::new(1);
 
+thread_local! {
+    static BOUND_CANN_DEVICE: std::cell::Cell<Option<DeviceId>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum CannError {
     #[error("{0}")]
@@ -93,7 +97,43 @@ impl CannDevice {
         self.ordinal
     }
 
+    pub fn bind_thread(&self) -> Result<()> {
+        let already = BOUND_CANN_DEVICE.with(|cell| cell.get() == Some(self.id));
+        if !already {
+            self.rt.bind_current_thread().map_err(map_err)?;
+            BOUND_CANN_DEVICE.with(|cell| cell.set(Some(self.id)));
+        }
+        Ok(())
+    }
+
+    pub fn with_workspace<T>(
+        &self,
+        f: impl FnOnce(&mut WorkspaceArena) -> velta_cann::CannResult<T>,
+    ) -> Result<T> {
+        self.with_ws(f)
+    }
+
+    pub fn alloc_uninit_storage(&self, count: usize, dtype: DType) -> Result<CannStorage> {
+        self.alloc_storage(count, dtype)
+    }
+
+    pub fn workspace_bytes(&self) -> usize {
+        self.ws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .capacity_bytes()
+    }
+
+    pub fn inflight_stats(&self) -> (usize, usize) {
+        let pool = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (pool.bufs.len(), pool.total_bytes)
+    }
+
     fn with_ws<T>(&self, f: impl FnOnce(&mut WorkspaceArena) -> velta_cann::CannResult<T>) -> Result<T> {
+        self.bind_thread()?;
         let mut ws = self
             .ws
             .lock()
@@ -156,6 +196,7 @@ impl CannDevice {
     }
 
     fn alloc_storage(&self, count: usize, dtype: DType) -> Result<CannStorage> {
+        self.bind_thread()?;
         let byte_len = checked_byte_len(count, dtype)?;
         let buf = if byte_len == 0 {
             None
@@ -179,6 +220,7 @@ impl CannDevice {
         count: usize,
         dtype: DType,
     ) -> Result<CannStorage> {
+        self.bind_thread()?;
         let buf = if bytes.is_empty() {
             None
         } else {
@@ -638,6 +680,7 @@ impl BackendDevice for CannDevice {
     }
 
     fn zeros_impl(&self, shape: &Shape, dtype: DType) -> Result<Self::Storage> {
+        self.bind_thread()?;
         let count = shape.elem_count();
         let storage = self.alloc_storage(count, dtype)?;
         if let Some(ref buf) = storage.buf {
@@ -731,6 +774,7 @@ impl BackendDevice for CannDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
+        self.bind_thread()?;
         let pending = self.take_inflight();
         let res = self.rt.default_stream().synchronize().map_err(map_err);
         if res.is_err() {
@@ -746,6 +790,7 @@ impl BackendStorage for CannStorage {
     type Device = CannDevice;
 
     fn try_clone(&self, _layout: &Layout) -> Result<Self> {
+        self.device.bind_thread()?;
         let dst = self.device.alloc_storage(self.count, self.dtype)?;
         if let (Some(src_buf), Some(dst_buf)) = (&self.buf, &dst.buf) {
             self.device
@@ -765,6 +810,7 @@ impl BackendStorage for CannStorage {
     }
 
     fn to_cpu_storage(&self) -> Result<CpuStorage> {
+        self.device.bind_thread()?;
         let byte_len = checked_byte_len(self.count, self.dtype)?;
         if byte_len == 0 {
             return Ok(bytes_to_cpu_storage(Vec::new(), self.dtype));
@@ -1679,10 +1725,28 @@ impl BackendStorage for CannStorage {
         src_o: usize,
         dst_o: usize,
     ) -> Result<()> {
+        self.device.bind_thread()?;
         if d1 == 0 || d2 == 0 {
             return Ok(());
         }
         let elem_bytes = elem_byte_size(self.dtype, "copy2d")?;
+        if d1 == 1 || (src_s == d2 && dst_s == d2) {
+            let copy_bytes = d1 * d2 * elem_bytes;
+            let src_sub = self
+                .require_buf("copy2d")?
+                .subslice(src_o * elem_bytes, copy_bytes)
+                .map_err(map_err)?;
+            let dst_sub = dst
+                .require_buf("copy2d")?
+                .subslice(dst_o * elem_bytes, copy_bytes)
+                .map_err(map_err)?;
+            return self
+                .device
+                .rt
+                .d2d_async(&dst_sub, &src_sub, self.device.rt.default_stream())
+                .map_err(map_err);
+        }
+        let dt = to_cann_dtype(self.dtype, "copy2d")?;
         let src_span = (d1 - 1) * src_s + d2;
         let dst_span = (d1 - 1) * dst_s + d2;
         let src_sub = self
@@ -1693,18 +1757,26 @@ impl BackendStorage for CannStorage {
             .require_buf("copy2d")?
             .subslice(dst_o * elem_bytes, dst_span * elem_bytes)
             .map_err(map_err)?;
-        self.device
-            .rt
-            .d2d_2d_async(
-                &dst_sub,
-                dst_s * elem_bytes,
-                &src_sub,
-                src_s * elem_bytes,
-                d2 * elem_bytes,
-                d1,
-                self.device.rt.default_stream(),
-            )
-            .map_err(map_err)
+        let sv = TensorView::with_strides(
+            src_sub,
+            vec![d1 as i64, d2 as i64],
+            vec![src_s as i64, 1],
+            dt,
+        )
+        .map_err(map_err)?;
+        let dv = TensorView::with_strides(
+            dst_sub,
+            vec![d1 as i64, d2 as i64],
+            vec![dst_s as i64, 1],
+            dt,
+        )
+        .map_err(map_err)?;
+        self.device.with_ws(|ws| {
+            self.device
+                .rt
+                .ops()
+                .inplace_copy(&dv, &sv, ws, self.device.rt.default_stream())
+        })
     }
 
     fn const_set(&mut self, val: Scalar, l: &Layout) -> Result<()> {

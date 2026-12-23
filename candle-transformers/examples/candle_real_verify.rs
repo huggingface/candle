@@ -316,11 +316,7 @@ fn whisper_encode_and_decode(
     let mut tokens = prompt_prefix.to_vec();
     let mut generated = Vec::new();
     for step in 0..max_new {
-        let dec_in = if step == 0 {
-            Tensor::new(tokens.as_slice(), dev)?.unsqueeze(0)?
-        } else {
-            Tensor::new(&[*tokens.last().unwrap()], dev)?.unsqueeze(0)?
-        };
+        let dec_in = Tensor::new(tokens.as_slice(), dev)?.unsqueeze(0)?;
         let ys = model.decoder.forward(&dec_in, &enc_out, step == 0)?;
         let seq_len = ys.dim(1)?;
         let last_h = ys.i((0..1, seq_len - 1..seq_len, ..))?;
@@ -365,9 +361,9 @@ fn verify_whisper(dir: &PathBuf, wav_path: &PathBuf, npu: &Device, t0: Instant) 
     let prefix = [sot, en, transcribe, notimestamps];
 
     let (cpu_enc, cpu_ids) =
-        whisper_encode_and_decode(dir, &cfg, &Device::Cpu, &mel_cpu, &prefix, eot, 32, "cpu", t0)?;
+        whisper_encode_and_decode(dir, &cfg, &Device::Cpu, &mel_cpu, &prefix, eot, 64, "cpu", t0)?;
     let (npu_enc, npu_ids) =
-        whisper_encode_and_decode(dir, &cfg, npu, &mel_cpu, &prefix, eot, 32, "npu", t0)?;
+        whisper_encode_and_decode(dir, &cfg, npu, &mel_cpu, &prefix, eot, 64, "npu", t0)?;
 
     let cpu_text = tok
         .decode(&cpu_ids, true)
@@ -470,19 +466,67 @@ fn run() -> Result<bool> {
     };
 
     npu.synchronize().ok();
-    let (free_after, _) = mem_free_bytes(&npu).unwrap_or((0, 0));
-    let drift_bytes = free_before.abs_diff(free_after);
-    let drift_pct = if total_bytes > 0 {
-        (drift_bytes as f64 / total_bytes as f64) * 100.0
+    let (cold_free_after, _) = mem_free_bytes(&npu).unwrap_or((0, 0));
+    let cold_drift_bytes = free_before.abs_diff(cold_free_after);
+    let cold_drift_pct = if total_bytes > 0 {
+        (cold_drift_bytes as f64 / total_bytes as f64) * 100.0
     } else {
         0.0
     };
-    let hbm_ok = drift_pct <= 1.0;
+
+    // Steady-state HBM leak check: run one warm NPU-only load + forward + drop pass of Qwen3-0.6B
+    // after WorkspaceArena & CANN operator caches have already warmed up.
+    let (steady_free_before, steady_free_after, steady_err) = {
+        let before = mem_free_bytes(&npu).unwrap_or((0, 0)).0;
+        let warm_res: Result<usize> = (|| {
+            eprintln!("[{:.1}s] hbm_steady: warm qwen3_npu pass", t0.elapsed().as_secs_f64());
+            let cfg_bytes = std::fs::read(args.qwen3_dir.join("config.json")).context("steady config")?;
+            let cfg: qwen3::Config = serde_json::from_slice(&cfg_bytes).context("steady parse cfg")?;
+            let tok = Tokenizer::from_file(args.qwen3_dir.join("tokenizer.json"))
+                .map_err(|e| anyhow::anyhow!("steady tokenizer: {e}"))?;
+            let enc = tok
+                .encode(QWEN3_PROMPT, true)
+                .map_err(|e| anyhow::anyhow!("steady encode: {e}"))?;
+            let ids: Vec<u32> = enc.get_ids().to_vec();
+            let st_path = args.qwen3_dir.join("model.safetensors");
+            let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&st_path], DType::F32, &npu)? };
+            let mut model = qwen3::ModelForCausalLM::new(&cfg, vb)?;
+            let input = Tensor::new(ids.as_slice(), &npu)?.unsqueeze(0)?;
+            let logits = model.forward(&input, 0)?.squeeze(0)?.squeeze(0)?;
+            let v = logits.to_vec1::<f32>()?;
+            Ok(argmax(&v))
+        })();
+        npu.synchronize().ok();
+        let after = mem_free_bytes(&npu).unwrap_or((0, 0)).0;
+        match warm_res {
+            Ok(top1) => {
+                eprintln!("[{:.1}s] hbm_steady: done (top1={top1})", t0.elapsed().as_secs_f64());
+                (before, after, None)
+            }
+            Err(e) => (before, after, Some(format!("{e:#}"))),
+        }
+    };
+    let steady_drift_bytes = steady_free_before.abs_diff(steady_free_after);
+    let steady_drift_pct = if total_bytes > 0 {
+        (steady_drift_bytes as f64 / total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let (workspace_bytes, inflight_count, inflight_bytes) = match &npu {
+        Device::Cann(cd) => {
+            let (cnt, bytes) = cd.inflight_stats();
+            (cd.workspace_bytes(), cnt, bytes)
+        }
+        _ => (0, 0, 0),
+    };
+    let hbm_ok = steady_err.is_none() && steady_drift_pct <= 1.0;
     let total = 4usize;
     if hbm_ok {
         passed += 1;
+    } else if let Some(ref e) = steady_err {
+        failed.push(format!("hbm_steady_err: {e}"));
     } else {
-        failed.push(format!("hbm_leak: drift_pct={drift_pct:.4}"));
+        failed.push(format!("hbm_leak: steady_drift_pct={steady_drift_pct:.4}"));
     }
 
     let ok = passed == total && failed.is_empty();
@@ -495,11 +539,19 @@ fn run() -> Result<bool> {
         "embedding": embed_val,
         "whisper": whisper_val,
         "hbm": {
-            "free_before": free_before,
-            "free_after": free_after,
             "total_bytes": total_bytes,
-            "drift_bytes": drift_bytes,
-            "drift_pct": drift_pct,
+            "cold_free_before": free_before,
+            "cold_free_after": cold_free_after,
+            "cold_drift_bytes": cold_drift_bytes,
+            "cold_drift_pct": cold_drift_pct,
+            "steady_free_before": steady_free_before,
+            "steady_free_after": steady_free_after,
+            "steady_drift_bytes": steady_drift_bytes,
+            "steady_drift_pct": steady_drift_pct,
+            "workspace_bytes": workspace_bytes,
+            "inflight_count": inflight_count,
+            "inflight_bytes": inflight_bytes,
+            "steady_err": steady_err,
         }
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
