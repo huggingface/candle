@@ -35,8 +35,3 @@ flash-attn = ["cuda", "dep:candle-flash-attn"]
 mkl = ["dep:intel-mkl-src", "candle/mkl", "candle-nn/mkl"]
 metal = ["candle/metal", "candle-nn/metal"]
 metal-debug-labels = ["metal", "candle/metal-debug-labels", "candle-nn/metal-debug-labels"]
-
-[dev-dependencies]
-anyhow = { workspace = true }
-hound = { workspace = true }
-tokenizers = { workspace = true }
