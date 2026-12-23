@@ -402,6 +402,15 @@ impl CannStorage {
         if n == 0 {
             return self.device.alloc_storage(0, self.dtype);
         }
+        if self.dtype == DType::U32 {
+            // CANN 9.2.1 binary ops lack DT_UINT32 kernels; widen losslessly to I64.
+            let lhs_i64 = self.to_dtype(lhs_l, DType::I64)?;
+            let rhs_i64 = rhs.to_dtype(rhs_l, DType::I64)?;
+            let cl_l = Layout::contiguous(lhs_l.shape());
+            let cl_r = Layout::contiguous(rhs_l.shape());
+            let res_i64 = lhs_i64.run_binary_simple(&rhs_i64, &cl_l, &cl_r, op_name, call)?;
+            return res_i64.to_dtype(&cl_l, DType::U32);
+        }
         let out = self.device.alloc_storage(n, self.dtype)?;
         let lv = self.view_from_layout(lhs_l, op_name)?;
         let rv = rhs.view_from_layout(rhs_l, op_name)?;
@@ -1010,6 +1019,14 @@ impl BackendStorage for CannStorage {
         if n == 0 {
             return self.device.alloc_storage(0, DType::U8);
         }
+        if self.dtype == DType::U32 {
+            // CANN 9.2.1 comparison ops omit DT_UINT32; widen losslessly to I64.
+            let lhs_i64 = self.to_dtype(lhs_l, DType::I64)?;
+            let rhs_i64 = rhs.to_dtype(rhs_l, DType::I64)?;
+            let cl_l = Layout::contiguous(lhs_l.shape());
+            let cl_r = Layout::contiguous(rhs_l.shape());
+            return lhs_i64.cmp(op, &rhs_i64, &cl_l, &cl_r);
+        }
         let dims = dims_to_i64(lhs_l.dims());
         let lv = self.view_from_layout(lhs_l, "cmp")?;
         let rv = rhs.view_from_layout(rhs_l, "cmp")?;
@@ -1183,6 +1200,15 @@ impl BackendStorage for CannStorage {
         let n = t_l.shape().elem_count();
         if n == 0 {
             return self.device.alloc_storage(0, t.dtype);
+        }
+        if t.dtype == DType::U32 {
+            // CANN 9.2.1 aclnnSWhere may omit DT_UINT32; widen losslessly to I64.
+            let t_i64 = t.to_dtype(t_l, DType::I64)?;
+            let f_i64 = f.to_dtype(f_l, DType::I64)?;
+            let cl_t = Layout::contiguous(t_l.shape());
+            let cl_f = Layout::contiguous(f_l.shape());
+            let res_i64 = self.where_cond(layout, &t_i64, &cl_t, &f_i64, &cl_f)?;
+            return res_i64.to_dtype(&cl_t, DType::U32);
         }
         let (cond_storage, cond_dims) = self.ensure_bool_tensor(layout, "where_cond")?;
         let cv = TensorView::contiguous(

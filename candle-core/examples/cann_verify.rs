@@ -464,7 +464,183 @@ fn run_all(cann: &Device) -> (Report, Option<String>) {
         assert_close("model_whisper_encoder", &w_n, &w_c, 5e-3)
     })());
 
-    // 10. 10-round HBM leak check (<= 1% drift of total HBM)
+    // 10. Multi-DType operator matrix (`BF16`, `F16`, `F64`, `I16`, `I64`, `U32`, `U8`)
+    let assert_close_f32_cast = |name: &str, got: &Tensor, expected: &Tensor, min_cos: f64, max_tol: f64| -> Result<()> {
+        if got.dims() != expected.dims() {
+            candle_core::bail!("{name}: shape mismatch {:?} vs {:?}", got.dims(), expected.dims());
+        }
+        let gv = got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let ev = expected.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let (cos, max_err) = cosine_and_max_err(&gv, &ev);
+        if !max_err.is_finite() || !cos.is_finite() || (cos < min_cos && max_err > max_tol) || max_err > max_tol.max(5e-1) {
+            candle_core::bail!("{name}: cos={cos:.6} max_err={max_err:.6}");
+        }
+        Ok(())
+    };
+
+    rep.record("dtype_bf16_matrix", (|| {
+        let a_c = det_tensor(&[2, 4], 51, 1.5, &cpu)?.to_dtype(DType::BF16)?;
+        let b_c = det_tensor(&[2, 4], 52, 1.5, &cpu)?.to_dtype(DType::BF16)?;
+        let a_n = a_c.to_device(cann)?;
+        let b_n = b_c.to_device(cann)?;
+        assert_close_f32_cast("bf16_neg", &a_n.neg()?, &a_c.neg()?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_abs", &a_n.abs()?, &a_c.abs()?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_exp", &a_n.exp()?, &a_c.exp()?, 0.999, 5e-2)?;
+        assert_close_f32_cast("bf16_gelu", &a_n.gelu()?, &a_c.gelu()?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_silu", &a_n.silu()?, &a_c.silu()?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_relu", &a_n.relu()?, &a_c.relu()?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_add", &a_n.add(&b_n)?, &a_c.add(&b_c)?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_sub", &a_n.sub(&b_n)?, &a_c.sub(&b_c)?, 0.999, 2e-2)?;
+        assert_close_f32_cast("bf16_mul", &a_n.mul(&b_n)?, &a_c.mul(&b_c)?, 0.999, 2e-2)?;
+        let b_pos_c = det_tensor(&[2, 4], 53, 1.0, &cpu)?.abs()?.affine(1.0, 0.5)?.to_dtype(DType::BF16)?;
+        let b_pos_n = b_pos_c.to_device(cann)?;
+        assert_close_f32_cast("bf16_div", &a_n.div(&b_pos_n)?, &a_c.div(&b_pos_c)?, 0.999, 5e-2)?;
+        assert_close_f32_cast("bf16_sum", &a_n.sum_keepdim(1)?, &a_c.sum_keepdim(1)?, 0.999, 5e-2)?;
+        assert_exact_u8("bf16_gt", &a_n.gt(&b_n)?, &a_c.gt(&b_c)?)?;
+        assert_close("bf16_to_f32", &a_n.to_dtype(DType::F32)?, &a_c.to_dtype(DType::F32)?, 1e-6)?;
+        let l_c = det_tensor(&[8, 16], 54, 0.5, &cpu)?.to_dtype(DType::BF16)?;
+        let r_c = det_tensor(&[16, 12], 55, 0.5, &cpu)?.to_dtype(DType::BF16)?;
+        assert_close_f32_cast(
+            "bf16_matmul",
+            &l_c.to_device(cann)?.matmul(&r_c.to_device(cann)?)?,
+            &l_c.matmul(&r_c)?,
+            0.999,
+            5e-2,
+        )
+    })());
+
+    rep.record("dtype_f16_matrix", (|| {
+        let a_c = det_tensor(&[2, 4], 61, 1.5, &cpu)?.to_dtype(DType::F16)?;
+        let b_c = det_tensor(&[2, 4], 62, 1.5, &cpu)?.to_dtype(DType::F16)?;
+        let a_n = a_c.to_device(cann)?;
+        let b_n = b_c.to_device(cann)?;
+        assert_close_f32_cast("f16_neg", &a_n.neg()?, &a_c.neg()?, 0.999, 1e-2)?;
+        assert_close_f32_cast("f16_abs", &a_n.abs()?, &a_c.abs()?, 0.999, 1e-2)?;
+        assert_close_f32_cast("f16_exp", &a_n.exp()?, &a_c.exp()?, 0.999, 2e-2)?;
+        assert_close_f32_cast("f16_silu", &a_n.silu()?, &a_c.silu()?, 0.999, 1e-2)?;
+        assert_close_f32_cast("f16_relu", &a_n.relu()?, &a_c.relu()?, 0.999, 1e-2)?;
+        assert_close_f32_cast("f16_add", &a_n.add(&b_n)?, &a_c.add(&b_c)?, 0.999, 1e-2)?;
+        assert_close_f32_cast("f16_sub", &a_n.sub(&b_n)?, &a_c.sub(&b_c)?, 0.999, 1e-2)?;
+        assert_close_f32_cast("f16_mul", &a_n.mul(&b_n)?, &a_c.mul(&b_c)?, 0.999, 1e-2)?;
+        let b_pos_c = det_tensor(&[2, 4], 63, 1.0, &cpu)?.abs()?.affine(1.0, 0.5)?.to_dtype(DType::F16)?;
+        let b_pos_n = b_pos_c.to_device(cann)?;
+        assert_close_f32_cast("f16_div", &a_n.div(&b_pos_n)?, &a_c.div(&b_pos_c)?, 0.999, 2e-2)?;
+        assert_close_f32_cast("f16_sum", &a_n.sum_keepdim(1)?, &a_c.sum_keepdim(1)?, 0.999, 2e-2)?;
+        assert_exact_u8("f16_gt", &a_n.gt(&b_n)?, &a_c.gt(&b_c)?)?;
+        assert_close("f16_to_f32", &a_n.to_dtype(DType::F32)?, &a_c.to_dtype(DType::F32)?, 1e-6)?;
+        let l_c = det_tensor(&[8, 16], 64, 0.5, &cpu)?.to_dtype(DType::F16)?;
+        let r_c = det_tensor(&[16, 12], 65, 0.5, &cpu)?.to_dtype(DType::F16)?;
+        assert_close_f32_cast(
+            "f16_matmul",
+            &l_c.to_device(cann)?.matmul(&r_c.to_device(cann)?)?,
+            &l_c.matmul(&r_c)?,
+            0.999,
+            2e-2,
+        )
+    })());
+
+    rep.record("dtype_f64_matrix", (|| {
+        let a_c = Tensor::from_vec(vec![-2.25f64, -0.5, 0.75, 1.5, 2.0, -3.5], (2, 3), &cpu)?;
+        let b_c = Tensor::from_vec(vec![1.25f64, 2.0, -1.5, 0.5, 4.0, -2.0], (2, 3), &cpu)?;
+        let a_n = a_c.to_device(cann)?;
+        let b_n = b_c.to_device(cann)?;
+        let check_f64 = |name: &str, g: &Tensor, e: &Tensor| -> Result<()> {
+            let gv = g.flatten_all()?.to_vec1::<f64>()?;
+            let ev = e.flatten_all()?.to_vec1::<f64>()?;
+            let m = gv.iter().zip(ev.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+            if !m.is_finite() || m > 1e-6 {
+                candle_core::bail!("{name}: max_err={m:.3e}");
+            }
+            Ok(())
+        };
+        check_f64("f64_neg", &a_n.neg()?, &a_c.neg()?)?;
+        check_f64("f64_abs", &a_n.abs()?, &a_c.abs()?)?;
+        check_f64("f64_add", &a_n.add(&b_n)?, &a_c.add(&b_c)?)?;
+        check_f64("f64_sub", &a_n.sub(&b_n)?, &a_c.sub(&b_c)?)?;
+        check_f64("f64_mul", &a_n.mul(&b_n)?, &a_c.mul(&b_c)?)?;
+        check_f64("f64_div", &a_n.div(&b_n)?, &a_c.div(&b_c)?)?;
+        check_f64("f64_sum", &a_n.sum_keepdim(1)?, &a_c.sum_keepdim(1)?)?;
+        assert_exact_u8("f64_lt", &a_n.lt(&b_n)?, &a_c.lt(&b_c)?)?;
+        assert_close("f64_to_f32", &a_n.to_dtype(DType::F32)?, &a_c.to_dtype(DType::F32)?, 1e-6)
+    })());
+
+    rep.record("dtype_int_u8_u32_i16_i64_matrix", (|| {
+        // I64
+        let a64_c = Tensor::from_vec(vec![10i64, -3, 7, 2, -8, 12], (2, 3), &cpu)?;
+        let b64_c = Tensor::from_vec(vec![4i64, 5, -2, 2, 1, 3], (2, 3), &cpu)?;
+        let a64_n = a64_c.to_device(cann)?;
+        let b64_n = b64_c.to_device(cann)?;
+        let ids_c = Tensor::from_vec(vec![1u32, 0], 2, &cpu)?;
+        let ids_n = ids_c.to_device(cann)?;
+        let cond_c = a64_c.gt(&b64_c)?;
+        let cond_n = a64_n.gt(&b64_n)?;
+        assert_exact_u8("i64_eq", &a64_n.eq(&b64_n)?, &a64_c.eq(&b64_c)?)?;
+        assert_exact_u8("i64_gt", &cond_n, &cond_c)?;
+        let check_i64 = |name: &str, g: &Tensor, e: &Tensor| -> Result<()> {
+            let gv = g.flatten_all()?.to_vec1::<i64>()?;
+            let ev = e.flatten_all()?.to_vec1::<i64>()?;
+            if gv != ev {
+                candle_core::bail!("{name}: got {gv:?} expected {ev:?}");
+            }
+            Ok(())
+        };
+        check_i64("i64_add", &a64_n.add(&b64_n)?, &a64_c.add(&b64_c)?)?;
+        check_i64("i64_sub", &a64_n.sub(&b64_n)?, &a64_c.sub(&b64_c)?)?;
+        check_i64("i64_mul", &a64_n.mul(&b64_n)?, &a64_c.mul(&b64_c)?)?;
+        check_i64("i64_where", &cond_n.where_cond(&a64_n, &b64_n)?, &cond_c.where_cond(&a64_c, &b64_c)?)?;
+        check_i64("i64_index_select", &a64_n.index_select(&ids_n, 0)?, &a64_c.index_select(&ids_c, 0)?)?;
+        assert_close("i64_to_f32", &a64_n.to_dtype(DType::F32)?, &a64_c.to_dtype(DType::F32)?, 1e-6)?;
+
+        // I16
+        let a16_c = Tensor::from_vec(vec![10i16, -3, 7, 2, -8, 12], (2, 3), &cpu)?;
+        let b16_c = Tensor::from_vec(vec![4i16, 5, -2, 2, 1, 3], (2, 3), &cpu)?;
+        let a16_n = a16_c.to_device(cann)?;
+        let b16_n = b16_c.to_device(cann)?;
+        let c16_c = a16_c.gt(&b16_c)?;
+        let c16_n = a16_n.gt(&b16_n)?;
+        assert_exact_u8("i16_eq", &a16_n.eq(&b16_n)?, &a16_c.eq(&b16_c)?)?;
+        assert_exact_u8("i16_gt", &c16_n, &c16_c)?;
+        check_i64("i16_add", &a16_n.add(&b16_n)?.to_dtype(DType::I64)?, &a16_c.add(&b16_c)?.to_dtype(DType::I64)?)?;
+        check_i64("i16_sub", &a16_n.sub(&b16_n)?.to_dtype(DType::I64)?, &a16_c.sub(&b16_c)?.to_dtype(DType::I64)?)?;
+        check_i64("i16_mul", &a16_n.mul(&b16_n)?.to_dtype(DType::I64)?, &a16_c.mul(&b16_c)?.to_dtype(DType::I64)?)?;
+        check_i64("i16_where", &c16_n.where_cond(&a16_n, &b16_n)?.to_dtype(DType::I64)?, &c16_c.where_cond(&a16_c, &b16_c)?.to_dtype(DType::I64)?)?;
+        check_i64("i16_index_select", &a16_n.index_select(&ids_n, 0)?.to_dtype(DType::I64)?, &a16_c.index_select(&ids_c, 0)?.to_dtype(DType::I64)?)?;
+        assert_close("i16_to_f32", &a16_n.to_dtype(DType::F32)?, &a16_c.to_dtype(DType::F32)?, 1e-6)?;
+
+        // U32
+        let au32_c = Tensor::from_vec(vec![10u32, 3, 7, 2, 8, 12], (2, 3), &cpu)?;
+        let bu32_c = Tensor::from_vec(vec![4u32, 2, 1, 2, 5, 3], (2, 3), &cpu)?;
+        let au32_n = au32_c.to_device(cann)?;
+        let bu32_n = bu32_c.to_device(cann)?;
+        let cu32_c = au32_c.gt(&bu32_c)?;
+        let cu32_n = au32_n.gt(&bu32_n)?;
+        assert_exact_u8("u32_eq", &au32_n.eq(&bu32_n)?, &au32_c.eq(&bu32_c)?)?;
+        assert_exact_u8("u32_gt", &cu32_n, &cu32_c)?;
+        assert_exact_u32("u32_add", &au32_n.add(&bu32_n)?, &au32_c.add(&bu32_c)?)?;
+        assert_exact_u32("u32_sub", &au32_n.sub(&bu32_n)?, &au32_c.sub(&bu32_c)?)?;
+        assert_exact_u32("u32_mul", &au32_n.mul(&bu32_n)?, &au32_c.mul(&bu32_c)?)?;
+        assert_exact_u32("u32_where", &cu32_n.where_cond(&au32_n, &bu32_n)?, &cu32_c.where_cond(&au32_c, &bu32_c)?)?;
+        assert_exact_u32("u32_index_select", &au32_n.index_select(&ids_n, 0)?, &au32_c.index_select(&ids_c, 0)?)?;
+        check_i64("u32_to_i64", &au32_n.to_dtype(DType::I64)?, &au32_c.to_dtype(DType::I64)?)?;
+
+        // U8
+        let au8_c = Tensor::from_vec(vec![10u8, 3, 7, 2, 8, 12], (2, 3), &cpu)?;
+        let bu8_c = Tensor::from_vec(vec![4u8, 2, 1, 2, 5, 3], (2, 3), &cpu)?;
+        let au8_n = au8_c.to_device(cann)?;
+        let bu8_n = bu8_c.to_device(cann)?;
+        let cu8_c = au8_c.gt(&bu8_c)?;
+        let cu8_n = au8_n.gt(&bu8_n)?;
+        assert_exact_u8("u8_eq", &au8_n.eq(&bu8_n)?, &au8_c.eq(&bu8_c)?)?;
+        assert_exact_u8("u8_gt", &cu8_n, &cu8_c)?;
+        assert_exact_u8("u8_add", &au8_n.add(&bu8_n)?, &au8_c.add(&bu8_c)?)?;
+        assert_exact_u8("u8_sub", &au8_n.sub(&bu8_n)?, &au8_c.sub(&bu8_c)?)?;
+        assert_exact_u8("u8_mul", &au8_n.mul(&bu8_n)?, &au8_c.mul(&bu8_c)?)?;
+        assert_exact_u8("u8_where", &cu8_n.where_cond(&au8_n, &bu8_n)?, &cu8_c.where_cond(&au8_c, &bu8_c)?)?;
+        assert_exact_u8("u8_index_select", &au8_n.index_select(&ids_n, 0)?, &au8_c.index_select(&ids_c, 0)?)?;
+        check_i64("u8_to_i64", &au8_n.to_dtype(DType::I64)?, &au8_c.to_dtype(DType::I64)?)
+    })());
+
+    // 11. 10-round HBM leak check (<= 1% drift of total HBM)
     let mut hbm_note = None;
     rep.record("hbm_leak_10_rounds", (|| {
         let rt = cann.as_cann_device()?.runtime();

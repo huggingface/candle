@@ -27,10 +27,12 @@ const EMBED_SENTENCES: [&str; 2] = [
 ];
 
 struct Args {
-    qwen3_dir: PathBuf,
-    embed_dir: PathBuf,
-    whisper_dir: PathBuf,
-    wav: PathBuf,
+    qwen3_dir: Option<PathBuf>,
+    embed_dir: Option<PathBuf>,
+    whisper_dir: Option<PathBuf>,
+    wav: Option<PathBuf>,
+    qwen3_4b_dir: Option<PathBuf>,
+    qwen3_4b_only: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -38,25 +40,67 @@ fn parse_args() -> Result<Args> {
     let mut embed_dir = None;
     let mut whisper_dir = None;
     let mut wav = None;
+    let mut qwen3_4b_dir = None;
+    let mut qwen3_4b_only = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
-        let val = it
-            .next()
-            .with_context(|| format!("missing value for argument {arg}"))?;
         match arg.as_str() {
-            "--qwen3-dir" => qwen3_dir = Some(PathBuf::from(val)),
-            "--embed-dir" => embed_dir = Some(PathBuf::from(val)),
-            "--whisper-dir" => whisper_dir = Some(PathBuf::from(val)),
-            "--wav" => wav = Some(PathBuf::from(val)),
+            "--qwen3-4b-only" => {
+                qwen3_4b_only = true;
+            }
+            "--qwen3-dir" => {
+                let val = it.next().context("missing value for --qwen3-dir")?;
+                qwen3_dir = Some(PathBuf::from(val));
+            }
+            "--embed-dir" => {
+                let val = it.next().context("missing value for --embed-dir")?;
+                embed_dir = Some(PathBuf::from(val));
+            }
+            "--whisper-dir" => {
+                let val = it.next().context("missing value for --whisper-dir")?;
+                whisper_dir = Some(PathBuf::from(val));
+            }
+            "--wav" => {
+                let val = it.next().context("missing value for --wav")?;
+                wav = Some(PathBuf::from(val));
+            }
+            "--qwen3-4b-dir" => {
+                let val = it.next().context("missing value for --qwen3-4b-dir")?;
+                qwen3_4b_dir = Some(PathBuf::from(val));
+            }
             other => bail!("unknown argument: {other}"),
         }
     }
+    if qwen3_4b_only {
+        if qwen3_4b_dir.is_none() {
+            bail!("--qwen3-4b-dir required when --qwen3-4b-only is set");
+        }
+    } else if qwen3_dir.is_none() || embed_dir.is_none() || whisper_dir.is_none() || wav.is_none() {
+        bail!("--qwen3-dir, --embed-dir, --whisper-dir, and --wav required (or pass --qwen3-4b-only --qwen3-4b-dir <path>)");
+    }
     Ok(Args {
-        qwen3_dir: qwen3_dir.context("--qwen3-dir required")?,
-        embed_dir: embed_dir.context("--embed-dir required")?,
-        whisper_dir: whisper_dir.context("--whisper-dir required")?,
-        wav: wav.context("--wav required")?,
+        qwen3_dir,
+        embed_dir,
+        whisper_dir,
+        wav,
+        qwen3_4b_dir,
+        qwen3_4b_only,
     })
+}
+
+fn collect_safetensors_shards(dir: &PathBuf) -> Result<Vec<PathBuf>> {
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+        let p = entry?.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+            shards.push(p);
+        }
+    }
+    shards.sort();
+    if shards.is_empty() {
+        bail!("no *.safetensors files found in {}", dir.display());
+    }
+    Ok(shards)
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -406,17 +450,215 @@ fn main() -> ExitCode {
     }
 }
 
+fn verify_qwen3_4b(dir: &PathBuf, npu: &Device, t0: Instant) -> Result<Value> {
+    eprintln!("[{:.1}s] qwen3_4b: start load config/tokenizer", t0.elapsed().as_secs_f64());
+    let cfg_bytes = std::fs::read(dir.join("config.json")).context("qwen3_4b config.json")?;
+    let cfg: qwen3::Config = serde_json::from_slice(&cfg_bytes).context("parse qwen3_4b config")?;
+    let tok = Tokenizer::from_file(dir.join("tokenizer.json"))
+        .map_err(|e| anyhow::anyhow!("qwen3_4b tokenizer: {e}"))?;
+    let enc = tok
+        .encode(QWEN3_PROMPT, true)
+        .map_err(|e| anyhow::anyhow!("qwen3_4b encode: {e}"))?;
+    let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
+    let shards = collect_safetensors_shards(dir)?;
+    let shard_refs: Vec<&PathBuf> = shards.iter().collect();
+    eprintln!(
+        "[{:.1}s] qwen3_4b: found {} shards, cpu F32 forward",
+        t0.elapsed().as_secs_f64(),
+        shards.len()
+    );
+
+    let cpu = Device::Cpu;
+    let (cpu_logits, cpu_top1) = {
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&shard_refs, DType::F32, &cpu)? };
+        let mut model = qwen3::ModelForCausalLM::new(&cfg, vb)?;
+        let input = Tensor::new(prompt_ids.as_slice(), &cpu)?.unsqueeze(0)?;
+        let logits = model.forward(&input, 0)?.squeeze(0)?.squeeze(0)?;
+        let v = logits.to_vec1::<f32>()?;
+        let top1 = argmax(&v);
+        (v, top1)
+    };
+    eprintln!(
+        "[{:.1}s] qwen3_4b: cpu F32 done (top1={cpu_top1}), npu F32 forward",
+        t0.elapsed().as_secs_f64()
+    );
+
+    let (npu_f32_logits, npu_f32_top1, gen_f32_ids, gen_f32_text) = {
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&shard_refs, DType::F32, npu)? };
+        let mut model = qwen3::ModelForCausalLM::new(&cfg, vb)?;
+        let input = Tensor::new(prompt_ids.as_slice(), npu)?.unsqueeze(0)?;
+        let logits = model.forward(&input, 0)?.squeeze(0)?.squeeze(0)?;
+        let v = logits.to_vec1::<f32>()?;
+        let top1 = argmax(&v);
+        let mut out_ids = Vec::with_capacity(8);
+        let mut next_tok = top1 as u32;
+        out_ids.push(next_tok);
+        let mut offset = prompt_ids.len();
+        for _ in 1..8 {
+            let step_in = Tensor::new(&[next_tok], npu)?.unsqueeze(0)?;
+            let step_logits = model.forward(&step_in, offset)?.squeeze(0)?.squeeze(0)?;
+            let sv = step_logits.to_vec1::<f32>()?;
+            next_tok = argmax(&sv) as u32;
+            out_ids.push(next_tok);
+            offset += 1;
+        }
+        let text = tok
+            .decode(&out_ids, true)
+            .map_err(|e| anyhow::anyhow!("qwen3_4b f32 decode: {e}"))?;
+        (v, top1, out_ids, text)
+    };
+    npu.synchronize().ok();
+    eprintln!(
+        "[{:.1}s] qwen3_4b: npu F32 done (top1={npu_f32_top1}, gen={gen_f32_text:?}), npu BF16 forward",
+        t0.elapsed().as_secs_f64()
+    );
+
+    let (npu_bf16_logits, npu_bf16_top1, gen_bf16_ids, gen_bf16_text, cold_bf16_before, cold_bf16_after) = {
+        let before = mem_free_bytes(npu).unwrap_or((0, 0)).0;
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&shard_refs, DType::BF16, npu)? };
+        let mut model = qwen3::ModelForCausalLM::new(&cfg, vb)?;
+        let input = Tensor::new(prompt_ids.as_slice(), npu)?.unsqueeze(0)?;
+        let logits = model.forward(&input, 0)?.squeeze(0)?.squeeze(0)?.to_dtype(DType::F32)?;
+        let v = logits.to_vec1::<f32>()?;
+        let top1 = argmax(&v);
+        let mut out_ids = Vec::with_capacity(8);
+        let mut next_tok = top1 as u32;
+        out_ids.push(next_tok);
+        let mut offset = prompt_ids.len();
+        for _ in 1..8 {
+            let step_in = Tensor::new(&[next_tok], npu)?.unsqueeze(0)?;
+            let step_logits = model
+                .forward(&step_in, offset)?
+                .squeeze(0)?
+                .squeeze(0)?
+                .to_dtype(DType::F32)?;
+            let sv = step_logits.to_vec1::<f32>()?;
+            next_tok = argmax(&sv) as u32;
+            out_ids.push(next_tok);
+            offset += 1;
+        }
+        let text = tok
+            .decode(&out_ids, true)
+            .map_err(|e| anyhow::anyhow!("qwen3_4b bf16 decode: {e}"))?;
+        drop(model);
+        npu.synchronize().ok();
+        let after = mem_free_bytes(npu).unwrap_or((0, 0)).0;
+        (v, top1, out_ids, text, before, after)
+    };
+    eprintln!(
+        "[{:.1}s] qwen3_4b: npu BF16 warm pass #1 done (top1={npu_bf16_top1}, gen={gen_bf16_text:?}), running steady pass #2",
+        t0.elapsed().as_secs_f64()
+    );
+    let (steady_before, steady_after) = {
+        let before = mem_free_bytes(npu).unwrap_or((0, 0)).0;
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&shard_refs, DType::BF16, npu)? };
+        let mut model = qwen3::ModelForCausalLM::new(&cfg, vb)?;
+        let input = Tensor::new(prompt_ids.as_slice(), npu)?.unsqueeze(0)?;
+        let logits = model.forward(&input, 0)?.squeeze(0)?.squeeze(0)?.to_dtype(DType::F32)?;
+        let _ = logits.to_vec1::<f32>()?;
+        drop(model);
+        npu.synchronize().ok();
+        let after = mem_free_bytes(npu).unwrap_or((0, 0)).0;
+        (before, after)
+    };
+    let cold_bf16_drift_bytes = cold_bf16_before.abs_diff(cold_bf16_after);
+    let total_bytes = mem_free_bytes(npu).unwrap_or((0, 0)).1;
+    let cold_bf16_drift_pct = if total_bytes > 0 {
+        (cold_bf16_drift_bytes as f64 / total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let f32_cos = cosine(&npu_f32_logits, &cpu_logits);
+    let f32_err = max_abs_err(&npu_f32_logits, &cpu_logits);
+    let bf16_cos = cosine(&npu_bf16_logits, &cpu_logits);
+    let bf16_err = max_abs_err(&npu_bf16_logits, &cpu_logits);
+    let steady_drift_bytes = steady_before.abs_diff(steady_after);
+    let steady_drift_pct = if total_bytes > 0 {
+        (steady_drift_bytes as f64 / total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let ok = f32_cos >= 0.9995
+        && npu_f32_top1 == cpu_top1
+        && bf16_cos >= 0.999
+        && npu_bf16_top1 == cpu_top1
+        && steady_drift_pct <= 1.0;
+
+    Ok(json!({
+        "ok": ok,
+        "model": "Qwen/Qwen3-4B-Instruct-2507",
+        "shards": shards.len(),
+        "prompt": QWEN3_PROMPT,
+        "prompt_tokens": prompt_ids.len(),
+        "cpu_top1_id": cpu_top1,
+        "cpu_top1_token": tok.decode(&[cpu_top1 as u32], false).unwrap_or_default(),
+        "f32": {
+            "logits_cosine": f32_cos,
+            "logits_max_abs_err": f32_err,
+            "npu_top1_id": npu_f32_top1,
+            "top1_match": npu_f32_top1 == cpu_top1,
+            "npu_gen_8_ids": gen_f32_ids,
+            "npu_gen_8_text": gen_f32_text,
+        },
+        "bf16": {
+            "logits_cosine": bf16_cos,
+            "logits_max_abs_err": bf16_err,
+            "npu_top1_id": npu_bf16_top1,
+            "top1_match": npu_bf16_top1 == cpu_top1,
+            "npu_gen_8_ids": gen_bf16_ids,
+            "npu_gen_8_text": gen_bf16_text,
+            "cold_drift_bytes": cold_bf16_drift_bytes,
+            "cold_drift_pct": cold_bf16_drift_pct,
+            "steady_free_before": steady_before,
+            "steady_free_after": steady_after,
+            "steady_drift_bytes": steady_drift_bytes,
+            "steady_drift_pct": steady_drift_pct,
+        },
+    }))
+}
+
 fn run() -> Result<bool> {
     let t0 = Instant::now();
     let args = parse_args()?;
     eprintln!("[{:.1}s] init Device::new_cann(0)", t0.elapsed().as_secs_f64());
     let npu = Device::new_cann(0).context("Device::new_cann(0)")?;
+
+    if args.qwen3_4b_only {
+        let dir = args.qwen3_4b_dir.context("--qwen3-4b-dir required")?;
+        let val = verify_qwen3_4b(&dir, &npu, t0)?;
+        let ok = val["ok"].as_bool().unwrap_or(false);
+        let (workspace_bytes, inflight_count, inflight_bytes) = match &npu {
+            Device::Cann(cd) => {
+                let (cnt, bytes) = cd.inflight_stats();
+                (cd.workspace_bytes(), cnt, bytes)
+            }
+            _ => (0, 0, 0),
+        };
+        let out = json!({
+            "status": if ok { "PASS" } else { "FAIL" },
+            "passed": usize::from(ok),
+            "total": 1,
+            "failed": if ok { vec![] } else { vec!["qwen3_4b"] },
+            "qwen3_4b": val,
+            "workspace_bytes": workspace_bytes,
+            "inflight_count": inflight_count,
+            "inflight_bytes": inflight_bytes,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(ok);
+    }
+
+    let qwen3_dir = args.qwen3_dir.context("--qwen3-dir required")?;
+    let embed_dir = args.embed_dir.context("--embed-dir required")?;
+    let whisper_dir = args.whisper_dir.context("--whisper-dir required")?;
+    let wav = args.wav.context("--wav required")?;
     let (free_before, total_bytes) = mem_free_bytes(&npu).unwrap_or((0, 0));
 
     let mut failed: Vec<String> = Vec::new();
     let mut passed = 0usize;
 
-    let qwen3_val = match verify_qwen3(&args.qwen3_dir, &npu, t0) {
+    let qwen3_val = match verify_qwen3(&qwen3_dir, &npu, t0) {
         Ok(v) => {
             if v["ok"].as_bool().unwrap_or(false) {
                 passed += 1;
@@ -433,7 +675,7 @@ fn run() -> Result<bool> {
 
     npu.synchronize().ok();
 
-    let embed_val = match verify_embedding(&args.embed_dir, &npu, t0) {
+    let embed_val = match verify_embedding(&embed_dir, &npu, t0) {
         Ok(v) => {
             if v["ok"].as_bool().unwrap_or(false) {
                 passed += 1;
@@ -450,7 +692,7 @@ fn run() -> Result<bool> {
 
     npu.synchronize().ok();
 
-    let whisper_val = match verify_whisper(&args.whisper_dir, &args.wav, &npu, t0) {
+    let whisper_val = match verify_whisper(&whisper_dir, &wav, &npu, t0) {
         Ok(v) => {
             if v["ok"].as_bool().unwrap_or(false) {
                 passed += 1;
@@ -480,15 +722,15 @@ fn run() -> Result<bool> {
         let before = mem_free_bytes(&npu).unwrap_or((0, 0)).0;
         let warm_res: Result<usize> = (|| {
             eprintln!("[{:.1}s] hbm_steady: warm qwen3_npu pass", t0.elapsed().as_secs_f64());
-            let cfg_bytes = std::fs::read(args.qwen3_dir.join("config.json")).context("steady config")?;
+            let cfg_bytes = std::fs::read(qwen3_dir.join("config.json")).context("steady config")?;
             let cfg: qwen3::Config = serde_json::from_slice(&cfg_bytes).context("steady parse cfg")?;
-            let tok = Tokenizer::from_file(args.qwen3_dir.join("tokenizer.json"))
+            let tok = Tokenizer::from_file(qwen3_dir.join("tokenizer.json"))
                 .map_err(|e| anyhow::anyhow!("steady tokenizer: {e}"))?;
             let enc = tok
                 .encode(QWEN3_PROMPT, true)
                 .map_err(|e| anyhow::anyhow!("steady encode: {e}"))?;
             let ids: Vec<u32> = enc.get_ids().to_vec();
-            let st_path = args.qwen3_dir.join("model.safetensors");
+            let st_path = qwen3_dir.join("model.safetensors");
             let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&st_path], DType::F32, &npu)? };
             let mut model = qwen3::ModelForCausalLM::new(&cfg, vb)?;
             let input = Tensor::new(ids.as_slice(), &npu)?.unsqueeze(0)?;
