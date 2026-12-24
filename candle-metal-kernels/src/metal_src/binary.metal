@@ -5,6 +5,19 @@ using namespace metal;
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
 #define MIN(x, y) ((x) < (y) ? (x) : (y))
 
+// Like torch.minimum/torch.maximum, a NaN in either operand gives NaN.
+// NaN is detected from the bit pattern because the fast and relaxed math
+// modes let the compiler assume floats are never NaN and fold `x != x` away.
+template <typename T>
+METAL_FUNC bool is_nan(T) { return false; } // integer types
+METAL_FUNC bool is_nan(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u; }
+METAL_FUNC bool is_nan(half x) { return (as_type<ushort>(x) & 0x7fffu) > 0x7c00u; }
+#if defined(__HAVE_BFLOAT__)
+METAL_FUNC bool is_nan(bfloat x) { return (as_type<ushort>(x) & 0x7fffu) > 0x7f80u; }
+#endif
+#define NAN_MAX(x, y) (is_nan(x) ? (x) : is_nan(y) ? (y) : MAX(x, y))
+#define NAN_MIN(x, y) (is_nan(x) ? (x) : is_nan(y) ? (y) : MIN(x, y))
+
 METAL_FUNC uint get_strided_index(
     uint idx,
     constant size_t &num_dims,
@@ -185,8 +198,8 @@ define_binary_op(badd, x + y);
 define_binary_op(bsub, x - y);
 define_binary_op(bmul, x * y);
 define_binary_op(bdiv, x / y);
-define_binary_op(bminimum, MIN(x, y));
-define_binary_op(bmaximum, MAX(x, y));
+define_binary_op(bminimum, NAN_MIN(x, y));
+define_binary_op(bmaximum, NAN_MAX(x, y));
 
 // Define binary ops that return a bool
 define_binary_bool_op(beq, x == y);
