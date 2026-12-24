@@ -93,6 +93,32 @@ fn bench_contiguous(c: &mut Criterion, device: &Device) {
         });
         group.finish();
     }
+
+    // MultipleBlocks { block_len = 1 }
+    // Swapping the last two dimensions leaves no two neighbouring elements adjacent in memory.
+    {
+        let base = Tensor::zeros((BATCH, SEQ, HIDDEN), DType::F32, device).unwrap();
+        // transpose(1, 2) - shape: [BATCH, HIDDEN, SEQ], strides: [SEQ * HIDDEN, 1, HIDDEN]
+        let t = base.transpose(1, 2).unwrap();
+        assert!(
+            !t.is_contiguous(),
+            "expected non-contiguous tensor for benchmark"
+        );
+
+        let mut group = c.benchmark_group(device.bench_name("contiguous_transposed"));
+        group.throughput(Throughput::Bytes(bytes));
+        group.bench_function("iter", |b| {
+            b.iter_custom(|iters| {
+                let start = Instant::now();
+                for _ in 0..iters {
+                    run_contiguous(black_box(&t));
+                }
+                device.sync().unwrap();
+                start.elapsed()
+            })
+        });
+        group.finish();
+    }
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
