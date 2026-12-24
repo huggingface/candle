@@ -107,6 +107,7 @@ pub mod quantized_rwkv_v5;
 pub mod quantized_rwkv_v6;
 pub mod quantized_stable_lm;
 pub mod quantized_t5;
+pub mod quantized_z_image;
 pub mod qwen2;
 pub mod qwen2_moe;
 pub mod qwen3;

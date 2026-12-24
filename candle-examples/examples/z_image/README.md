@@ -49,12 +49,32 @@ cargo run --features cuda --example z_image --release -- \
     --prompt "A beautiful landscape with mountains and a lake"
 ```
 
+### Using Quantized Weights
+
+With `--quantized` the transformer and the text encoder are read from GGUF files with 8 bits
+(`q8-0`) or about 4 bits (`q4-k`) per weight, for a GPU with less memory:
+
+```bash
+cargo run --features metal --example z_image --release -- \
+    --model turbo \
+    --quantized q8-0 \
+    --prompt "A beautiful landscape with mountains and a lake" \
+    --width 512 --height 512
+```
+
+The files are those of [leejet/Z-Image-Turbo-GGUF](https://huggingface.co/leejet/Z-Image-Turbo-GGUF)
+and [Qwen/Qwen3-4B-GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF). Use `--transformer-gguf` and
+`--text-encoder-gguf` for local ones.
+
 ### Command-line Flags
 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--model` | Model variant to use (`turbo`) | `turbo` |
 | `--model-path` | Override path to local weights (optional) | Auto-download |
+| `--quantized` | Use GGUF weights with 8 (`q8-0`) or about 4 (`q4-k`) bits | Not quantized |
+| `--transformer-gguf` | Override path to the GGUF file of the transformer | Auto-download |
+| `--text-encoder-gguf` | Override path to the GGUF file of the text encoder | Auto-download |
 | `--prompt` | The text prompt for image generation | Required |
 | `--negative-prompt` | Negative prompt for CFG guidance | `""` |
 | `--width` | Width of the generated image (must be divisible by 16) | `1024` |

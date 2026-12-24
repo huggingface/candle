@@ -21,6 +21,11 @@
 //!     --model turbo --model-path weights/Z-Image-Turbo \
 //!     --prompt "A cat" --height 512 --width 512
 //!
+//! # With 8 or 4 bits per weight, for a GPU with less memory
+//! cargo run --features metal --example z_image --release -- \
+//!     --model turbo --quantized q8-0 \
+//!     --prompt "A cat" --height 512 --width 512
+//!
 //! # On CPU (slow)
 //! cargo run --example z_image --release -- --cpu \
 //!     --model turbo \
@@ -36,11 +41,13 @@ use anyhow::{Error as E, Result};
 use candle::{DType, IndexOp, Tensor};
 use candle_examples::hub::Api;
 use candle_nn::VarBuilder;
+use candle_transformers::models::quantized_z_image;
 use candle_transformers::models::z_image::{
     calculate_shift, get_noise, postprocess_image, AutoEncoderKL, Config,
     FlowMatchEulerDiscreteScheduler, SchedulerConfig, TextEncoderConfig, VaeConfig,
     ZImageTextEncoder, ZImageTransformer2DModel,
 };
+use candle_transformers::quantized_var_builder;
 use clap::Parser;
 use tokenizers::Tokenizer;
 
@@ -66,6 +73,69 @@ impl Model {
     fn default_steps(&self) -> usize {
         match self {
             Self::Turbo => 9,
+        }
+    }
+}
+
+/// The GGUF files of the transformer and of the text encoder.
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+enum Quantized {
+    /// 8 bits per weight
+    #[value(name = "q8-0")]
+    Q8_0,
+    /// About 4 bits per weight
+    #[value(name = "q4-k")]
+    Q4K,
+}
+
+impl Quantized {
+    fn transformer(&self) -> (&'static str, &'static str) {
+        let file = match self {
+            Self::Q8_0 => "z_image_turbo-Q8_0.gguf",
+            Self::Q4K => "z_image_turbo-Q4_K.gguf",
+        };
+        ("leejet/Z-Image-Turbo-GGUF", file)
+    }
+
+    fn text_encoder(&self) -> (&'static str, &'static str) {
+        let file = match self {
+            Self::Q8_0 => "Qwen3-4B-Q8_0.gguf",
+            Self::Q4K => "Qwen3-4B-Q4_K_M.gguf",
+        };
+        ("Qwen/Qwen3-4B-GGUF", file)
+    }
+}
+
+enum TextEncoder {
+    Dense(ZImageTextEncoder),
+    Quantized(quantized_z_image::ZImageTextEncoder),
+}
+
+impl TextEncoder {
+    fn forward(&self, input_ids: &Tensor) -> candle::Result<Tensor> {
+        match self {
+            Self::Dense(m) => m.forward(input_ids),
+            Self::Quantized(m) => m.forward(input_ids),
+        }
+    }
+}
+
+enum Transformer {
+    Dense(ZImageTransformer2DModel),
+    Quantized(quantized_z_image::ZImageTransformer2DModel),
+}
+
+impl Transformer {
+    fn forward(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        cap_feats: &Tensor,
+        cap_mask: &Tensor,
+    ) -> candle::Result<Tensor> {
+        match self {
+            Self::Dense(m) => m.forward(x, t, cap_feats, cap_mask),
+            Self::Quantized(m) => m.forward(x, t, cap_feats, cap_mask),
         }
     }
 }
@@ -115,6 +185,18 @@ struct Args {
     /// Override path to the model weights directory (uses HuggingFace by default).
     #[arg(long)]
     model_path: Option<String>,
+
+    /// Use GGUF files with this many bits per weight for the transformer and the text encoder.
+    #[arg(long, value_enum)]
+    quantized: Option<Quantized>,
+
+    /// Override path to the GGUF file of the transformer, with --quantized.
+    #[arg(long, requires = "quantized")]
+    transformer_gguf: Option<std::path::PathBuf>,
+
+    /// Override path to the GGUF file of the text encoder, with --quantized.
+    #[arg(long, requires = "quantized")]
+    text_encoder_gguf: Option<std::path::PathBuf>,
 
     /// Output image filename.
     #[arg(long, default_value = "z_image_output.png")]
@@ -171,6 +253,15 @@ fn run(args: Args) -> Result<()> {
         );
     }
 
+    let gguf = |path: Option<std::path::PathBuf>, (repo, file): (&str, &str)| {
+        let path = match path {
+            Some(path) => path,
+            None => api.model(repo).get(file)?,
+        };
+        let vb = quantized_var_builder::VarBuilder::from_gguf(path, &device)?;
+        Ok::<_, anyhow::Error>(vb)
+    };
+
     // ==================== Load Tokenizer ====================
     println!("Loading tokenizer...");
     let tokenizer_path = if use_local {
@@ -201,34 +292,83 @@ fn run(args: Args) -> Result<()> {
         TextEncoderConfig::z_image()
     };
 
-    let text_encoder_weights = {
-        let files: Vec<std::path::PathBuf> = if use_local {
-            (1..=3)
-                .map(|i| {
-                    model_path
-                        .as_ref()
-                        .unwrap()
-                        .join("text_encoder")
-                        .join(format!("model-{:05}-of-00003.safetensors", i))
-                })
-                .filter(|p| p.exists())
-                .collect()
-        } else {
-            (1..=3)
-                .map(|i| repo.get(format!("text_encoder/model-{:05}-of-00003.safetensors", i)))
-                .filter_map(|r| r.ok())
-                .collect()
+    let text_encoder = if let Some(quantized) = args.quantized {
+        let vb = gguf(args.text_encoder_gguf, quantized.text_encoder())?;
+        TextEncoder::Quantized(quantized_z_image::ZImageTextEncoder::new(
+            &text_encoder_cfg,
+            vb,
+        )?)
+    } else {
+        let text_encoder_weights = {
+            let files: Vec<std::path::PathBuf> = if use_local {
+                (1..=3)
+                    .map(|i| {
+                        model_path
+                            .as_ref()
+                            .unwrap()
+                            .join("text_encoder")
+                            .join(format!("model-{:05}-of-00003.safetensors", i))
+                    })
+                    .filter(|p| p.exists())
+                    .collect()
+            } else {
+                (1..=3)
+                    .map(|i| repo.get(format!("text_encoder/model-{:05}-of-00003.safetensors", i)))
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
+
+            if files.is_empty() {
+                anyhow::bail!("Text encoder weights not found");
+            }
+
+            let files: Vec<&str> = files.iter().map(|p| p.to_str().unwrap()).collect();
+            unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? }
         };
 
-        if files.is_empty() {
-            anyhow::bail!("Text encoder weights not found");
-        }
-
-        let files: Vec<&str> = files.iter().map(|p| p.to_str().unwrap()).collect();
-        unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? }
+        TextEncoder::Dense(ZImageTextEncoder::new(
+            &text_encoder_cfg,
+            text_encoder_weights,
+        )?)
     };
 
-    let text_encoder = ZImageTextEncoder::new(&text_encoder_cfg, text_encoder_weights)?;
+    // ==================== Encode Prompt ====================
+    println!("\nTokenizing prompt...");
+    let formatted_prompt = format_prompt_for_qwen3(&args.prompt);
+    let tokens = tokenizer
+        .encode(formatted_prompt.as_str(), true)
+        .map_err(E::msg)?
+        .get_ids()
+        .to_vec();
+    println!("Token count: {}", tokens.len());
+
+    // Create input tensor
+    let input_ids = Tensor::from_vec(tokens.clone(), (1, tokens.len()), &device)?;
+
+    // Get text embeddings (from second-to-last layer)
+    println!("Encoding text...");
+    let cap_feats = text_encoder.forward(&input_ids)?;
+    let cap_mask = Tensor::ones((1, tokens.len()), DType::U8, &device)?;
+
+    // Process negative prompt for CFG
+    let (neg_cap_feats, neg_cap_mask) = if !args.negative_prompt.is_empty()
+        && args.guidance_scale > 1.0
+    {
+        let formatted_neg = format_prompt_for_qwen3(&args.negative_prompt);
+        let neg_tokens = tokenizer
+            .encode(formatted_neg.as_str(), true)
+            .map_err(E::msg)?
+            .get_ids()
+            .to_vec();
+        let neg_input_ids = Tensor::from_vec(neg_tokens.clone(), (1, neg_tokens.len()), &device)?;
+        let neg_feats = text_encoder.forward(&neg_input_ids)?;
+        let neg_mask = Tensor::ones((1, neg_tokens.len()), DType::U8, &device)?;
+        (Some(neg_feats), Some(neg_mask))
+    } else {
+        (None, None)
+    };
+    // The memory is needed for the transformer.
+    drop(text_encoder);
 
     // ==================== Load Transformer ====================
     println!("Loading transformer...");
@@ -247,42 +387,53 @@ fn run(args: Args) -> Result<()> {
         Config::z_image_turbo()
     };
 
-    let transformer_weights = {
-        let files: Vec<std::path::PathBuf> = if use_local {
-            (1..=3)
-                .map(|i| {
-                    model_path
-                        .as_ref()
-                        .unwrap()
-                        .join("transformer")
-                        .join(format!(
-                            "diffusion_pytorch_model-{:05}-of-00003.safetensors",
+    let transformer = if let Some(quantized) = args.quantized {
+        let vb = gguf(args.transformer_gguf, quantized.transformer())?;
+        Transformer::Quantized(quantized_z_image::ZImageTransformer2DModel::new(
+            &transformer_cfg,
+            vb,
+        )?)
+    } else {
+        let transformer_weights = {
+            let files: Vec<std::path::PathBuf> = if use_local {
+                (1..=3)
+                    .map(|i| {
+                        model_path
+                            .as_ref()
+                            .unwrap()
+                            .join("transformer")
+                            .join(format!(
+                                "diffusion_pytorch_model-{:05}-of-00003.safetensors",
+                                i
+                            ))
+                    })
+                    .filter(|p| p.exists())
+                    .collect()
+            } else {
+                (1..=3)
+                    .map(|i| {
+                        repo.get(format!(
+                            "transformer/diffusion_pytorch_model-{:05}-of-00003.safetensors",
                             i
                         ))
-                })
-                .filter(|p| p.exists())
-                .collect()
-        } else {
-            (1..=3)
-                .map(|i| {
-                    repo.get(format!(
-                        "transformer/diffusion_pytorch_model-{:05}-of-00003.safetensors",
-                        i
-                    ))
-                })
-                .filter_map(|r| r.ok())
-                .collect()
+                    })
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
+
+            if files.is_empty() {
+                anyhow::bail!("Transformer weights not found");
+            }
+
+            let files: Vec<&str> = files.iter().map(|p| p.to_str().unwrap()).collect();
+            unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? }
         };
 
-        if files.is_empty() {
-            anyhow::bail!("Transformer weights not found");
-        }
-
-        let files: Vec<&str> = files.iter().map(|p| p.to_str().unwrap()).collect();
-        unsafe { VarBuilder::from_mmaped_safetensors(&files, dtype, &device)? }
+        Transformer::Dense(ZImageTransformer2DModel::new(
+            &transformer_cfg,
+            transformer_weights,
+        )?)
     };
-
-    let transformer = ZImageTransformer2DModel::new(&transformer_cfg, transformer_weights)?;
 
     // ==================== Load VAE ====================
     println!("Loading VAE...");
@@ -319,42 +470,6 @@ fn run(args: Args) -> Result<()> {
     // ==================== Initialize Scheduler ====================
     let scheduler_cfg = SchedulerConfig::z_image_turbo();
     let mut scheduler = FlowMatchEulerDiscreteScheduler::new(scheduler_cfg);
-
-    // ==================== Prepare Inputs ====================
-    println!("\nTokenizing prompt...");
-    let formatted_prompt = format_prompt_for_qwen3(&args.prompt);
-    let tokens = tokenizer
-        .encode(formatted_prompt.as_str(), true)
-        .map_err(E::msg)?
-        .get_ids()
-        .to_vec();
-    println!("Token count: {}", tokens.len());
-
-    // Create input tensor
-    let input_ids = Tensor::from_vec(tokens.clone(), (1, tokens.len()), &device)?;
-
-    // Get text embeddings (from second-to-last layer)
-    println!("Encoding text...");
-    let cap_feats = text_encoder.forward(&input_ids)?;
-    let cap_mask = Tensor::ones((1, tokens.len()), DType::U8, &device)?;
-
-    // Process negative prompt for CFG
-    let (neg_cap_feats, neg_cap_mask) = if !args.negative_prompt.is_empty()
-        && args.guidance_scale > 1.0
-    {
-        let formatted_neg = format_prompt_for_qwen3(&args.negative_prompt);
-        let neg_tokens = tokenizer
-            .encode(formatted_neg.as_str(), true)
-            .map_err(E::msg)?
-            .get_ids()
-            .to_vec();
-        let neg_input_ids = Tensor::from_vec(neg_tokens.clone(), (1, neg_tokens.len()), &device)?;
-        let neg_feats = text_encoder.forward(&neg_input_ids)?;
-        let neg_mask = Tensor::ones((1, neg_tokens.len()), DType::U8, &device)?;
-        (Some(neg_feats), Some(neg_mask))
-    } else {
-        (None, None)
-    };
 
     // ==================== Calculate Latent Dimensions ====================
     // Formula from Python pipeline: latent = 2 * (image_size // 16)
@@ -451,6 +566,8 @@ fn run(args: Args) -> Result<()> {
     }
 
     // ==================== VAE Decode ====================
+    // The memory is needed for the VAE.
+    drop(transformer);
     println!("\nDecoding latents with VAE...");
     // Remove frame dimension: (B, C, 1, H, W) -> (B, C, H, W)
     let latents = latents.squeeze(2)?;
