@@ -2285,3 +2285,67 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+#[cfg(feature = "metal")]
+#[test]
+fn sum_f16_accumulates_in_f32_metal() -> Result<()> {
+    use half::f16;
+    let device = Device::new_metal(0)?;
+
+    let pos = f16::from_f32(20000.0);
+    let neg = f16::from_f32(-20000.0);
+    let data: Vec<f16> = (0..4096).map(|i| [pos, neg][(i / 512) % 2]).collect();
+    let t = Tensor::from_vec(data, 4096, &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<f16>()?.to_f32(), 0.0);
+
+    let t = Tensor::full(f16::from_f32(1.0 / 1024.0), (4096, 1024), &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<f16>()?.to_f32(), 4096.0);
+    assert_eq!(t.mean_all()?.to_scalar::<f16>()?.to_f32(), 1.0 / 1024.0);
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(1.0); 4096]
+    );
+    assert_eq!(
+        t.sum_keepdim(0)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(4.0); 1024]
+    );
+
+    let t = Tensor::full(f16::from_f32(1.0 / 1024.0), (1 << 22, 2), &device)?.t()?;
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<f16>()?,
+        vec![f16::from_f32(4096.0); 2]
+    );
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn sum_bf16_accumulates_in_f32_metal() -> Result<()> {
+    use half::bf16;
+    let device = Device::new_metal(0)?;
+
+    let pos = bf16::from_f32(20000.0);
+    let neg = bf16::from_f32(-20000.0);
+    let data: Vec<bf16> = (0..4096).map(|i| [pos, neg][(i / 512) % 2]).collect();
+    let t = Tensor::from_vec(data, 4096, &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<bf16>()?.to_f32(), 0.0);
+
+    let t = Tensor::full(bf16::from_f32(1.0 / 1024.0), (4096, 1024), &device)?;
+    assert_eq!(t.sum_all()?.to_scalar::<bf16>()?.to_f32(), 4096.0);
+    assert_eq!(t.mean_all()?.to_scalar::<bf16>()?.to_f32(), 1.0 / 1024.0);
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<bf16>()?,
+        vec![bf16::from_f32(1.0); 4096]
+    );
+    assert_eq!(
+        t.sum_keepdim(0)?.flatten_all()?.to_vec1::<bf16>()?,
+        vec![bf16::from_f32(4.0); 1024]
+    );
+
+    let t = Tensor::full(bf16::from_f32(1.0 / 1024.0), (1 << 22, 2), &device)?.t()?;
+    assert_eq!(
+        t.sum_keepdim(1)?.flatten_all()?.to_vec1::<bf16>()?,
+        vec![bf16::from_f32(4096.0); 2]
+    );
+    Ok(())
+}
