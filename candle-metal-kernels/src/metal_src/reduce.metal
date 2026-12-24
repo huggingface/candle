@@ -379,6 +379,10 @@ struct operation {
     METAL_FUNC T operator()(T a, T b) {
         return op(a, b);
     }
+    template<typename U>
+    METAL_FUNC T operator()(T a, U b) {
+        return op(a, static_cast<T>(b));
+    }
 };
 
 // Specialization for indexed values.
@@ -580,14 +584,14 @@ METAL_FUNC void reduce(
     constant IndexT &src_numel,
     constant IndexT &el_per_block,
     device const T *src,
-    device R *dst,
+    device T *dst,
     threadgroup R shared[BLOCKSIZE],
     uint tid [[ thread_index_in_threadgroup ]],
     uint dst_id [[ threadgroup_position_in_grid ]]
 ) {
     loader<T, R, OP, BLOCKSIZE, Indexer, IndexT> load;
     block_reducer<R, OP, BLOCKSIZE> reduce(shared);
-    storer<R> store { dst, tid, dst_id };
+    storer<T> store { dst, tid, dst_id };
 
     // Calculate offset for the threadgroup of current thread
     const IndexT offset = dst_id * el_per_block;
@@ -598,11 +602,11 @@ METAL_FUNC void reduce(
     // Complete reduction
     R result = reduce(value, tid);
 
-    store(result);
+    store(static_cast<T>(result));
 }
 
 #define reduce_switch(CASE_MACRO, OP, T, R, INDEXER)    \
-    switch (max_shared_mem<T>(block_dim)) {             \
+    switch (max_shared_mem<R>(block_dim)) {             \
         CASE_MACRO(OP, T, R, 1024, INDEXER)             \
         CASE_MACRO(OP, T, R,  512, INDEXER)             \
         CASE_MACRO(OP, T, R,  256, INDEXER)             \
@@ -618,14 +622,14 @@ METAL_FUNC void reduce(
 
 #define reduce_case(OP, T, R, N, INDEXER)                               \
 case N: {                                                               \
-    threadgroup T shared[N];                                            \
+    threadgroup R shared[N];                                            \
     reduce<T, R, OP<R>, N>(                                             \
         INDEXER, src_numel, el_per_block, src, dst, shared, tid, dst_id \
     );                                                                  \
     break;                                                              \
 }
 
-#define impl_reduce_inner(OP, NAME, T)              \
+#define impl_reduce_inner(OP, NAME, T, R)           \
 kernel void NAME(                                   \
     constant uint &src_numel,                       \
     constant uint &num_dims,                        \
@@ -638,10 +642,10 @@ kernel void NAME(                                   \
     uint block_dim [[ threads_per_threadgroup ]]    \
 ) {                                                 \
     indexer_t<uint, false> indexer;                 \
-    reduce_switch(reduce_case, OP, T, T, indexer)   \
+    reduce_switch(reduce_case, OP, T, R, indexer)   \
 }
 
-#define impl_reduce_strided(OP, NAME, T)            \
+#define impl_reduce_strided(OP, NAME, T, R)         \
 kernel void NAME##_strided(                         \
     constant uint &src_numel,                       \
     constant uint &num_dims,                        \
@@ -657,12 +661,15 @@ kernel void NAME##_strided(                         \
     indexer_t<uint, true> indexer {                 \
         num_dims, dims, strides, dims[num_dims - 1] \
     };                                              \
-    reduce_switch(reduce_case, OP, T, T, indexer)   \
+    reduce_switch(reduce_case, OP, T, R, indexer)   \
 }
 
+#define impl_reduce_acc(OP, NAME, T, R)             \
+impl_reduce_inner(OP, NAME, T, R)                   \
+impl_reduce_strided(OP, NAME, T, R)
+
 #define impl_reduce(OP, NAME, T)                    \
-impl_reduce_inner(OP, NAME, T)                      \
-impl_reduce_strided(OP, NAME, T)
+impl_reduce_acc(OP, NAME, T, T)
 
 template<
     typename T,
@@ -1496,7 +1503,7 @@ ROPE(rope_f16, rope_i_f16, rope_thd_f16, half)
 
 impl_reduce(Sum, fast_sum_f32, float)
 impl_reduce(Sum, fast_sum_u32, uint)
-impl_reduce(Sum, fast_sum_f16, half)
+impl_reduce_acc(Sum, fast_sum_f16, half, float)
 impl_reduce(Sum, fast_sum_u8, uint8_t)
 
 impl_reduce(Mul, fast_mul_f32, float)
@@ -1538,7 +1545,7 @@ impl_arg_reduce(Max, fast_argmax_i64, int64_t)
 #endif
 
 #if defined(__HAVE_BFLOAT__)
-impl_reduce(Sum, fast_sum_bf16, bfloat)
+impl_reduce_acc(Sum, fast_sum_bf16, bfloat, float)
 impl_reduce(Mul, fast_mul_bf16, bfloat)
 impl_reduce(Max, fast_max_bf16, bfloat)
 impl_reduce(Min, fast_min_bf16, bfloat)

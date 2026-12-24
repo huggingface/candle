@@ -1108,6 +1108,23 @@ fn reduce_sum2() {
 }
 
 #[test]
+fn reduce_sum_half_accumulates_in_f32() {
+    let pos = f16::from_f32(20000.0);
+    let neg = f16::from_f32(-20000.0);
+    let cancel_f16: Vec<f16> = (0..4096).map(|i| [pos, neg][(i / 512) % 2]).collect();
+    let res_f16: Vec<f16> = run_reduce(&cancel_f16, cancel_f16.len(), 1, "fast_sum_f16");
+    assert_eq!(res_f16[0].to_f32(), 0.0);
+
+    let small_f16 = vec![f16::from_f32(1.0 / 1024.0); 1 << 22];
+    let res_f16: Vec<f16> = run_reduce(&small_f16, small_f16.len(), 1, "fast_sum_f16");
+    assert_eq!(res_f16[0].to_f32(), 4096.0);
+
+    let small_bf16 = vec![bf16::from_f32(1.0 / 1024.0); 1 << 22];
+    let res_bf16: Vec<bf16> = run_reduce(&small_bf16, small_bf16.len(), 1, "fast_sum_bf16");
+    assert_eq!(res_bf16[0].to_f32(), 4096.0);
+}
+
+#[test]
 fn reduce_max() {
     reduce_max_case::<6, 1>();
     reduce_max_case::<9, 1>();
