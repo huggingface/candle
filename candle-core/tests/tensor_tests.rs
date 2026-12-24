@@ -327,6 +327,43 @@ fn unary_op(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn binary_minimum_maximum_nan(device: &Device) -> Result<()> {
+    // NaN propagates from either operand, regardless of argument order.
+    let lhs = Tensor::new(&[f32::NAN, 1.0, f32::NAN, 2.0], device)?;
+    let rhs = Tensor::new(&[1.0f32, f32::NAN, f32::NAN, 3.0], device)?;
+    for (lhs, rhs) in [(&lhs, &rhs), (&rhs, &lhs)] {
+        let max = lhs.maximum(rhs)?.to_vec1::<f32>()?;
+        let min = lhs.minimum(rhs)?.to_vec1::<f32>()?;
+        assert!(max[..3].iter().all(|v| v.is_nan()), "{max:?}");
+        assert!(min[..3].iter().all(|v| v.is_nan()), "{min:?}");
+        assert_eq!((max[3], min[3]), (3.0, 2.0));
+    }
+    if !device.is_metal() {
+        // Metal has no f64 support.
+        let lhs = Tensor::new(&[f64::NAN, 1.0], device)?;
+        let rhs = Tensor::new(&[1.0f64, f64::NAN], device)?;
+        let max = lhs.maximum(&rhs)?.to_vec1::<f64>()?;
+        let min = rhs.minimum(&lhs)?.to_vec1::<f64>()?;
+        assert!(
+            max.iter().chain(&min).all(|v| v.is_nan()),
+            "{max:?} {min:?}"
+        );
+    }
+    let lhs = Tensor::new(&[f32::NAN, 1.0, 2.0], device)?.to_dtype(DType::F16)?;
+    let rhs = Tensor::new(&[1.0f32, f32::NAN, 3.0], device)?.to_dtype(DType::F16)?;
+    let max = lhs.maximum(&rhs)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+    assert!(
+        max[0].is_nan() && max[1].is_nan() && max[2] == 3.0,
+        "{max:?}"
+    );
+    // Integers are unaffected.
+    let lhs = Tensor::new(&[3i64, -2], device)?;
+    let rhs = Tensor::new(&[1i64, 5], device)?;
+    assert_eq!(lhs.maximum(&rhs)?.to_vec1::<i64>()?, [3, 5]);
+    assert_eq!(lhs.minimum(&rhs)?.to_vec1::<i64>()?, [1, -2]);
+    Ok(())
+}
+
 fn binary_op(device: &Device) -> Result<()> {
     let data = &[[3f32, 1., 4., 1., 5.], [2., 1., 7., 8., 2.]];
     let tensor1 = Tensor::new(data, device)?;
@@ -1873,6 +1910,12 @@ fn zero_dim(device: &Device) -> Result<()> {
 }
 
 test_device!(zeros, zeros_cpu, zeros_gpu, zeros_metal);
+test_device!(
+    binary_minimum_maximum_nan,
+    binary_minimum_maximum_nan_cpu,
+    binary_minimum_maximum_nan_gpu,
+    binary_minimum_maximum_nan_metal
+);
 test_device!(ones, ones_cpu, ones_gpu, ones_metal);
 test_device!(full, full_cpu, full_gpu, full_metal);
 test_device!(const_set, cs_cpu, cs_gpu, cs_metal);

@@ -457,8 +457,23 @@ bin_op!(Add, add, |v1, v2| v1 + v2, vec_add, scalar_add);
 bin_op!(Sub, sub, |v1, v2| v1 - v2);
 bin_op!(Mul, mul, |v1, v2| v1 * v2, vec_mul, scalar_mul);
 bin_op!(Div, div, |v1, v2| v1 / v2);
-bin_op!(Minimum, minimum, |v1, v2| if v1 > v2 { v2 } else { v1 });
-bin_op!(Maximum, maximum, |v1, v2| if v1 < v2 { v2 } else { v1 });
+/// True only for NaN, for every element type: a NaN is unordered even with itself.
+#[inline(always)]
+fn is_nan<T: PartialOrd>(v: &T) -> bool {
+    v.partial_cmp(v).is_none()
+}
+
+// Like `torch.minimum`/`torch.maximum`, a NaN in either operand gives NaN.
+bin_op!(Minimum, minimum, |v1, v2| if v1 > v2 || is_nan(&v2) {
+    v2
+} else {
+    v1
+});
+bin_op!(Maximum, maximum, |v1, v2| if v1 < v2 || is_nan(&v2) {
+    v2
+} else {
+    v1
+});
 
 #[allow(clippy::redundant_closure_call)]
 macro_rules! unary_op {
