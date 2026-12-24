@@ -972,6 +972,76 @@ fn copy2d_<T: Copy>(
     }
 }
 
+/// Side, in elements, of the tiles used by [`copy_tiled_`].
+const COPY_TILE: usize = 32;
+/// Tiles with fewer elements than this are slower than copying in logical order.
+const COPY_MIN_TILE_ELEMS: usize = 16;
+/// Tensors with fewer elements than this don't make up for the setup cost of [`copy_tiled_`].
+const COPY_MIN_TENSOR_ELEMS: usize = 128;
+
+/// Copies a layout whose innermost stride is not 1, e.g. a transposed matrix, into the contiguous
+/// `dst`. Returns false, leaving `dst` untouched, if the layout is not worth tiling.
+///
+/// Going through such a layout in logical order touches a different cache line for almost every
+/// element. This walks square tiles spanning the innermost dimension and the dimension with the
+/// smallest stride instead, so that a cache line is fully used before it gets evicted.
+fn copy_tiled_<T: Copy>(src: &[T], dst: &mut [T], src_l: &Layout) -> bool {
+    if dst.len() < COPY_MIN_TENSOR_ELEMS {
+        return false;
+    }
+    // The (size, src stride, dst stride) of each dimension, innermost first. Dimensions that are
+    // contiguous with respect to each other are merged.
+    let mut dims: Vec<(usize, usize, usize)> = Vec::with_capacity(src_l.dims().len());
+    let mut dst_stride = 1;
+    for (&dim, &stride) in src_l.dims().iter().zip(src_l.stride()).rev() {
+        if dim == 1 {
+            continue;
+        }
+        match dims.last_mut() {
+            Some((d, s, _)) if stride == *d * *s => *d *= dim,
+            _ => dims.push((dim, stride, dst_stride)),
+        }
+        dst_stride *= dim;
+    }
+    if dims.is_empty() {
+        return false;
+    }
+    let (nx, src_x, _) = dims.remove(0);
+    // Tiling only helps if there is a dimension with better locality than the innermost one.
+    let tiled_dim = (0..dims.len())
+        .filter(|&i| dims[i].1 > 0 && dims[i].1 < src_x)
+        .min_by_key(|&i| dims[i].1);
+    let (ny, src_y, dst_y) = match tiled_dim {
+        Some(i) => dims.remove(i),
+        None => (1, 0, 0),
+    };
+    if nx * ny < COPY_MIN_TILE_ELEMS {
+        return false;
+    }
+
+    let outer_dims: Vec<usize> = dims.iter().rev().map(|d| d.0).collect();
+    let src_strides: Vec<usize> = dims.iter().rev().map(|d| d.1).collect();
+    let dst_strides: Vec<usize> = dims.iter().rev().map(|d| d.2).collect();
+    let src_offsets = crate::StridedIndex::new(&outer_dims, &src_strides, src_l.start_offset());
+    let dst_offsets = crate::StridedIndex::new(&outer_dims, &dst_strides, 0);
+    for (src_offset, dst_offset) in src_offsets.zip(dst_offsets) {
+        for y0 in (0..ny).step_by(COPY_TILE) {
+            let y1 = ny.min(y0 + COPY_TILE);
+            for x0 in (0..nx).step_by(COPY_TILE) {
+                let x1 = nx.min(x0 + COPY_TILE);
+                for y in y0..y1 {
+                    let src = &src[src_offset + y * src_y + x0 * src_x..];
+                    let dst_row = dst_offset + y * dst_y;
+                    for (x, dst) in dst[dst_row + x0..dst_row + x1].iter_mut().enumerate() {
+                        *dst = src[x * src_x]
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn copy_strided_src_<T: Copy>(src: &[T], dst: &mut [T], dst_offset: usize, src_l: &Layout) {
     match src_l.strided_blocks() {
         crate::StridedBlocks::SingleBlock { start_offset, len } => dst
@@ -998,8 +1068,10 @@ fn copy_strided_src_<T: Copy>(src: &[T], dst: &mut [T], dst_offset: usize, src_l
         } => {
             let n = block_start_index.len();
             let dst = &mut dst[dst_offset..dst_offset + n];
-            for (dst_elem, src_index) in dst.iter_mut().zip(block_start_index) {
-                *dst_elem = src[src_index]
+            if !copy_tiled_(src, dst, src_l) {
+                for (dst_elem, src_index) in dst.iter_mut().zip(block_start_index) {
+                    *dst_elem = src[src_index]
+                }
             }
         }
         crate::StridedBlocks::MultipleBlocks {
@@ -3412,4 +3484,73 @@ macro_rules! map_dtype {
             s => Err(Error::UnsupportedDTypeForOp(s.dtype(), $name).bt())?,
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Checks `copy_strided_src_` against the logical order given by `strided_index`, including that
+    // it leaves the rest of the destination untouched.
+    fn check_copy(layout: &Layout) {
+        const PAD: usize = 3;
+        let last = layout.strided_index().max();
+        let src_len = last.map_or(layout.start_offset(), |i| i + 1);
+        let src: Vec<u32> = (0..src_len as u32).collect();
+        let mut expected = vec![u32::MAX; PAD];
+        expected.extend(layout.strided_index().map(|i| src[i]));
+        expected.extend([u32::MAX; PAD]);
+        let mut dst = vec![u32::MAX; expected.len()];
+        copy_strided_src_(&src, &mut dst, PAD, layout);
+        assert!(dst == expected, "unexpected copy for {layout:?}");
+    }
+
+    #[test]
+    fn copy_strided_src_matches_strided_index() -> Result<()> {
+        const T: usize = COPY_TILE;
+        // Sizes below, at, and above the tile size, with and without a remainder.
+        for (h, w) in [
+            (1, 7),
+            (2, 3),
+            (T, T),
+            (T - 1, T + 1),
+            (3, 2 * T + 5),
+            (2 * T + 5, 3),
+        ] {
+            let l = Layout::contiguous_with_offset((h, w), 5);
+            check_copy(&l.transpose(0, 1)?);
+            // Rows that are not adjacent to each other.
+            check_copy(&l.narrow(1, w / 2, w - w / 2)?.transpose(0, 1)?);
+            check_copy(&l.narrow(0, h / 2, h - h / 2)?.transpose(0, 1)?);
+        }
+        for dims in [
+            (2, 3, 4, 5),
+            (5, 6, 7, 8),
+            (T + 1, 1, 9, 2),
+            (T + 1, 2, 3, T + 2),
+            (2, 0, 3, 4),
+        ] {
+            let l = Layout::contiguous_with_offset(dims, 1);
+            for a in 0..4 {
+                for b in (0..4).filter(|&b| b != a) {
+                    for c in (0..4).filter(|&c| c != a && c != b) {
+                        let permuted = l.permute(&[a, b, c, 6 - a - b - c])?;
+                        check_copy(&permuted);
+                        let last = permuted.dims()[3];
+                        check_copy(&permuted.narrow(3, 0, last.min(1))?);
+                        check_copy(&permuted.narrow(3, last / 2, last - last / 2)?);
+                    }
+                }
+            }
+        }
+        // Broadcasts have dimensions with a stride of zero.
+        let l = Layout::contiguous((T + 1, 1));
+        check_copy(&l.broadcast_as((T + 1, 2 * T + 1))?);
+        check_copy(&l.broadcast_as((2, T + 1, 3))?.transpose(0, 2)?);
+        check_copy(&l.broadcast_as((2, T + 1, 3))?.transpose(1, 2)?);
+        let l = Layout::contiguous((T + 1, 4)).transpose(0, 1)?;
+        check_copy(&l.broadcast_as((3, 4, T + 1))?);
+        check_copy(&Layout::contiguous(()).broadcast_as((3, 4))?);
+        Ok(())
+    }
 }
