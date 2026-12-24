@@ -4,7 +4,7 @@ use crate::op::{self, CmpOp, ReduceOp};
 use crate::scalar::Scalar;
 use crate::{CpuStorage, CudaStorage, DType, Device, Error, Layout, MetalStorage, Result, Shape};
 use crate::{CustomOp1, CustomOp2, CustomOp3};
-use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{RecursiveRwLockReadGuard, RecursiveRwLockWriteGuard};
 
 // We do not want to implement Clone on Storage as cloning may fail because of
 // out of memory. Instead try_clone should be used.
@@ -15,8 +15,8 @@ pub enum Storage {
     Metal(MetalStorage),
 }
 
-pub type StorageRef<'a> = RwLockReadGuard<'a, Storage>;
-pub type StorageMutRef<'a> = RwLockWriteGuard<'a, Storage>;
+pub type StorageRef<'a> = RecursiveRwLockReadGuard<'a, Storage>;
+pub type StorageMutRef<'a> = RecursiveRwLockWriteGuard<'a, Storage>;
 
 impl Storage {
     pub fn try_clone(&self, layout: &Layout) -> Result<Self> {

@@ -6,7 +6,7 @@ use crate::scalar::TensorOrScalar;
 use crate::shape::{Dim, Dims, ShapeWithOneHole};
 use crate::storage::{StorageMutRef, StorageRef};
 use crate::{bail, storage::Storage, DType, Device, Error, Layout, Result, Shape};
-use parking_lot::RwLock;
+use parking_lot::RecursiveRwLock;
 use std::sync::Arc;
 
 /// Unique identifier for tensors.
@@ -36,7 +36,7 @@ pub struct Tensor_ {
     // Ideally, we would use Arc<Storage> for tensors on which we don't plan on modifying the data
     // and Arc<Mutex<Storage>> for tensors where the data could be modified, e.g. variables but
     // that's tricky to encode in the current setup.
-    storage: Arc<RwLock<Storage>>,
+    storage: Arc<RecursiveRwLock<Storage>>,
     layout: Layout,
     op: BackpropOp,
     is_variable: bool,
@@ -168,7 +168,7 @@ pub(crate) fn from_storage<S: Into<Shape>>(
     let device = storage.device();
     let tensor_ = Tensor_ {
         id: TensorId::new(),
-        storage: Arc::new(RwLock::new(storage)),
+        storage: Arc::new(RecursiveRwLock::new(storage)),
         layout: Layout::contiguous(shape),
         op,
         is_variable,
@@ -2367,7 +2367,9 @@ impl Tensor {
         let op = BackpropOp::new1(self, Op::Copy);
         let tensor_ = Tensor_ {
             id: TensorId::new(),
-            storage: Arc::new(RwLock::new(self.storage().try_clone(self.layout())?)),
+            storage: Arc::new(RecursiveRwLock::new(
+                self.storage().try_clone(self.layout())?,
+            )),
             layout: self.layout.clone(),
             op,
             is_variable: false,
@@ -2429,7 +2431,7 @@ impl Tensor {
             let op = BackpropOp::new1(self, Op::ToDevice);
             let tensor_ = Tensor_ {
                 id: TensorId::new(),
-                storage: Arc::new(RwLock::new(storage)),
+                storage: Arc::new(RecursiveRwLock::new(storage)),
                 layout: self.layout.clone(),
                 op,
                 is_variable: false,
@@ -2764,9 +2766,10 @@ impl Tensor {
     }
 
     /// Acquire read lock on storage and returns guard.
-    /// `read_recursive` allows for shared read access.
+    /// The lock is a `RecursiveRwLock`, so a thread that already holds a read guard on this
+    /// storage can take another one even while a writer is waiting.
     pub(crate) fn storage(&self) -> StorageRef<'_> {
-        self.storage.read_recursive()
+        self.storage.read()
     }
 
     /// Acquire write lock on storage and returns guard.
@@ -2790,7 +2793,7 @@ impl Tensor {
     /// Unique key for this tensor's storage. Equal keys mean the tensors share the same allocation.
     #[inline]
     pub(crate) fn storage_key(&self) -> usize {
-        let lock: &RwLock<Storage> = self.storage.as_ref();
+        let lock: &RecursiveRwLock<Storage> = self.storage.as_ref();
         std::ptr::from_ref(lock).addr()
     }
 
