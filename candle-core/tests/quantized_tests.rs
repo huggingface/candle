@@ -53,6 +53,51 @@ fn test_matmul(
     Ok(())
 }
 
+#[test]
+fn quantized_matmul_empty_dims_cpu() -> Result<()> {
+    let device = &Device::Cpu;
+    for format in [GgmlDType::Q4_0, GgmlDType::Q4K] {
+        let block = format.block_size();
+        for (m, k, n) in [(2, block, 0), (2, 0, 3), (0, block, 3)] {
+            let weights = Tensor::ones((n, k), DType::F32, device)?;
+            let qt = quantized::QTensor::quantize(&weights, format)?;
+            let mm = quantized::QMatMul::QTensor(qt.into());
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let lhs = Tensor::ones((2, m, k), dtype, device)?;
+                let rhs = weights.to_dtype(dtype)?.t()?.broadcast_left(2)?;
+                let expected = lhs.matmul(&rhs)?;
+                let actual = mm.forward(&lhs)?;
+                assert_eq!(actual.dims(), &[2, m, n]);
+                assert_eq!(actual.dtype(), dtype);
+                assert_eq!(
+                    actual
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?,
+                    expected
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn quantized_matmul_empty_dims_checks_inputs_cpu() -> Result<()> {
+    let device = &Device::Cpu;
+    let weights = Tensor::ones((0, 32), DType::F32, device)?;
+    let qt = quantized::QTensor::quantize(&weights, GgmlDType::Q4_0)?;
+    let mm = quantized::QMatMul::QTensor(qt.into());
+    let wrong_width = Tensor::ones((2, 64), DType::F32, device)?;
+    let unsupported = Tensor::ones((2, 32), DType::U32, device)?;
+    assert!(mm.forward(&wrong_width).is_err());
+    assert!(mm.forward(&unsupported).is_err());
+    Ok(())
+}
+
 #[cfg(feature = "metal")]
 #[test]
 fn test_matmul_mm() -> Result<()> {
