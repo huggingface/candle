@@ -17,6 +17,9 @@ pub fn call_index_select(
     contiguous: bool,
     src_dims: &[usize],
     src_strides: &[usize],
+    ids_contiguous: bool,
+    ids_dims: &[usize],
+    ids_strides: &[usize],
     input: BufferOffset,
     ids: BufferOffset,
     output: &Buffer,
@@ -25,6 +28,11 @@ pub fn call_index_select(
     let right_size: usize = shape[dim + 1..].iter().product();
     let src_dim_size = shape[dim];
     let dst_el = ids_size * left_size * right_size;
+    if dst_el == 0 {
+        return Ok(());
+    }
+    let src_num_dims = src_dims.len();
+    let ids_num_dims = ids_dims.len();
 
     let pipeline = kernels.load_pipeline(device, Source::Indexing, name)?;
 
@@ -43,8 +51,13 @@ pub fn call_index_select(
             right_size,
             ids_size,
             contiguous,
+            src_num_dims,
             src_dims,
             src_strides,
+            ids_contiguous,
+            ids_num_dims,
+            ids_dims,
+            ids_strides,
             &input,
             &ids,
             Output::new(output)

@@ -19,15 +19,15 @@ inline uint8_t max_value<uint8_t>() {
     return 0xFF;
 }
 
-METAL_FUNC uint get_strided_index(
-    uint idx,
+METAL_FUNC size_t get_strided_index(
+    size_t idx,
     constant size_t &num_dims,
     constant size_t *dims,
     constant size_t *strides
 ) {
-    uint strided_i = 0;
-    for (uint d = 0; d < num_dims; d++) {
-        uint dim_idx = num_dims - 1 - d;
+    size_t strided_i = 0;
+    for (size_t d = 0; d < num_dims; d++) {
+        size_t dim_idx = num_dims - 1 - d;
         strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
         idx /= dims[dim_idx];
     }
@@ -42,8 +42,13 @@ METAL_FUNC void index(
     constant size_t &right_size,
     constant size_t &ids_size,
     constant bool &contiguous,
+    constant size_t &src_num_dims,
     constant size_t *src_dims,
     constant size_t *src_strides,
+    constant bool &ids_contiguous,
+    constant size_t &ids_num_dims,
+    constant size_t *ids_dims,
+    constant size_t *ids_strides,
     const device TYPENAME *input,
     const device INDEX_TYPENAME *input_ids,
     device TYPENAME *output,
@@ -53,10 +58,12 @@ METAL_FUNC void index(
         return;
     }
     const size_t id_i = (tid / right_size) % ids_size;
-    if (input_ids[id_i] == max_value<INDEX_TYPENAME>()) {
+    const size_t strided_id_i = ids_contiguous ? id_i : get_strided_index(id_i, ids_num_dims, ids_dims, ids_strides);
+    const INDEX_TYPENAME raw_id = input_ids[strided_id_i];
+    if (raw_id == max_value<INDEX_TYPENAME>()) {
       output[tid] = static_cast<TYPENAME>(0);
     } else {
-      const INDEX_TYPENAME input_i = min(input_ids[id_i], (INDEX_TYPENAME)(src_dim_size - 1));
+      const INDEX_TYPENAME input_i = min(raw_id, (INDEX_TYPENAME)(src_dim_size - 1));
       const size_t right_rank_i = tid % right_size;
       const size_t left_rank_i = tid / right_size / ids_size;
       /*
@@ -65,7 +72,7 @@ METAL_FUNC void index(
       // No need to check for zero we're only allowing unsized.
       */
       const size_t src_i = left_rank_i * src_dim_size * right_size + input_i * right_size + right_rank_i;
-      const size_t strided_src_i = contiguous ? src_i : get_strided_index(src_i, src_dim_size, src_dims, src_strides);
+      const size_t strided_src_i = contiguous ? src_i : get_strided_index(src_i, src_num_dims, src_dims, src_strides);
       output[tid] = input[strided_src_i];
     }
 }
@@ -78,14 +85,19 @@ kernel void NAME( \
     constant size_t &right_size, \
     constant size_t &ids_size, \
     constant bool &contiguous, \
+    constant size_t &src_num_dims, \
     constant size_t *src_dims, \
     constant size_t *src_strides, \
+    constant bool &ids_contiguous, \
+    constant size_t &ids_num_dims, \
+    constant size_t *ids_dims, \
+    constant size_t *ids_strides, \
     const device TYPENAME *input, \
     const device INDEX_TYPENAME *input_ids, \
     device TYPENAME *output, \
     uint tid [[ thread_position_in_grid ]] \
 ) { \
-    index<TYPENAME, INDEX_TYPENAME>(dst_size, left_size, src_dim_size, right_size, ids_size, contiguous, src_dims, src_strides, input, input_ids, output, tid); \
+    index<TYPENAME, INDEX_TYPENAME>(dst_size, left_size, src_dim_size, right_size, ids_size, contiguous, src_num_dims, src_dims, src_strides, ids_contiguous, ids_num_dims, ids_dims, ids_strides, input, input_ids, output, tid); \
 }
 
 
@@ -259,6 +271,8 @@ kernel void NAME( \
 }
 
 
+INDEX_OP(is_i64_u8, int64_t, uint8_t)
+INDEX_OP(is_i64_u32, int64_t, uint32_t)
 INDEX_OP(is_i64_i64, int64_t, int64_t)
 INDEX_OP(is_i64_f32, int64_t, float)
 INDEX_OP(is_i64_f16, int64_t, half)

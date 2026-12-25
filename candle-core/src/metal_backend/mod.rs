@@ -1602,9 +1602,6 @@ impl BackendStorage for MetalStorage {
     }
 
     fn index_select(&self, ids: &Self, src_l: &Layout, ids_l: &Layout, dim: usize) -> Result<Self> {
-        if !ids_l.is_contiguous() {
-            crate::bail!("Metal index_select requires contiguous ids")
-        }
         let left_size: usize = src_l.dims()[..dim].iter().product();
         let right_size: usize = src_l.dims()[dim + 1..].iter().product();
         let ids_el = ids_l.shape().elem_count();
@@ -1639,7 +1636,7 @@ impl BackendStorage for MetalStorage {
             (DType::I64, DType::BF16) => "is_i64_bf16",
 
             (left, right) => {
-                crate::bail!("Metal contiguous index_select {left:?} {right:?} not implemented")
+                crate::bail!("Metal index_select {left:?} {right:?} not implemented")
             }
         };
         let encoder = self.device.command_encoder()?;
@@ -1656,6 +1653,9 @@ impl BackendStorage for MetalStorage {
             src_l.is_contiguous(),
             src_l.dims(),
             src_l.stride(),
+            ids_l.is_contiguous(),
+            ids_l.dims(),
+            ids_l.stride(),
             src,
             ids,
             &buffer,
