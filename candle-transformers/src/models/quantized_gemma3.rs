@@ -321,9 +321,12 @@ impl ModelWeights {
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
         )?;
-        let output = match ct.tensor(reader, "output.weight", device) {
-            Ok(tensor) => tensor,
-            Err(_) => ct.tensor(reader, "token_embd.weight", device)?, // Use tied weights if output.weight doesn't exist
+        let output = if ct.tensor_infos.contains_key("output.weight") {
+            ct.tensor(reader, "output.weight", device)
+                .map_err(|e| e.context("loading output.weight"))?
+        } else {
+            // Use tied weights if output.weight doesn't exist
+            ct.tensor(reader, "token_embd.weight", device)?
         };
 
         let mut layers = Vec::with_capacity(block_count);

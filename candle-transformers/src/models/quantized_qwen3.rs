@@ -45,6 +45,10 @@ impl<R: Read + Seek> Gguf<R> {
     pub fn tensor(&mut self, name: &str) -> Result<QTensor> {
         self.ct.tensor(&mut self.reader, name, &self.device)
     }
+
+    pub(crate) fn has_tensor(&self, name: &str) -> bool {
+        self.ct.tensor_infos.contains_key(name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -516,9 +520,11 @@ impl ModelWeights {
 
         let norm = gg.rms_norm("output_norm.weight", rms_norm_eps)?;
         // Load output projection tensor, falling back to tied embeddings like gemma3
-        let lm_head_tensor = match gg.tensor("output.weight") {
-            Ok(tensor) => tensor,
-            Err(_) => gg.tensor("token_embd.weight")?,
+        let lm_head_tensor = if gg.has_tensor("output.weight") {
+            gg.tensor("output.weight")
+                .map_err(|e| e.context("loading output.weight"))?
+        } else {
+            gg.tensor("token_embd.weight")?
         };
         let lm_head = QMatMul::from_weights(lm_head_tensor.into())?;
         let span = tracing::span!(tracing::Level::TRACE, "model");

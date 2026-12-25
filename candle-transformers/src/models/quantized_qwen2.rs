@@ -208,12 +208,14 @@ impl ModelWeights {
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
         )?;
-        let output = match ct.tensor(reader, "output.weight", device) {
-            Ok(v) => QMatMul::from_qtensor(v)?,
-            _ => {
-                // use tie_word_embeddings
-                QMatMul::from_qtensor(ct.tensor(reader, "token_embd.weight", device)?)?
-            }
+        let output = if ct.tensor_infos.contains_key("output.weight") {
+            let output = ct
+                .tensor(reader, "output.weight", device)
+                .map_err(|e| e.context("loading output.weight"))?;
+            QMatMul::from_qtensor(output)?
+        } else {
+            // use tie_word_embeddings
+            QMatMul::from_qtensor(ct.tensor(reader, "token_embd.weight", device)?)?
         };
 
         let (cos, sin) = precomput_freqs_cis(head_dim, rope_freq_base, context_length, device)?;
