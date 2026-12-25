@@ -729,6 +729,49 @@ fn index_select_strided() {
 }
 
 #[test]
+fn index_select_strided_non_square_and_strided_ids() {
+    // Non-square strided source where shape[dim] (5) != shape.len() (2), paired with strided ids.
+    let embedding = (0..15).map(|x| x as f32).collect::<Vec<_>>();
+    let shape = [5, 3];
+    let stride = [1, 5];
+    let raw_ids = [99u32, 4, 99, 1, 99, 3];
+    let device = Device::system_default().expect("no device found");
+    let commands = commands(&device);
+    let encoder = commands.command_encoder().unwrap();
+    let embeddings_buffer = new_buffer(&device, &embedding);
+    let ids_buffer = new_buffer(&device, &raw_ids);
+    let dst_el = 3 * 3;
+    let dst_buffer = new_buffer(&device, &vec![0.0f32; dst_el]);
+    let kernels = Kernels::new();
+    call_index_select(
+        &device,
+        &encoder,
+        &kernels,
+        "is_u32_f32",
+        &shape,
+        3,
+        0,
+        false,
+        &shape,
+        &stride,
+        false,
+        &[3],
+        &[2],
+        BufferOffset::zero_offset(&embeddings_buffer),
+        BufferOffset {
+            buffer: &ids_buffer,
+            offset_in_bytes: core::mem::size_of::<u32>(),
+        },
+        &dst_buffer,
+    )
+    .unwrap();
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    let result: Vec<f32> = read_to_vec(&dst_buffer, dst_el);
+    assert_eq!(result, vec![4.0, 9.0, 14.0, 1.0, 6.0, 11.0, 3.0, 8.0, 13.0]);
+}
+
+#[test]
 fn index_select_f16() {
     let embedding: Vec<_> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
         .into_iter()
@@ -841,6 +884,7 @@ fn run_index_select<T: Clone, I: Clone + std::fmt::Debug>(
     let dst_buffer = new_buffer(&device, &vec![0.0f32; dst_el]);
 
     let kernels = Kernels::new();
+    let ids_dims = [ids.len()];
     call_index_select(
         &device,
         &encoder,
@@ -852,6 +896,9 @@ fn run_index_select<T: Clone, I: Clone + std::fmt::Debug>(
         true,
         shape,
         stride,
+        true,
+        &ids_dims,
+        &[1],
         BufferOffset::zero_offset(&embeddings_buffer),
         BufferOffset::zero_offset(&ids_buffer),
         &dst_buffer,
@@ -885,6 +932,7 @@ fn run_index_select_strided<T: Clone, I: Clone + std::fmt::Debug>(
     let dst_buffer = new_buffer(&device, &vec![0.0f32; dst_el]);
 
     let kernels = Kernels::new();
+    let ids_dims = [ids.len()];
     call_index_select(
         &device,
         &encoder,
@@ -896,6 +944,9 @@ fn run_index_select_strided<T: Clone, I: Clone + std::fmt::Debug>(
         false,
         shape,
         stride,
+        true,
+        &ids_dims,
+        &[1],
         BufferOffset::zero_offset(&embeddings_buffer),
         BufferOffset::zero_offset(&ids_buffer),
         &dst_buffer,

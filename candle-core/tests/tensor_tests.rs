@@ -1143,8 +1143,61 @@ fn index_select(device: &Device) -> Result<()> {
         assert_eq!(t.to_vec2::<f32>()?, &[[1.0, 2.0], [3.0, 4.0]]);
         let hs = t.index_select(&ids, 1)?;
         assert_eq!(hs.to_vec2::<f32>()?, &[[2.0, 1.0, 2.0], [4.0, 3.0, 4.0]]);
+
+        // Non-contiguous (strided and broadcast) ids across all supported index dtypes.
+        let id_grid = Tensor::new(&[[3u32, 2], [1, 0], [2, 1]], device)?.to_dtype(dtype)?;
+        let strided_ids = id_grid.i((.., 1))?;
+        assert!(!strided_ids.is_contiguous());
+        let src = Tensor::arange(0f32, 12f32, device)?.reshape((4, 3))?;
+        let hs = src.index_select(&strided_ids, 0)?;
+        assert_eq!(
+            hs.to_vec2::<f32>()?,
+            &[[6.0, 7.0, 8.0], [0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]
+        );
+        let hs = src.index_select(&strided_ids, 1)?;
+        assert_eq!(
+            hs.to_vec2::<f32>()?,
+            &[
+                [2.0, 0.0, 1.0],
+                [5.0, 3.0, 4.0],
+                [8.0, 6.0, 7.0],
+                [11.0, 9.0, 10.0]
+            ]
+        );
+        let bcast_ids = Tensor::new(&[1u32], device)?
+            .to_dtype(dtype)?
+            .broadcast_as(2)?;
+        assert!(!bcast_ids.is_contiguous());
+        let hs = src.index_select(&bcast_ids, 0)?;
+        assert_eq!(hs.to_vec2::<f32>()?, &[[3.0, 4.0, 5.0], [3.0, 4.0, 5.0]]);
+        for val_dt in [DType::U8, DType::U32] {
+            let int_src = src.to_dtype(val_dt)?;
+            let hs = int_src
+                .index_select(&strided_ids, 0)?
+                .to_dtype(DType::U32)?;
+            assert_eq!(hs.to_vec2::<u32>()?, &[[6, 7, 8], [0, 1, 2], [3, 4, 5]]);
+        }
     }
 
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn index_select_strided_src_metal() -> Result<()> {
+    let device = Device::new_metal(0)?;
+    // Transposed [5, 3] view has shape[0] = 5 != rank (2), exercising src_num_dims in Metal.
+    let src = Tensor::arange(0f32, 15f32, &device)?.reshape((3, 5))?.t()?;
+    assert!(!src.is_contiguous());
+    let all_ids = Tensor::new(&[[0u32, 4], [2, 1], [3, 0]], &device)?;
+    let ids = all_ids.i((.., 1))?;
+    assert!(!ids.is_contiguous());
+    let got = src.index_select(&ids, 0)?.to_vec2::<f32>()?;
+    let expected = src
+        .contiguous()?
+        .index_select(&ids.contiguous()?, 0)?
+        .to_vec2::<f32>()?;
+    assert_eq!(got, expected);
     Ok(())
 }
 
