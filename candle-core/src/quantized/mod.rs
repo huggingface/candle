@@ -1,5 +1,6 @@
 use crate::{
-    backend::BackendStorage, CpuStorage, DType, Device, Result, Shape, Storage, Tensor, D,
+    backend::{BackendDevice, BackendStorage},
+    CpuStorage, DType, Device, Result, Shape, Storage, Tensor, D,
 };
 use k_quants::*;
 use std::borrow::Cow;
@@ -1223,6 +1224,13 @@ impl crate::CustomOp1 for QTensor {
             QStorage::Metal(_) | QStorage::Cuda(_) => crate::bail!("Invalid storage"),
         };
         match storage.dtype() {
+            // Match Tensor::matmul before computing the row count or dispatching kernels.
+            dtype @ (DType::F32 | DType::F16 | DType::BF16)
+                if dst_shape.elem_count() == 0 || k == 0 =>
+            {
+                let dst = storage.device().zeros_impl(&dst_shape, dtype)?;
+                Ok((dst, dst_shape))
+            }
             DType::F32 => {
                 let slice = storage.as_slice::<f32>()?;
                 let slice =
