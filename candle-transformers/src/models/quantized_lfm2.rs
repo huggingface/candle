@@ -12,10 +12,15 @@ fn get_qtensor<R: std::io::Seek + std::io::Read>(
     device: &Device,
     names: &[String],
 ) -> Result<candle::quantized::QTensor> {
-    for name in names {
-        if let Ok(t) = ct.tensor(reader, name, device) {
-            return Ok(t);
-        }
+    // Only fall through to the next candidate when a name is absent, so that a
+    // real load error (IO, device allocation, ...) is reported.
+    if let Some(name) = names
+        .iter()
+        .find(|n| ct.tensor_infos.contains_key(n.as_str()))
+    {
+        return ct
+            .tensor(reader, name, device)
+            .map_err(|e| e.context(format!("loading {name}")));
     }
     bail!("cannot find tensor info for {}", names.join(" | "))
 }
@@ -370,21 +375,20 @@ impl ModelWeights {
             )?,
             rms_norm_eps,
         )?;
-        let output_q = get_qtensor(
-            &ct,
-            reader,
-            device,
-            &[
-                "output.weight",
-                "lm_head.weight",
-                "model.output.weight",
-                "model.lm_head.weight",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>(),
-        )
-        .unwrap_or(tok_embeddings_q);
+        let output_names = [
+            "output.weight",
+            "lm_head.weight",
+            "model.output.weight",
+            "model.lm_head.weight",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+        let output_q = if output_names.iter().any(|n| ct.tensor_infos.contains_key(n)) {
+            get_qtensor(&ct, reader, device, &output_names)?
+        } else {
+            tok_embeddings_q
+        };
         tracing::debug!(
             output_shape = ?output_q.shape().dims(),
             "loaded lfm2 output weight (using tok_embd if missing)"

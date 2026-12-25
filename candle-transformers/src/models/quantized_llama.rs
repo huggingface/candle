@@ -436,9 +436,11 @@ impl ModelWeights {
             ct.tensor(reader, "output_norm.weight", device)?,
             rms_norm_eps,
         )?;
-        let output = match ct.tensor(reader, "output.weight", device) {
-            Ok(tensor) => tensor,
-            Err(_) => tok_embeddings_q,
+        let output = if ct.tensor_infos.contains_key("output.weight") {
+            ct.tensor(reader, "output.weight", device)
+                .map_err(|e| e.context("loading output.weight"))?
+        } else {
+            tok_embeddings_q
         };
         let mut layers = Vec::with_capacity(block_count);
         for layer_idx in 0..block_count {

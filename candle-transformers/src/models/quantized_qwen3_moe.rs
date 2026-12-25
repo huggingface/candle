@@ -76,27 +76,18 @@ impl QuantizedAttention {
         let attention_wk = gg.qmatmul(&format!("{prefix}.attn_k.weight"))?;
         let attention_wv = gg.qmatmul(&format!("{prefix}.attn_v.weight"))?;
 
-        let attention_bq = gg.tensor(&format!("{prefix}.attn_q.bias"));
-        let attention_bk = gg.tensor(&format!("{prefix}.attn_k.bias"));
-        let attention_bv = gg.tensor(&format!("{prefix}.attn_v.bias"));
-
-        let attention_bq = if let Ok(attention_bq) = attention_bq {
-            Some(attention_bq.dequantize(device)?.to_dtype(DType::F32)?)
-        } else {
-            None
+        // The biases are optional: skip them only when absent, report load errors.
+        let mut bias = |name: String| -> Result<Option<Tensor>> {
+            if !gg.has_tensor(&name) {
+                return Ok(None);
+            }
+            Ok(Some(
+                gg.tensor(&name)?.dequantize(device)?.to_dtype(DType::F32)?,
+            ))
         };
-
-        let attention_bk = if let Ok(attention_bk) = attention_bk {
-            Some(attention_bk.dequantize(device)?.to_dtype(DType::F32)?)
-        } else {
-            None
-        };
-
-        let attention_bv = if let Ok(attention_bv) = attention_bv {
-            Some(attention_bv.dequantize(device)?.to_dtype(DType::F32)?)
-        } else {
-            None
-        };
+        let attention_bq = bias(format!("{prefix}.attn_q.bias"))?;
+        let attention_bk = bias(format!("{prefix}.attn_k.bias"))?;
+        let attention_bv = bias(format!("{prefix}.attn_v.bias"))?;
 
         let attention_wo = gg.qmatmul(&format!("{prefix}.attn_output.weight"))?;
         let q_norm = Some(gg.rms_norm(&format!("{prefix}.attn_q_norm.weight"), rms_norm_eps)?);
@@ -303,12 +294,12 @@ impl GGUFQWenMoE {
         let tok_embeddings = gg.tensor("token_embd.weight")?;
         let tok_embeddings = tok_embeddings.dequantize(device)?;
         let norm = gg.rms_norm("output_norm.weight", rms_norm_eps)?;
-        let output = match gg.qmatmul("output.weight") {
-            Ok(v) => v,
-            _ => {
-                // use tie_word_embeddings
-                gg.qmatmul("token_embd.weight")?
-            }
+        let output = if gg.has_tensor("output.weight") {
+            gg.qmatmul("output.weight")
+                .map_err(|e| e.context("loading output.weight"))?
+        } else {
+            // use tie_word_embeddings
+            gg.qmatmul("token_embd.weight")?
         };
 
         let rotary_emb = Arc::new(RotaryEmbedding::new(
