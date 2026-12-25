@@ -1617,6 +1617,17 @@ fn random() {
             .collect();
             assert!((calc_mean(&results) - mean).abs() < mean / 10.0);
             assert!((calc_stddev(&results) - stddev).abs() < stddev / 10.0);
+
+            for name in [
+                concat!("rand_uniform_", stringify!($type)),
+                concat!("rand_normal_", stringify!($type)),
+            ] {
+                // Each thread owns a sample and its mirror. Padding the last
+                // threadgroup must not overwrite samples owned by other threads.
+                let aligned = run_random::<$type>(name, seed, 8192, 0., 1.);
+                let padded = run_random::<$type>(name, seed, 4097, 0., 1.);
+                assert_eq!(&padded[..2049], &aligned[..2049], "{name}");
+            }
         };
     }
 
