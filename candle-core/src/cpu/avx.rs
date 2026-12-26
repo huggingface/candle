@@ -389,3 +389,123 @@ pub(crate) unsafe fn vec_scalar_add_bf16(scalar: bf16, xs: *const bf16, ys: *mut
         *ys.add(j) = *xs.add(j) + scalar;
     }
 }
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_core_f64x4(x: __m256d) -> __m256d {
+    let magic = _mm256_set1_pd(6755399441055744.0_f64); // 1.5 * 2^52
+    let inv_ln2 = _mm256_set1_pd(f64::from_bits(0x3ff7_1547_652b_82fe));
+    let neg_ln2_hi = _mm256_set1_pd(f64::from_bits(0xbfe6_2e42_fefa_0000));
+    let neg_ln2_lo = _mm256_set1_pd(f64::from_bits(0xbd7c_f79a_bc9e_3b3a));
+
+    let qm = _mm256_fmadd_pd(x, inv_ln2, magic);
+    let qf = _mm256_sub_pd(qm, magic);
+    let r = _mm256_fmadd_pd(qf, neg_ln2_hi, x);
+    let r = _mm256_fmadd_pd(qf, neg_ln2_lo, r);
+
+    // Degree-13 Estrin FMA polynomial for expm1(r) on |r| <= ln(2)/2.
+    let r2 = _mm256_mul_pd(r, r);
+    let r4 = _mm256_mul_pd(r2, r2);
+    let r8 = _mm256_mul_pd(r4, r4);
+
+    let p0 = _mm256_fmadd_pd(
+        r,
+        _mm256_set1_pd(f64::from_bits(0x3fc5_5555_5555_5555)),
+        _mm256_set1_pd(f64::from_bits(0x3fe0_0000_0000_0000)),
+    );
+    let p1 = _mm256_fmadd_pd(
+        r,
+        _mm256_set1_pd(f64::from_bits(0x3f81_1111_1111_1111)),
+        _mm256_set1_pd(f64::from_bits(0x3fa5_5555_5555_5555)),
+    );
+    let p2 = _mm256_fmadd_pd(
+        r,
+        _mm256_set1_pd(f64::from_bits(0x3f2a_01a0_1a01_a01a)),
+        _mm256_set1_pd(f64::from_bits(0x3f56_c16c_16c1_6c17)),
+    );
+    let p3 = _mm256_fmadd_pd(
+        r,
+        _mm256_set1_pd(f64::from_bits(0x3ec7_1de3_a556_c734)),
+        _mm256_set1_pd(f64::from_bits(0x3efa_01a0_1a01_a01a)),
+    );
+    let p4 = _mm256_fmadd_pd(
+        r,
+        _mm256_set1_pd(f64::from_bits(0x3e5a_e645_67f5_44e4)),
+        _mm256_set1_pd(f64::from_bits(0x3e92_7e4f_b778_9f5c)),
+    );
+    let p5 = _mm256_fmadd_pd(
+        r,
+        _mm256_set1_pd(f64::from_bits(0x3de6_1246_13a8_6d09)),
+        _mm256_set1_pd(f64::from_bits(0x3e21_eed8_eff8_d898)),
+    );
+
+    let q0 = _mm256_fmadd_pd(r2, p1, p0);
+    let q1 = _mm256_fmadd_pd(r2, p3, p2);
+    let q2 = _mm256_fmadd_pd(r2, p5, p4);
+    let lo = _mm256_fmadd_pd(r4, q1, q0);
+    let poly = _mm256_fmadd_pd(r8, q2, lo);
+    let expm1_r = _mm256_fmadd_pd(r2, poly, r);
+    let ep = _mm256_add_pd(_mm256_set1_pd(1.0_f64), expm1_r);
+
+    let bias = _mm256_set1_epi64x(0x3ff0_0000_0000_0000_u64 as i64);
+    let s_bits = _mm256_add_epi64(_mm256_slli_epi64(_mm256_castpd_si256(qm), 52), bias);
+    _mm256_mul_pd(ep, _mm256_castsi256_pd(s_bits))
+}
+
+#[cold]
+#[inline(never)]
+fn exp_f64_scalar_block(xs: &[f64], ys: &mut [f64]) {
+    xs.iter().zip(ys).for_each(|(&x, y)| *y = x.exp());
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn vec_exp_f64(xs: &[f64], ys: &mut [f64]) {
+    let n = xs.len().min(ys.len());
+    let abs_mask = _mm256_set1_pd(f64::from_bits(0x7fff_ffff_ffff_ffff));
+    let lim = _mm256_set1_pd(700.0_f64);
+
+    let src = xs.as_ptr();
+    let dst = ys.as_mut_ptr();
+    let mut i = 0usize;
+
+    while n - i >= 16 {
+        let x0 = _mm256_loadu_pd(src.add(i));
+        let x1 = _mm256_loadu_pd(src.add(i + 4));
+        let x2 = _mm256_loadu_pd(src.add(i + 8));
+        let x3 = _mm256_loadu_pd(src.add(i + 12));
+
+        let ok0 = _mm256_cmp_pd(_mm256_and_pd(x0, abs_mask), lim, _CMP_LE_OQ);
+        let ok1 = _mm256_cmp_pd(_mm256_and_pd(x1, abs_mask), lim, _CMP_LE_OQ);
+        let ok2 = _mm256_cmp_pd(_mm256_and_pd(x2, abs_mask), lim, _CMP_LE_OQ);
+        let ok3 = _mm256_cmp_pd(_mm256_and_pd(x3, abs_mask), lim, _CMP_LE_OQ);
+        let ok = _mm256_and_pd(_mm256_and_pd(ok0, ok1), _mm256_and_pd(ok2, ok3));
+
+        if _mm256_movemask_pd(ok) == 0b1111 {
+            _mm256_storeu_pd(dst.add(i), exp_core_f64x4(x0));
+            _mm256_storeu_pd(dst.add(i + 4), exp_core_f64x4(x1));
+            _mm256_storeu_pd(dst.add(i + 8), exp_core_f64x4(x2));
+            _mm256_storeu_pd(dst.add(i + 12), exp_core_f64x4(x3));
+        } else {
+            exp_f64_scalar_block(&xs[i..i + 16], &mut ys[i..i + 16]);
+        }
+        i += 16;
+    }
+
+    if n - i >= 8 {
+        let x0 = _mm256_loadu_pd(src.add(i));
+        let x1 = _mm256_loadu_pd(src.add(i + 4));
+        let ok0 = _mm256_cmp_pd(_mm256_and_pd(x0, abs_mask), lim, _CMP_LE_OQ);
+        let ok1 = _mm256_cmp_pd(_mm256_and_pd(x1, abs_mask), lim, _CMP_LE_OQ);
+        if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0b1111 {
+            _mm256_storeu_pd(dst.add(i), exp_core_f64x4(x0));
+            _mm256_storeu_pd(dst.add(i + 4), exp_core_f64x4(x1));
+        } else {
+            exp_f64_scalar_block(&xs[i..i + 8], &mut ys[i..i + 8]);
+        }
+        i += 8;
+    }
+
+    if i < n {
+        exp_f64_scalar_block(&xs[i..n], &mut ys[i..n]);
+    }
+}
