@@ -452,12 +452,45 @@ unsafe fn exp_core_f64x4(x: __m256d) -> __m256d {
     _mm256_mul_pd(ep, _mm256_castsi256_pd(s_bits))
 }
 
-#[cold]
-#[inline(never)]
-fn exp_f64_scalar_block(xs: &[f64], ys: &mut [f64]) {
-    xs.iter().zip(ys).for_each(|(&x, y)| *y = x.exp());
+// Keep the same rounding for ordinary lanes even next to an outlier
+// or at the end of the slice. Never range-reduce a non-finite input.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_f64_partial(xs: &[f64], ys: &mut [f64]) {
+    for (input, output) in xs.chunks(4).zip(ys.chunks_mut(4)) {
+        if input.len() == 4 && output.len() == 4 {
+            let x = _mm256_loadu_pd(input.as_ptr());
+            let abs = _mm256_andnot_pd(_mm256_set1_pd(-0.0), x);
+            let valid = _mm256_cmp_pd(abs, _mm256_set1_pd(700.0), _CMP_LE_OQ);
+            let mask = _mm256_movemask_pd(valid);
+            if mask != 0 {
+                let values = exp_core_f64x4(_mm256_and_pd(valid, x));
+                _mm256_storeu_pd(output.as_mut_ptr(), values);
+            }
+            if mask != 0b1111 {
+                for i in 0..4 {
+                    if mask & (1 << i) == 0 {
+                        output[i] = input[i].exp();
+                    }
+                }
+            }
+            continue;
+        }
+        let mut lanes = [0.0; 4];
+        for (slot, &x) in lanes.iter_mut().zip(input) {
+            if x.abs() <= 700.0 {
+                *slot = x;
+            }
+        }
+        let values = exp_core_f64x4(_mm256_loadu_pd(lanes.as_ptr()));
+        _mm256_storeu_pd(lanes.as_mut_ptr(), values);
+        for ((y, &x), value) in output.iter_mut().zip(input).zip(lanes) {
+            *y = if x.abs() <= 700.0 { value } else { x.exp() };
+        }
+    }
 }
 
+/// Requires AVX2 and FMA. The caller checks both features. Every full
+/// block load and store stays within the shorter of the input and output.
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn vec_exp_f64(xs: &[f64], ys: &mut [f64]) {
     let n = xs.len().min(ys.len());
@@ -486,7 +519,7 @@ pub(crate) unsafe fn vec_exp_f64(xs: &[f64], ys: &mut [f64]) {
             _mm256_storeu_pd(dst.add(i + 8), exp_core_f64x4(x2));
             _mm256_storeu_pd(dst.add(i + 12), exp_core_f64x4(x3));
         } else {
-            exp_f64_scalar_block(&xs[i..i + 16], &mut ys[i..i + 16]);
+            exp_f64_partial(&xs[i..i + 16], &mut ys[i..i + 16]);
         }
         i += 16;
     }
@@ -500,12 +533,12 @@ pub(crate) unsafe fn vec_exp_f64(xs: &[f64], ys: &mut [f64]) {
             _mm256_storeu_pd(dst.add(i), exp_core_f64x4(x0));
             _mm256_storeu_pd(dst.add(i + 4), exp_core_f64x4(x1));
         } else {
-            exp_f64_scalar_block(&xs[i..i + 8], &mut ys[i..i + 8]);
+            exp_f64_partial(&xs[i..i + 8], &mut ys[i..i + 8]);
         }
         i += 8;
     }
 
     if i < n {
-        exp_f64_scalar_block(&xs[i..n], &mut ys[i..n]);
+        exp_f64_partial(&xs[i..n], &mut ys[i..n]);
     }
 }

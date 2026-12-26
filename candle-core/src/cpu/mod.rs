@@ -380,6 +380,7 @@ fn use_avx2_fma() -> bool {
 pub(crate) fn vec_exp_f64(xs: &[f64], ys: &mut [f64]) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if use_avx2_fma() {
+        // SAFETY: Both target features were detected above.
         unsafe { avx::vec_exp_f64(xs, ys) };
         return;
     }
@@ -404,8 +405,21 @@ mod tests {
     }
 
     #[test]
+    fn exp_f64_keeps_rounding_across_block_boundaries() {
+        let x = -0.35769999999999974_f64;
+        let y = f64::from_bits(x.to_bits() - 1);
+        let mut values = [x; 33];
+        values[0] = -701.0;
+        values[16..32].fill(y);
+        let t = Tensor::from_slice(&values, values.len(), &Device::Cpu).unwrap();
+        let out = t.exp().unwrap().to_vec1::<f64>().unwrap();
+        assert!(out[15] <= out[16]);
+        assert_eq!(out[15].to_bits(), out[32].to_bits());
+    }
+
+    #[test]
     fn vec_exp_f64_accuracy_and_edges() {
-        // Special values and domain boundaries across all tail lengths 0..=35.
+        // Special values and domain boundaries across varying lengths.
         let mut special = vec![
             f64::NEG_INFINITY,
             -1000.0,
@@ -436,7 +450,7 @@ mod tests {
             f64::INFINITY,
             f64::NAN,
         ];
-        // Pad with regular values to exercise 16-wide, 8-wide, and scalar tail paths.
+        // Pad with regular values to exercise 16-wide, 8-wide, and partial blocks.
         for k in 0..40 {
             special.push(-20.0 + k as f64 * 1.03);
         }
