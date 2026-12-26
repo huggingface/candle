@@ -1,4 +1,28 @@
-use candle_core::{test_device, test_utils, Device, IndexOp, Result, Tensor};
+use candle_core::{test_device, test_utils, Device, IndexOp, Result, Tensor, Var};
+
+fn avg_pool1d(dev: &Device) -> Result<()> {
+    let t = Tensor::arange(0f32, 10f32, dev)?.reshape((1, 2, 5))?;
+    let pool = t.avg_pool1d(2)?;
+    assert_eq!(pool.to_vec3::<f32>()?, [[[0.5, 2.5], [5.5, 7.5]]]);
+
+    let pool = t.avg_pool1d_with_stride(3, 1)?;
+    assert_eq!(pool.to_vec3::<f32>()?, [[[1., 2., 3.], [6., 7., 8.]]]);
+
+    assert!(t.avg_pool1d(0).is_err());
+    assert!(t.avg_pool1d(6).is_err());
+    assert!(t.avg_pool1d_with_stride(2, 0).is_err());
+    assert!(t.squeeze(0)?.avg_pool1d(2).is_err());
+    Ok(())
+}
+
+#[test]
+fn avg_pool1d_backward_ignores_incomplete_window() -> Result<()> {
+    let t = Var::new(&[[[1f32, 2., 3., 4., 5.]]], &Device::Cpu)?;
+    let grads = t.avg_pool1d(2)?.sum_all()?.backward()?;
+    let grad = grads.get(&t).unwrap().to_vec3::<f32>()?;
+    assert_eq!(grad, [[[0.5, 0.5, 0.5, 0.5, 0.]]]);
+    Ok(())
+}
 
 // https://github.com/huggingface/candle/issues/364
 fn avg_pool2d(dev: &Device) -> Result<()> {
@@ -101,6 +125,7 @@ fn upsample_nearest2d(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+test_device!(avg_pool1d, avg_pool1d_cpu, avg_pool1d_gpu, avg_pool1d_metal);
 test_device!(avg_pool2d, avg_pool2d_cpu, avg_pool2d_gpu, avg_pool2d_metal);
 test_device!(
     avg_pool2d_pytorch,
