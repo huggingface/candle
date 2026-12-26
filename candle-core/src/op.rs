@@ -510,7 +510,7 @@ macro_rules! unary_op {
         }
     };
 
-    ($op: ident, $name: literal, $a: ident, $e: expr, $f32_vec:ident, $f64_vec:ident) => {
+    ($op: ident, $name: literal, $a: ident, $e: expr, $f32_vec:ident, $f64_vec:ident $(, cpu_f64: $cpu_f64_vec:ident)?) => {
         impl UnaryOpT for $op {
             const NAME: &'static str = $name;
             const KERNEL: &'static str = concat!("u", $name);
@@ -577,11 +577,19 @@ macro_rules! unary_op {
             fn f64_vec(xs: &[f64], ys: &mut [f64]) {
                 crate::accelerate::$f64_vec(xs, ys)
             }
+
+            $(
+            #[cfg(not(any(feature = "mkl", feature = "accelerate")))]
+            #[inline(always)]
+            fn f64_vec(xs: &[f64], ys: &mut [f64]) {
+                crate::cpu::$cpu_f64_vec(xs, ys)
+            }
+            )?
         }
     };
 }
 
-unary_op!(Exp, "exp", v, v.exp(), vs_exp, vd_exp);
+unary_op!(Exp, "exp", v, v.exp(), vs_exp, vd_exp, cpu_f64: vec_exp_f64);
 unary_op!(Log, "log", v, v.ln(), vs_ln, vd_ln);
 unary_op!(Sin, "sin", v, v.sin(), vs_sin, vd_sin);
 unary_op!(Cos, "cos", v, v.cos(), vs_cos, vd_cos);
