@@ -2491,3 +2491,35 @@ fn residency_set_batch_insert_remove() {
     set.remove_batch(std::iter::empty());
     assert_eq!(raw.allocationCount(), base);
 }
+
+#[test]
+fn residency_set_concurrent_updates() {
+    use objc2_metal::MTLResidencySet;
+
+    let device = device();
+    let set = Arc::new(ResidencySet::new(&device));
+    let Some(raw) = set.raw() else {
+        // Residency sets are unsupported on this device/OS; the set no-ops.
+        return;
+    };
+    let base = raw.allocationCount();
+
+    // The threads that allocate and free the buffers of a device update the same set at the same
+    // time. A residency set does not support concurrent writes.
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let set = Arc::clone(&set);
+            let buf = new_buffer(&device, &[i as f32; 64]);
+            thread::spawn(move || {
+                for _ in 0..500 {
+                    set.insert(&buf);
+                    set.remove(&buf);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(raw.allocationCount(), base);
+}
