@@ -1335,6 +1335,32 @@ impl Tensor {
         ))
     }
 
+    /// Averages non-overlapping windows of size `kernel_size` along the last
+    /// dimension of a `(batch, channels, length)` tensor. An incomplete final
+    /// window is dropped.
+    pub fn avg_pool1d(&self, kernel_size: usize) -> Result<Self> {
+        self.avg_pool1d_with_stride(kernel_size, kernel_size)
+    }
+
+    /// Like [`Self::avg_pool1d`], but moves the window by `stride` elements.
+    /// As with 2D average pooling, backpropagation requires `stride == kernel_size`.
+    pub fn avg_pool1d_with_stride(&self, kernel_size: usize, stride: usize) -> Result<Self> {
+        let (_, _, len) = self.dims3()?;
+        if kernel_size == 0 || kernel_size > len {
+            bail!("invalid kernel size {kernel_size} for input length {len}")
+        }
+        if stride == 0 {
+            bail!("avg_pool1d requires a positive stride")
+        }
+
+        // Exclude the unused tail so the 2D backward pass only upsamples into pooled elements.
+        let covered = len - (len - kernel_size) % stride;
+        self.narrow(2, 0, covered)?
+            .unsqueeze(2)?
+            .avg_pool2d_with_stride((1, kernel_size), (1, stride))?
+            .squeeze(2)
+    }
+
     /// 2D average pooling over an input tensor with multiple channels.
     ///
     /// The input tensor should have four dimensions, `(batch, channels, h, w)`, the returned
