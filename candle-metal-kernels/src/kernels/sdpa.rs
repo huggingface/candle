@@ -1,7 +1,7 @@
 use crate::utils::EncoderProvider;
 use crate::{
-    debug_group, set_params, Buffer, ComputeCommandEncoder, ConstantValues, Device, EncoderParam,
-    Kernels, MetalKernelError, Output, Source, Value,
+    debug_group, set_params, Buffer, ComputeCommandEncoder, ComputePipeline, ConstantValues,
+    Device, EncoderParam, Kernels, MetalKernelError, Output, Source, Value,
 };
 use objc2_metal::MTLSize;
 
@@ -253,6 +253,23 @@ pub fn call_sdpa_full(
     Ok(())
 }
 
+/// 32 simdgroups of 32 threads, as `sdpa_vector` and `sdpa_vector_2pass_2` declare in the shader.
+const SDPA_VECTOR_THREADS: usize = 1024;
+
+/// Metal can give a pipeline a lower limit, and a dispatch above it writes wrong values without an error.
+fn check_vector_threads(
+    pipeline: &ComputePipeline,
+    name: &'static str,
+) -> Result<(), MetalKernelError> {
+    let limit = pipeline.max_total_threads_per_threadgroup();
+    if limit < SDPA_VECTOR_THREADS {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "{name} needs {SDPA_VECTOR_THREADS} threads per threadgroup, the device allows {limit}"
+        )));
+    }
+    Ok(())
+}
+
 /// SDPA full is supported when:
 /// - q head dim == 64, 96, 128
 /// - no mask
@@ -325,6 +342,7 @@ pub fn call_sdpa_vector(
     )]));
 
     let pipeline = kernels.load_pipeline_with_constants(device, Source::Sdpa, name, constants)?;
+    check_vector_threads(&pipeline, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
@@ -355,7 +373,7 @@ pub fn call_sdpa_vector(
         depth: 1,
     };
     let group_dims = MTLSize {
-        width: 1024,
+        width: SDPA_VECTOR_THREADS,
         height: 1,
         depth: 1,
     };
@@ -516,6 +534,7 @@ pub fn call_sdpa_vector_2pass(
         let b = q_shape[0] * q_shape[1];
 
         let pipeline = kernels.load_pipeline(device, Source::Sdpa, name_pass2)?;
+        check_vector_threads(&pipeline, name_pass2)?;
         let encoder = ep.encoder();
         let encoder: &ComputeCommandEncoder = encoder.as_ref();
         encoder.set_compute_pipeline_state(&pipeline);
@@ -532,7 +551,7 @@ pub fn call_sdpa_vector_2pass(
             depth: 1,
         };
         let group_dims = MTLSize {
-            width: 1024,
+            width: SDPA_VECTOR_THREADS,
             height: 1,
             depth: 1,
         };

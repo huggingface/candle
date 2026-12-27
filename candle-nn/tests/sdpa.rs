@@ -184,4 +184,58 @@ mod metal_sdpa_tests {
         assert!(error <= 0.0013, "{}", error);
         Ok(())
     }
+
+    #[test]
+    fn sdpa_vector_gqa_head_dims() -> Result<()> {
+        // One query over the single pass kernel, and the two pass one from 1024 keys
+        const HQ: usize = 8;
+        const HKV: usize = 2;
+
+        let device = Device::new_metal(0)?;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let mut failures = vec![];
+        for dk in [256, 512] {
+            let scale: f64 = f64::from(dk as u32).sqrt().recip();
+            for l in [1, 33, 256, 1023, 1024] {
+                let q = randn(&mut rng, (1, HQ, 1, dk), &Device::Cpu)?;
+                let k = randn(&mut rng, (1, HKV, l, dk), &Device::Cpu)?;
+                let v = randn(&mut rng, (1, HKV, l, dk), &Device::Cpu)?;
+                for (dtype, tolerance) in
+                    [(DType::F32, 2e-4), (DType::F16, 3e-3), (DType::BF16, 3e-2)]
+                {
+                    let (q, k, v) = (q.to_dtype(dtype)?, k.to_dtype(dtype)?, v.to_dtype(dtype)?);
+                    let ground_truth = {
+                        let repeat = |t: &Tensor| {
+                            t.to_dtype(DType::F32)?
+                                .unsqueeze(2)?
+                                .expand((1, HKV, HQ / HKV, l, dk))?
+                                .reshape((1, HQ, l, dk))
+                        };
+                        let att = (q.to_dtype(DType::F32)? * scale)?.matmul(&repeat(&k)?.t()?)?;
+                        candle_nn::ops::softmax_last_dim(&att)?.matmul(&repeat(&v)?)?
+                    };
+                    let sdpa_output = candle_nn::ops::sdpa(
+                        &q.to_device(&device)?,
+                        &k.to_device(&device)?,
+                        &v.to_device(&device)?,
+                        None,
+                        false,
+                        scale as f32,
+                        1.,
+                    )?
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?;
+                    let error: f32 = (&ground_truth - &sdpa_output)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar()?;
+                    if error.is_nan() || error > tolerance {
+                        failures.push(format!("dk={dk} l={l} {dtype:?}: {error}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
 }
