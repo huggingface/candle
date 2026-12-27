@@ -306,7 +306,7 @@ struct MLXScaledDotProductAttentionParams {
 constant bool sdpa_vector_has_mask [[function_constant(20)]];
 
 template <typename T, int D>
-[[kernel]] void sdpa_vector(
+[[kernel, max_total_threads_per_threadgroup(1024)]] void sdpa_vector(
     const device T* queries [[buffer(0)]],
     const device T* keys [[buffer(1)]],
     const device T* values [[buffer(2)]],
@@ -574,7 +574,7 @@ template <typename T, int D>
 }
 
 template <typename T, int D>
-[[kernel]] void sdpa_vector_2pass_2(
+[[kernel, max_total_threads_per_threadgroup(1024)]] void sdpa_vector_2pass_2(
     const device float* partials [[buffer(0)]],
     const device float* sums [[buffer(1)]],
     const device float* maxs [[buffer(2)]],
