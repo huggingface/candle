@@ -2564,6 +2564,32 @@ fn simple_eval_(
 
                 values.insert(node.output[0].clone(), output);
             }
+            // https://onnx.ai/onnx/operators/onnx__STFT.html
+            "STFT" => {
+                if !(2..=4).contains(&node.input.len()) || node.output.len() != 1 {
+                    bail!("STFT expects two to four inputs and one output")
+                }
+                let signal = get(&node.input[0])?;
+                let step = stft_size(get(&node.input[1])?, "frame_step")?;
+                let window = get_opt(2).transpose()?;
+                let length = get_opt(3)
+                    .transpose()?
+                    .map(|t| stft_size(t, "frame_length"))
+                    .transpose()?;
+                let onesided = match get_attr_opt::<i64>(node, "onesided")? {
+                    None | Some(1) => true,
+                    Some(0) => false,
+                    Some(v) => bail!("STFT onesided must be 0 or 1, got {v}"),
+                };
+                let output = match signal.dtype() {
+                    DType::F64 => stft::<f64>(signal, step, window, length, onesided)?,
+                    DType::F32 | DType::F16 | DType::BF16 => {
+                        stft::<f32>(signal, step, window, length, onesided)?
+                    }
+                    dt => bail!("unsupported STFT signal type {dt:?}"),
+                };
+                values.insert(node.output[0].clone(), output);
+            }
             op_type => bail!("unsupported op_type {op_type} for op {node:?}"),
         }
     }
@@ -2575,6 +2601,87 @@ fn simple_eval_(
             Some(value) => Ok((output.name.clone(), value)),
         })
         .collect()
+}
+
+fn stft_size(tensor: &Tensor, name: &str) -> Result<usize> {
+    let value = match tensor.dtype() {
+        DType::I32 => i64::from(to_scalar_flexible::<i32>(tensor)?),
+        DType::I64 => to_scalar_flexible::<i64>(tensor)?,
+        dt => bail!("STFT {name} must be an integer, got {dt:?}"),
+    };
+    match usize::try_from(value) {
+        Ok(n) if n > 0 => Ok(n),
+        _ => bail!("STFT {name} must be positive, got {value}"),
+    }
+}
+
+fn stft<T: candle::WithDType + rustfft::FftNum>(
+    signal: &Tensor,
+    step: usize,
+    window: Option<&Tensor>,
+    length: Option<usize>,
+    onesided: bool,
+) -> Result<Tensor> {
+    use rustfft::{num_complex::Complex, FftPlanner};
+
+    let (batch, samples, components) = match *signal.dims() {
+        // torch.onnx.export also emits real inputs without the trailing singleton.
+        [batch, samples] => (batch, samples, 1),
+        [batch, samples, components @ (1 | 2)] => (batch, samples, components),
+        _ => bail!("invalid STFT signal shape {:?}", signal.dims()),
+    };
+    if components == 2 && onesided {
+        bail!("STFT cannot produce a one-sided spectrum for a complex signal")
+    }
+    let window_len = window.map(Tensor::dims1).transpose()?;
+    let n = length.or(window_len).unwrap_or(samples);
+    if n == 0 || n > samples {
+        bail!("STFT frame length {n} is invalid for {samples} samples")
+    }
+    let window = match window {
+        Some(w) => {
+            if w.dtype() != signal.dtype() || window_len != Some(n) {
+                bail!("STFT window must match the signal type and frame length")
+            }
+            w.to_dtype(T::DTYPE)?.to_vec1::<T>()?
+        }
+        None => vec![T::one(); n],
+    };
+
+    let frames = (samples - n) / step + 1;
+    let bins = if onesided { n / 2 + 1 } else { n };
+    let input = signal.to_dtype(T::DTYPE)?.flatten_all()?.to_vec1::<T>()?;
+    let shape = [batch, frames, bins, 2];
+    let Some(size) = shape.into_iter().try_fold(1usize, usize::checked_mul) else {
+        bail!("STFT output is too large")
+    };
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(size)
+        .map_err(candle::Error::wrap)?;
+    // Plan once and reuse the buffers across batches and overlapping frames.
+    let fft = FftPlanner::<T>::new().plan_fft_forward(n);
+    let zero = Complex::new(T::zero(), T::zero());
+    let mut frame = vec![zero; n];
+    let mut scratch = vec![zero; fft.get_inplace_scratch_len()];
+    for row in input.chunks_exact(samples * components) {
+        for start in (0..=samples - n).step_by(step) {
+            for (j, sample) in frame.iter_mut().enumerate() {
+                let idx = (start + j) * components;
+                let im = if components == 2 {
+                    row[idx + 1]
+                } else {
+                    T::zero()
+                };
+                *sample = Complex::new(row[idx], im) * window[j];
+            }
+            fft.process_with_scratch(&mut frame, &mut scratch);
+            for c in &frame[..bins] {
+                output.extend([c.re, c.im]);
+            }
+        }
+    }
+    Tensor::from_vec(output, shape.as_slice(), signal.device())?.to_dtype(signal.dtype())
 }
 
 fn broadcast_shape(shape_a: &[usize], shape_b: &[usize]) -> Result<Vec<usize>> {

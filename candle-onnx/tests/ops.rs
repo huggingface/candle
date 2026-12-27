@@ -7346,3 +7346,143 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+fn run_stft(
+    signal: &Tensor,
+    step: i64,
+    window: Option<&Tensor>,
+    length: Option<i64>,
+    onesided: Option<i64>,
+) -> Result<Tensor> {
+    let mut inputs = HashMap::from([
+        ("signal".into(), signal.clone()),
+        ("step".into(), Tensor::new(step, &Device::Cpu)?),
+    ]);
+    let mut names = vec!["signal".into(), "step".into()];
+    if let Some(w) = window {
+        names.push("window".into());
+        inputs.insert("window".into(), w.clone());
+    } else if length.is_some() {
+        names.push(String::new());
+    }
+    if let Some(n) = length {
+        names.push("length".into());
+        inputs.insert("length".into(), Tensor::new(n, &Device::Cpu)?);
+    }
+    let mut node = NodeProto {
+        op_type: "STFT".into(),
+        input: names,
+        output: vec!["y".into()],
+        ..Default::default()
+    };
+    if let Some(i) = onesided {
+        node.attribute.push(AttributeProto {
+            name: "onesided".into(),
+            r#type: AttributeType::Int as i32,
+            i,
+            ..Default::default()
+        });
+    }
+    let model = create_model_proto_with_graph(Some(GraphProto {
+        node: vec![node],
+        output: vec![ValueInfoProto {
+            name: "y".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    Ok(simple_eval(&model, inputs)?.remove("y").unwrap())
+}
+
+#[test]
+fn test_stft_windowed_batches() -> Result<()> {
+    let x = Tensor::new(
+        &[[1f32, 2., 3., 4., 5., 6.], [0., 0., 1., 0., 0., 0.]],
+        &Device::Cpu,
+    )?
+    .unsqueeze(2)?;
+    let window = Tensor::new(&[1f32, 2., 1., 0.5], &Device::Cpu)?;
+    let y = run_stft(&x, 2, Some(&window), Some(4), Some(1))?;
+    assert_eq!(y.dims(), &[2, 2, 3, 2]);
+    // The first windowed frame is [1, 4, 3, 2]. Its positive-frequency bins
+    // are 10, -2 - 2i, and -2, without normalization.
+    let frames = to_vec2_round(&y.reshape((4, 6))?, 5)?;
+    assert_eq!(frames[0], [10., 0., -2., -2., -2., 0.]);
+    assert_eq!(frames[1], [19., 0., -2., -5., -3., 0.]);
+    assert_eq!(frames[2], [1., 0., -1., 0., 1., 0.]);
+    assert_eq!(frames[3], [1., 0., 1., 0., 1., 0.]);
+
+    // PyTorch exports real signals as [batch, samples].
+    let real = run_stft(&x.squeeze(2)?, 2, Some(&window), Some(4), None)?;
+    assert_eq!(real.dims(), y.dims());
+    assert_eq!(to_vec2_round(&real.reshape((4, 6))?, 5)?, frames);
+    Ok(())
+}
+
+#[test]
+fn test_stft_infers_odd_length_and_drops_partial_frame() -> Result<()> {
+    let x = Tensor::new(&[2f64, 3., 4., 99.], &Device::Cpu)?.reshape((1, 4, 1))?;
+    let window = Tensor::new(&[1f64, 1., 1.], &Device::Cpu)?;
+    let y = run_stft(&x, 2, Some(&window), None, None)?;
+    assert_eq!(y.dims(), &[1, 1, 2, 2]);
+    let values = y.flatten_all()?.to_vec1::<f64>()?;
+    for (v, expected) in values.iter().zip([9., 0., -1.5, 3f64.sqrt() / 2.]) {
+        assert!((v - expected).abs() < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_stft_full_spectrum() -> Result<()> {
+    // An empty third input skips the window but keeps the frame length.
+    let x = Tensor::new(&[0f32, 1., 0., 0.], &Device::Cpu)?.reshape((1, 4, 1))?;
+    let y = run_stft(&x, 1, None, Some(4), Some(0))?;
+    assert_eq!(y.dims(), &[1, 1, 4, 2]);
+    assert_eq!(
+        y.flatten_all()?.to_vec1::<f32>()?,
+        [1., 0., 0., -1., -1., 0., 0., 1.]
+    );
+
+    // Without either optional input the entire signal forms one frame.
+    let complex = Tensor::new(&[[[1f32, 2.], [3., 4.]]], &Device::Cpu)?;
+    let y = run_stft(&complex, 1, None, None, Some(0))?;
+    assert_eq!(y.dims(), &[1, 1, 2, 2]);
+    assert_eq!(y.flatten_all()?.to_vec1::<f32>()?, [4., 6., -2., -2.]);
+    Ok(())
+}
+
+#[test]
+fn test_stft_strided_half_precision_inputs() -> Result<()> {
+    let samples = Tensor::new(&[[1f32, 0.], [2., 1.], [3., 0.], [4., 0.]], &Device::Cpu)?;
+    for dtype in [DType::F16, DType::BF16] {
+        let signal = samples.to_dtype(dtype)?.t()?;
+        let y = run_stft(&signal, 2, None, Some(4), None)?;
+        assert_eq!(y.dtype(), dtype);
+        let frames = y.to_dtype(DType::F32)?.reshape((2, 6))?.to_vec2::<f32>()?;
+        assert_eq!(frames[0], [10., 0., -2., 2., -2., 0.]);
+        assert_eq!(frames[1], [1., 0., 0., -1., -1., 0.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_stft_invalid_inputs() -> Result<()> {
+    let x = Tensor::zeros((1, 4, 1), DType::F32, &Device::Cpu)?;
+    let window = Tensor::zeros(3, DType::F32, &Device::Cpu)?;
+    for (result, message) in [
+        (run_stft(&x, 0, None, Some(4), None), "frame_step"),
+        (run_stft(&x, 1, None, Some(-1), None), "frame_length"),
+        (run_stft(&x, 1, None, Some(5), None), "frame length"),
+        (run_stft(&x, 1, Some(&window), Some(4), None), "window"),
+        (run_stft(&x, 1, None, None, Some(2)), "onesided"),
+        (
+            run_stft(&x.reshape((1, 2, 2))?, 1, None, None, None),
+            "complex",
+        ),
+        (run_stft(&x.flatten_all()?, 1, None, None, None), "shape"),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    Ok(())
+}
