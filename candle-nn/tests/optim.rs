@@ -158,3 +158,46 @@ fn adamw_linear_regression_varmap() -> Result<()> {
     assert_eq!(to_vec0_round(lin.bias().unwrap(), 4)?, 1.);
     Ok(())
 }
+
+#[test]
+fn adamw_missing_gradients_do_not_advance_parameter_steps() -> Result<()> {
+    let x = Var::new(1f64, &Device::Cpu)?;
+    let y = Var::new(2f64, &Device::Cpu)?;
+    let reference_y = Var::new(2f64, &Device::Cpu)?;
+    let params = ParamsAdamW {
+        lr: 0.1,
+        weight_decay: 0.02,
+        ..Default::default()
+    };
+    let mut opt = AdamW::new(vec![x.clone(), y.clone()], params.clone())?;
+    let mut reference = AdamW::new(vec![reference_y.clone()], params)?;
+
+    // A branch of the model participates in only some losses. Its optimizer
+    // state should advance on those gradients, including an explicit zero,
+    // not on the intervening updates to another branch.
+    let branch_loss = |v: &Var, g: f64| {
+        if g == 0. {
+            // Unlike affine(0., 0.), cancellation keeps the variable in the graph.
+            v.as_tensor().sub(v.as_tensor())
+        } else {
+            v.as_tensor().affine(g, 0.)
+        }
+    };
+    for gradient in [None, Some(2.), None, Some(0.), Some(-1.), None] {
+        let loss = match gradient {
+            Some(g) => (x.as_tensor() + branch_loss(&y, g)?)?,
+            None => x.as_tensor().affine(1., 0.)?,
+        };
+        let grads = loss.backward()?;
+        assert_eq!(grads.get(y.as_tensor()).is_some(), gradient.is_some());
+        opt.step(&grads)?;
+        if let Some(g) = gradient {
+            assert_eq!(grads.get(y.as_tensor()).unwrap().to_scalar::<f64>()?, g);
+            reference.backward_step(&branch_loss(&reference_y, g)?)?;
+        }
+        let actual = y.to_scalar::<f64>()?;
+        let expected = reference_y.to_scalar::<f64>()?;
+        assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+    }
+    Ok(())
+}
