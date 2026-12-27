@@ -105,12 +105,12 @@ struct VarAdamW {
     var: Var,
     first_moment: Var,
     second_moment: Var,
+    step_t: usize,
 }
 
 #[derive(Debug)]
 pub struct AdamW {
     vars: Vec<VarAdamW>,
-    step_t: usize,
     params: ParamsAdamW,
 }
 
@@ -131,14 +131,11 @@ impl Optimizer for AdamW {
                     var,
                     first_moment,
                     second_moment,
+                    step_t: 0,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            vars,
-            params,
-            step_t: 0,
-        })
+        Ok(Self { vars, params })
     }
 
     fn learning_rate(&self) -> f64 {
@@ -150,19 +147,21 @@ impl Optimizer for AdamW {
     }
 
     fn step(&mut self, grads: &candle::backprop::GradStore) -> Result<()> {
-        self.step_t += 1;
         let lr = self.params.lr;
         let lambda = self.params.weight_decay;
         let lr_lambda = lr * lambda;
         let beta1 = self.params.beta1;
         let beta2 = self.params.beta2;
-        let scale_m = 1f64 / (1f64 - beta1.powi(self.step_t as i32));
-        let scale_v = 1f64 / (1f64 - beta2.powi(self.step_t as i32));
-        for var in self.vars.iter() {
+        for var in self.vars.iter_mut() {
             let theta = &var.var;
             let m = &var.first_moment;
             let v = &var.second_moment;
             if let Some(g) = grads.get(theta) {
+                // Bias correction counts updates to this parameter, not steps
+                // that updated only other parameters.
+                let step_t = var.step_t + 1;
+                let scale_m = 1f64 / (1f64 - beta1.powi(step_t as i32));
+                let scale_v = 1f64 / (1f64 - beta2.powi(step_t as i32));
                 // This involves locking 3 RWLocks per params, if the parameters are large this
                 // should not be an issue but this may be problematic with models with lots of
                 // small parameters.
@@ -176,6 +175,7 @@ impl Optimizer for AdamW {
                 m.set(&next_m)?;
                 v.set(&next_v)?;
                 theta.set(&next_theta)?;
+                var.step_t = step_t;
             }
         }
         Ok(())
