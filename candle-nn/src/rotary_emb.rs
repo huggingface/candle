@@ -284,6 +284,9 @@ pub fn rope_i(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     if !sin.is_contiguous() {
         candle::bail!("sin has to be contiguous in rope")
     }
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return rope_i_slow(xs, cos, sin);
+    }
     xs.apply_op3_no_bwd(cos, sin, &RotaryEmbI)
 }
 
@@ -577,6 +580,9 @@ pub fn rope(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     if !sin.is_contiguous() {
         candle::bail!("sin has to be contiguous in rope")
     }
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return rope_slow(xs, cos, sin);
+    }
     xs.apply_op3_no_bwd(cos, sin, &RotaryEmb)
 }
 
@@ -851,6 +857,9 @@ pub fn rope_thd(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     }
     if !sin.is_contiguous() {
         candle::bail!("sin has to be contiguous in rope")
+    }
+    if matches!(xs.device(), candle::Device::Cann(_)) {
+        return rope_slow(&xs.transpose(1, 2)?, cos, sin)?.transpose(1, 2);
     }
     xs.apply_op3_no_bwd(cos, sin, &RotaryEmbThd)
 }

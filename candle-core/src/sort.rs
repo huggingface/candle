@@ -248,6 +248,20 @@ impl crate::CustomOp1 for ArgSort {
         let dst = crate::MetalStorage::new(dst, device.clone(), el, DType::U32);
         Ok((dst, layout.shape().clone()))
     }
+
+    #[cfg(feature = "cann")]
+    fn cann_fwd(
+        &self,
+        storage: &crate::CannStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::CannStorage, crate::Shape)> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        let dev = storage.device();
+        let cpu = storage.to_cpu_storage()?;
+        let (out_cpu, shape) = self.cpu_fwd(&cpu, layout)?;
+        let out = dev.storage_from_cpu_storage_owned(out_cpu)?;
+        Ok((out, shape))
+    }
 }
 
 #[allow(unused)]

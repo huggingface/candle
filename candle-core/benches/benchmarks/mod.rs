@@ -40,6 +40,15 @@ impl BenchDevice for Device {
                 #[cfg(not(feature = "metal"))]
                 panic!("Metal device without metal feature enabled: {device:?}")
             }
+            Device::Cann(device) => {
+                #[cfg(feature = "cann")]
+                {
+                    use candle_core::backend::BackendDevice;
+                    return device.synchronize();
+                }
+                #[cfg(not(feature = "cann"))]
+                panic!("Cann device without cann feature enabled: {device:?}")
+            }
         }
     }
 
@@ -57,6 +66,7 @@ impl BenchDevice for Device {
             }
             Device::Cuda(_) => format!("cuda_{}", name.into()),
             Device::Metal(_) => format!("metal_{}", name.into()),
+            Device::Cann(_) => format!("cann_{}", name.into()),
         }
     }
 }

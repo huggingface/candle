@@ -278,6 +278,15 @@ impl Tensor {
                     Device::Metal(_) => {
                         return Err(Error::Msg("Metal support not compiled".to_string()));
                     }
+                    #[cfg(feature = "cann")]
+                    Device::Cann(device) => {
+                        let storage = device.storage_from_raw_bytes(data, data.len(), dtype)?;
+                        Storage::Cann(storage)
+                    }
+                    #[cfg(not(feature = "cann"))]
+                    Device::Cann(_) => {
+                        return Err(Error::Msg("CANN support not compiled".to_string()));
+                    }
                 };
 
                 let op = BackpropOp::none();
@@ -377,6 +386,15 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
         #[cfg(not(feature = "metal"))]
         Device::Metal(_) => {
             return Err(Error::Msg("Metal support not compiled".to_string()));
+        }
+        #[cfg(feature = "cann")]
+        Device::Cann(device) => {
+            let storage = device.storage_from_raw_bytes(data, data.len(), dtype)?;
+            Storage::Cann(storage)
+        }
+        #[cfg(not(feature = "cann"))]
+        Device::Cann(_) => {
+            return Err(Error::Msg("CANN support not compiled".to_string()));
         }
     };
 
