@@ -402,7 +402,13 @@ fn detect_default_num_threads() -> usize {
             num_cpus::get_physical()
         }
     };
-    physical.max(1) // safeguard against bad number
+    cap_default_threads(physical, num_cpus::get())
+}
+
+/// Caps the detected physical core count by the CPUs the process can actually use,
+/// which can be lower under a CPU affinity mask, a cpuset, or a container CPU quota.
+fn cap_default_threads(physical: usize, available: usize) -> usize {
+    physical.min(available).max(1) // safeguard against bad number
 }
 
 fn rayon_num_threads() -> usize {
@@ -622,7 +628,7 @@ pub fn with_f16c() -> bool {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::linux_parse_cpu_list;
+    use super::{cap_default_threads, detect_default_num_threads, linux_parse_cpu_list};
 
     #[test]
     fn parses_cpu_list() {
@@ -638,5 +644,66 @@ mod tests {
         assert_eq!(linux_parse_cpu_list(""), None);
         assert_eq!(linux_parse_cpu_list("9-5"), None);
         assert_eq!(linux_parse_cpu_list("5,a"), None);
+    }
+
+    #[test]
+    fn default_threads_are_capped_by_available_cpus() {
+        assert_eq!(cap_default_threads(14, 2), 2);
+        assert_eq!(cap_default_threads(3, 6), 3);
+        assert_eq!(cap_default_threads(0, 0), 1);
+    }
+
+    /// Restricts the current thread to a single CPU, as `taskset -c` or a container
+    /// cpuset would, and restores the original affinity afterwards. Returns `None`
+    /// when the environment does not allow changing the affinity.
+    fn with_single_cpu<T>(f: impl FnOnce() -> T) -> Option<T> {
+        let mut original: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: zeroed cpu_set_t of the size passed to libc.
+        if unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut original)
+        } != 0
+        {
+            return None;
+        }
+        let mut single: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: valid cpu_set_t storage.
+        unsafe { libc::CPU_ZERO(&mut single) };
+        // SAFETY: `original` was filled by `sched_getaffinity`.
+        let cpu = (0..libc::CPU_SETSIZE as usize)
+            .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &original) })?;
+        // SAFETY: `cpu` is below CPU_SETSIZE.
+        unsafe { libc::CPU_SET(cpu, &mut single) };
+        // SAFETY: valid cpu_set_t of the size passed to libc.
+        if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &single) }
+            != 0
+        {
+            return None;
+        }
+        let result = f();
+        // SAFETY: `original` is the mask returned by `sched_getaffinity` above.
+        unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &original);
+        }
+        Some(result)
+    }
+
+    #[test]
+    fn default_num_threads_respect_cpu_affinity() {
+        if with_single_cpu(|| {
+            // `num_cpus` caches a cgroup quota once per process, so only check
+            // when it reports the restricted mask rather than a cached count.
+            if num_cpus::get() != 1 {
+                return;
+            }
+            assert_eq!(
+                detect_default_num_threads(),
+                1,
+                "the default thread count must not exceed the CPUs the process can use"
+            );
+        })
+        .is_none()
+        {
+            eprintln!("skipping: sched_setaffinity is not permitted in this environment");
+        }
     }
 }
