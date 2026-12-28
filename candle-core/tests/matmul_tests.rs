@@ -202,6 +202,62 @@ fn broadcast_matmul_rank2_rhs(device: &Device) -> Result<()> {
     Ok(())
 }
 
+// https://github.com/huggingface/candle/issues/3253
+// With three or more batch dims the CPU matmul used to reject even contiguous inputs. Check
+// each product against the same batches flattened to rank 3.
+#[test]
+fn matmul_many_batch_dims_cpu() -> Result<()> {
+    let device = &Device::Cpu;
+    let flat = |lhs: &Tensor, rhs: &Tensor| -> Result<Tensor> {
+        let (lhs, rhs) = (lhs.contiguous()?, rhs.contiguous()?);
+        let rank = lhs.rank();
+        let batch: usize = lhs.dims()[..rank - 2].iter().product();
+        let (m, k, n) = (
+            lhs.dims()[rank - 2],
+            lhs.dims()[rank - 1],
+            rhs.dims()[rank - 1],
+        );
+        let out = lhs
+            .reshape((batch, m, k))?
+            .matmul(&rhs.reshape((batch, k, n))?)?;
+        let mut dims = lhs.dims()[..rank - 2].to_vec();
+        dims.extend([m, n]);
+        out.reshape(dims)
+    };
+    let check = |lhs: &Tensor, rhs: &Tensor| -> Result<()> {
+        let diff = (lhs.matmul(rhs)? - flat(lhs, rhs)?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?;
+        assert!(diff.to_scalar::<f32>()? < 1e-5);
+        Ok(())
+    };
+
+    let lhs = Tensor::randn(0f32, 1f32, (2, 3, 4, 3, 5), device)?;
+    check(&lhs, &Tensor::randn(0f32, 1f32, (2, 3, 4, 5, 2), device)?)?;
+    let lhs6 = Tensor::randn(0f32, 1f32, (2, 1, 3, 2, 3, 5), device)?;
+    check(
+        &lhs6,
+        &Tensor::randn(0f32, 1f32, (2, 1, 3, 2, 5, 2), device)?,
+    )?;
+    // A rhs broadcast over every batch dim collapses to a zero skip.
+    let rhs = Tensor::randn(0f32, 1f32, (5, 2), device)?.broadcast_as((2, 3, 4, 5, 2))?;
+    check(&lhs, &rhs)?;
+
+    // The issue's grouped-query attention shapes.
+    let q = Tensor::randn(0f32, 1f32, (1, 4, 2, 2, 8), device)?;
+    let k = Tensor::randn(0f32, 1f32, (1, 4, 1, 8, 2), device)?;
+    let got = q.broadcast_matmul(&k)?;
+    let want = flat(&q, &k.broadcast_as((1, 4, 2, 8, 2))?)?;
+    let diff = (got - want)?.abs()?.flatten_all()?.max(0)?;
+    assert!(diff.to_scalar::<f32>()? < 1e-5);
+
+    // Batch strides that no single skip can describe are still an error.
+    let rhs = Tensor::randn(0f32, 1f32, (2, 1, 4, 5, 2), device)?.broadcast_as((2, 3, 4, 5, 2))?;
+    assert!(lhs.matmul(&rhs).is_err());
+    Ok(())
+}
+
 #[test]
 fn tensor_dot() -> Result<()> {
     let lhs = Tensor::new(&[1., 2., 3.], &Device::Cpu)?;
