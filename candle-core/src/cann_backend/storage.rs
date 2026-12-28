@@ -20,14 +20,6 @@ pub struct CannStorage {
     pub(super) dtype: DType,
 }
 
-impl Drop for CannStorage {
-    fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
-            self.device.defer_free(buf);
-        }
-    }
-}
-
 impl CannStorage {
     pub fn new(buf: Option<DeviceBuffer>, device: CannDevice, count: usize, dtype: DType) -> Self {
         Self {

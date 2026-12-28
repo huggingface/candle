@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use velta_cann::{CannRuntime, DeviceBuffer, WorkspaceArena};
+use velta_cann::{CannError, CannRuntime, DeviceBuffer, StreamPool, WorkspaceArena};
 
 use super::storage::CannStorage;
 use super::utils::{checked_byte_len, cpu_storage_to_bytes};
@@ -11,14 +11,14 @@ use crate::{CpuStorage, DType, DeviceLocation, Layout, Result, Shape, WithDType}
 
 const DEFAULT_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_RNG_SEED: u64 = 299_792_458;
-const INFLIGHT_RECLAIM_COUNT: usize = 256;
-const INFLIGHT_RECLAIM_BYTES: usize = 512 * 1024 * 1024;
+const POOL_MIN_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+const POOL_MAX_BYTES: usize = 48 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const POOL_MAX_BYTES: usize = 512 * 1024 * 1024;
+const VMM_ALIGN_BYTES: usize = 2 * 1024 * 1024;
 
 static NEXT_DEVICE_ID: AtomicUsize = AtomicUsize::new(1);
-
-thread_local! {
-    static BOUND_CANN_DEVICE: std::cell::Cell<Option<DeviceId>> = const { std::cell::Cell::new(None) };
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeviceId(usize);
@@ -35,12 +35,6 @@ struct RngState {
     offset: u64,
 }
 
-#[derive(Debug, Default)]
-struct InflightPool {
-    bufs: Vec<DeviceBuffer>,
-    total_bytes: usize,
-}
-
 #[derive(Clone)]
 pub struct CannDevice {
     id: DeviceId,
@@ -48,7 +42,7 @@ pub struct CannDevice {
     rt: Arc<CannRuntime>,
     ws: Arc<Mutex<WorkspaceArena>>,
     rng: Arc<Mutex<RngState>>,
-    inflight: Arc<Mutex<InflightPool>>,
+    pool: Arc<StreamPool>,
 }
 
 impl std::fmt::Debug for CannDevice {
@@ -70,12 +64,7 @@ impl CannDevice {
     }
 
     pub fn bind_thread(&self) -> Result<()> {
-        let already = BOUND_CANN_DEVICE.with(|cell| cell.get() == Some(self.id));
-        if !already {
-            self.rt.bind_current_thread().map_err(map_err)?;
-            BOUND_CANN_DEVICE.with(|cell| cell.set(Some(self.id)));
-        }
-        Ok(())
+        self.rt.bind_current_thread().map_err(map_err)
     }
 
     pub fn with_workspace<T>(
@@ -97,11 +86,8 @@ impl CannDevice {
     }
 
     pub fn inflight_stats(&self) -> (usize, usize) {
-        let pool = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (pool.bufs.len(), pool.total_bytes)
+        let st = self.pool.stats();
+        (st.pending_cross_stream, st.bytes_in_use)
     }
 
     pub(super) fn with_ws<T>(
@@ -127,47 +113,31 @@ impl CannDevice {
         (seed, offset)
     }
 
-    pub(super) fn defer_free(&self, buf: DeviceBuffer) {
-        if buf.is_empty() || !buf.is_unique() {
-            return;
+    fn alloc_buf(&self, byte_len: usize) -> Result<DeviceBuffer> {
+        if byte_len > self.pool.capacity_bytes() {
+            return self.rt.alloc_device(byte_len).map_err(map_err);
         }
-        let byte_len = buf.byte_len();
-        let mut pool = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pool.total_bytes = pool.total_bytes.saturating_add(byte_len);
-        pool.bufs.push(buf);
-    }
-
-    fn take_inflight(&self) -> Vec<DeviceBuffer> {
-        let mut pool = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pool.total_bytes = 0;
-        std::mem::take(&mut pool.bufs)
-    }
-
-    fn restore_inflight(&self, pending: Vec<DeviceBuffer>) {
-        if pending.is_empty() {
-            return;
+        match self.pool.alloc(byte_len) {
+            Ok(buf) => Ok(buf),
+            Err(CannError::ArenaOom {
+                requested,
+                capacity,
+                ..
+            }) => {
+                if requested > capacity {
+                    return self.rt.alloc_device(byte_len).map_err(map_err);
+                }
+                self.synchronize()?;
+                match self.pool.alloc(byte_len) {
+                    Ok(buf) => Ok(buf),
+                    Err(CannError::ArenaOom { .. }) => {
+                        self.rt.alloc_device(byte_len).map_err(map_err)
+                    }
+                    Err(err) => Err(map_err(err)),
+                }
+            }
+            Err(err) => Err(map_err(err)),
         }
-        let added: usize = pending.iter().map(DeviceBuffer::byte_len).sum();
-        let mut pool = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pool.total_bytes = pool.total_bytes.saturating_add(added);
-        pool.bufs.extend(pending);
-    }
-
-    fn needs_reclaim(&self) -> bool {
-        let pool = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pool.bufs.len() >= INFLIGHT_RECLAIM_COUNT || pool.total_bytes >= INFLIGHT_RECLAIM_BYTES
     }
 
     pub(super) fn alloc_storage(&self, count: usize, dtype: DType) -> Result<CannStorage> {
@@ -176,10 +146,7 @@ impl CannDevice {
         let buf = if byte_len == 0 {
             None
         } else {
-            if self.needs_reclaim() {
-                self.synchronize()?;
-            }
-            Some(self.rt.alloc_device(byte_len).map_err(map_err)?)
+            Some(self.alloc_buf(byte_len)?)
         };
         Ok(CannStorage::new(buf, self.clone(), count, dtype))
     }
@@ -194,7 +161,7 @@ impl CannDevice {
         let buf = if bytes.is_empty() {
             None
         } else {
-            let dev_buf = self.rt.alloc_device(bytes.len()).map_err(map_err)?;
+            let dev_buf = self.alloc_buf(bytes.len())?;
             self.rt.h2d(&dev_buf, bytes).map_err(map_err)?;
             Some(dev_buf)
         };
@@ -207,19 +174,37 @@ impl BackendDevice for CannDevice {
 
     fn new(ordinal: usize) -> Result<Self> {
         let rt = Arc::new(CannRuntime::init(ordinal as i32).map_err(map_err)?);
-        let ws = Arc::new(Mutex::new(
-            WorkspaceArena::new(&rt, DEFAULT_WORKSPACE_BYTES).map_err(map_err)?,
-        ));
+        let mut ws = WorkspaceArena::new(&rt, DEFAULT_WORKSPACE_BYTES).map_err(map_err)?;
+        ws.bind_stream(&rt, rt.default_stream()).map_err(map_err)?;
+        let pool_cap = rt
+            .mem_info()
+            .ok()
+            .map(|m| {
+                let target = (m.free_bytes / 4)
+                    .saturating_mul(3)
+                    .clamp(POOL_MIN_BYTES, POOL_MAX_BYTES);
+                target & !(VMM_ALIGN_BYTES - 1)
+            })
+            .unwrap_or(POOL_MIN_BYTES);
+        let pool = StreamPool::new(&rt, rt.default_stream(), pool_cap)
+            .or_else(|e| {
+                if pool_cap > POOL_MIN_BYTES {
+                    StreamPool::new(&rt, rt.default_stream(), POOL_MIN_BYTES)
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(map_err)?;
         Ok(Self {
             id: DeviceId::next(),
             ordinal,
             rt,
-            ws,
+            ws: Arc::new(Mutex::new(ws)),
             rng: Arc::new(Mutex::new(RngState {
                 seed: DEFAULT_RNG_SEED,
                 offset: 0,
             })),
-            inflight: Arc::new(Mutex::new(InflightPool::default())),
+            pool: Arc::new(pool),
         })
     }
 
@@ -331,13 +316,8 @@ impl BackendDevice for CannDevice {
 
     fn synchronize(&self) -> Result<()> {
         self.bind_thread()?;
-        let pending = self.take_inflight();
-        let res = self.rt.default_stream().synchronize().map_err(map_err);
-        if res.is_err() {
-            self.restore_inflight(pending);
-            return res;
-        }
-        drop(pending);
+        self.rt.default_stream().synchronize().map_err(map_err)?;
+        self.pool.reclaim().map_err(map_err)?;
         Ok(())
     }
 }
