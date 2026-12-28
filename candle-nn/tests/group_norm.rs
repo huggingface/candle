@@ -103,3 +103,51 @@ fn group_norm() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn group_norm_rank_two() -> Result<()> {
+    let device = &Device::Cpu;
+    let eps = 1e-5;
+    let w = [2f32, 3., 4., 5.];
+    let b = [1f32, -2., 3., -4.];
+    let rows = [[1f32, 3., 10., 14.], [2., 8., -4., 2.]];
+    let gn = GroupNorm::new(
+        Tensor::new(&w, device)?,
+        Tensor::new(&b, device)?,
+        4,
+        2,
+        eps,
+    )?;
+    let input = Tensor::new(&rows, device)?;
+    let output = gn.forward(&input)?;
+    assert_eq!(output.dims(), &[2, 4]);
+
+    // With no spatial dimensions, each group normalizes two channels
+    // independently for each batch item.
+    for (actual, row) in output.to_vec2::<f32>()?.iter().zip(rows) {
+        for i in 0..4 {
+            let group_start = (i / 2) * 2;
+            let left = row[group_start];
+            let right = row[group_start + 1];
+            let mean = (left + right) / 2.;
+            let variance = ((left - mean).powi(2) + (right - mean).powi(2)) / 2.;
+            let expected = (row[i] - mean) / (variance + eps as f32).sqrt() * w[i] + b[i];
+            assert!((actual[i] - expected).abs() < 1e-5);
+        }
+    }
+
+    // Explicitly adding a singleton spatial axis must not change the values.
+    let expanded = gn.forward(&input.unsqueeze(2)?)?.squeeze(2)?;
+    assert_eq!(output.to_vec2::<f32>()?, expanded.to_vec2::<f32>()?);
+    Ok(())
+}
+
+#[test]
+fn group_norm_rejects_rank_one() -> Result<()> {
+    let device = &Device::Cpu;
+    let w = Tensor::new(&[1f32; 4], device)?;
+    let b = Tensor::new(&[0f32; 4], device)?;
+    let gn = GroupNorm::new(w.clone(), b, 4, 2, 1e-5)?;
+    assert!(gn.forward(&w).is_err());
+    Ok(())
+}
