@@ -727,20 +727,19 @@ impl ConcatKvCache {
         let k = k.contiguous()?.detach();
         let v = v.contiguous()?.detach();
 
-        self.k = Some(match &self.k {
+        let k = match &self.k {
             None => k,
             Some(k_cache) => Tensor::cat(&[k_cache, &k], self.dim)?.detach(),
-        });
-
-        self.v = Some(match &self.v {
+        };
+        let v = match &self.v {
             None => v,
             Some(v_cache) => Tensor::cat(&[v_cache, &v], self.dim)?.detach(),
-        });
+        };
 
-        Ok((
-            self.k.as_ref().unwrap().clone(),
-            self.v.as_ref().unwrap().clone(),
-        ))
+        // Commit both updates only after both concatenations have succeeded.
+        self.k = Some(k.clone());
+        self.v = Some(v.clone());
+        Ok((k, v))
     }
 
     /// Reset the cache (clear all stored keys and values)
@@ -905,6 +904,45 @@ mod tests {
         assert_eq!(v.dims(), &[1, 8, 5, 64]);
         assert_eq!(cache.current_seq_len(), 5);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_concat_cache_failed_append_preserves_both_tensors() -> Result<()> {
+        let device = Device::Cpu;
+        let mut cache = ConcatKvCache::new(2);
+        let k = Tensor::from_slice(&[1f32, 2., 3., 4.], (1, 1, 2, 2), &device)?;
+        let v = Tensor::from_slice(&[10f32, 11., 12., 13., 14., 15.], (1, 1, 2, 3), &device)?;
+        cache.append(&k, &v)?;
+
+        let next_k = Tensor::from_slice(&[5f32, 6.], (1, 1, 1, 2), &device)?;
+        let bad_v = Tensor::zeros((1, 1, 1, 4), DType::F32, &device)?;
+        assert!(cache.append(&next_k, &bad_v).is_err());
+
+        // The failed append must not leave a partially updated key cache.
+        assert_eq!(cache.current_seq_len(), 2);
+        assert_eq!(cache.k().unwrap().dims(), k.dims());
+        assert_eq!(cache.v().unwrap().dims(), v.dims());
+        assert_eq!(
+            cache.k().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            [1., 2., 3., 4.]
+        );
+        assert_eq!(
+            cache.v().unwrap().flatten_all()?.to_vec1::<f32>()?,
+            [10., 11., 12., 13., 14., 15.]
+        );
+
+        // Retrying with compatible values must append this token exactly once.
+        let next_v = Tensor::from_slice(&[16f32, 17., 18.], (1, 1, 1, 3), &device)?;
+        let (k, v) = cache.append(&next_k, &next_v)?;
+        assert_eq!(cache.current_seq_len(), 3);
+        assert_eq!(k.dims(), [1, 1, 3, 2]);
+        assert_eq!(v.dims(), [1, 1, 3, 3]);
+        assert_eq!(k.flatten_all()?.to_vec1::<f32>()?, [1., 2., 3., 4., 5., 6.]);
+        assert_eq!(
+            v.flatten_all()?.to_vec1::<f32>()?,
+            [10., 11., 12., 13., 14., 15., 16., 17., 18.]
+        );
         Ok(())
     }
 
