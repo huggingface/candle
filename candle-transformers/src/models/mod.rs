@@ -123,6 +123,7 @@ pub mod segment_anything;
 pub mod siglip;
 pub mod smol;
 pub mod snac;
+pub mod spark2_5;
 pub mod stable_diffusion;
 pub mod stable_lm;
 pub mod starcoder2;
