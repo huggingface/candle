@@ -402,7 +402,12 @@ fn detect_default_num_threads() -> usize {
             num_cpus::get_physical()
         }
     };
-    physical.max(1) // safeguard against bad number
+    // Respect CPU affinity and container CPU quotas when they allow fewer CPUs.
+    limit_to_available_cpus(physical, num_cpus::get())
+}
+
+fn limit_to_available_cpus(detected: usize, available: usize) -> usize {
+    detected.min(available).max(1) // safeguard against bad number
 }
 
 fn rayon_num_threads() -> usize {
@@ -618,6 +623,26 @@ pub fn with_simd128() -> bool {
 
 pub fn with_f16c() -> bool {
     crate::cpu::features::get().f16c
+}
+
+#[cfg(test)]
+mod default_thread_tests {
+    use super::{detect_default_num_threads, limit_to_available_cpus};
+
+    #[test]
+    fn caps_detected_threads_to_available_cpus() {
+        assert_eq!(limit_to_available_cpus(14, 2), 2);
+        assert_eq!(limit_to_available_cpus(4, 8), 4);
+        assert_eq!(limit_to_available_cpus(0, 8), 1);
+        assert_eq!(limit_to_available_cpus(14, 0), 1);
+    }
+
+    #[test]
+    fn default_thread_count_respects_available_cpus() {
+        let detected = detect_default_num_threads();
+        assert!(detected >= 1);
+        assert!(detected <= num_cpus::get().max(1));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
