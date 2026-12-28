@@ -7,7 +7,7 @@
 
 use crate::models::with_tracing::{linear_no_bias, Linear, RmsNorm};
 /// Mistral LLM, https://github.com/mistralai/mistral-src
-use candle::{DType, Device, Module, Result, Tensor, D};
+use candle::{DType, Device, Module, Result, Tensor};
 use candle_nn::{Activation, VarBuilder};
 use std::sync::Arc;
 
@@ -358,6 +358,21 @@ impl DecoderLayer {
     }
 }
 
+pub(super) fn prepare_decoder_attention_mask(
+    seq_len: usize,
+    offset: usize,
+    sliding_window: Option<usize>,
+    device: &Device,
+    dtype: DType,
+) -> Result<Option<Tensor>> {
+    // A single query still needs a mask once cached keys fall outside the window.
+    if seq_len == 1 && !sliding_window.is_some_and(|w| offset > w) {
+        return Ok(None);
+    }
+    crate::utils::build_additive_causal_mask(seq_len, offset, sliding_window, device, dtype)
+        .map(Some)
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     embed_tokens: candle_nn::Embedding,
@@ -365,6 +380,7 @@ pub struct Model {
     norm: RmsNorm,
     lm_head: Linear,
     sliding_window: Option<usize>,
+    use_flash_attn: bool,
     device: Device,
     dtype: DType,
 }
@@ -389,37 +405,10 @@ impl Model {
             norm,
             lm_head,
             sliding_window: cfg.sliding_window,
+            use_flash_attn: cfg.use_flash_attn,
             device: vb.device().clone(),
             dtype: vb.dtype(),
         })
-    }
-
-    fn prepare_decoder_attention_mask(
-        &self,
-        tgt_len: usize,
-        seqlen_offset: usize,
-    ) -> Result<Tensor> {
-        let sliding_window = self.sliding_window.unwrap_or(tgt_len + 1);
-        let mask: Vec<_> = (0..tgt_len)
-            .flat_map(|i| {
-                (0..tgt_len).map(move |j| {
-                    if i < j || j + sliding_window < i {
-                        f32::NEG_INFINITY
-                    } else {
-                        0.
-                    }
-                })
-            })
-            .collect();
-        let mask = Tensor::from_slice(&mask, (tgt_len, tgt_len), &self.device)?;
-        let mask = if seqlen_offset > 0 {
-            let mask0 = Tensor::zeros((tgt_len, seqlen_offset), DType::F32, &self.device)?;
-            Tensor::cat(&[&mask0, &mask], D::Minus1)?
-        } else {
-            mask
-        };
-        mask.expand((1, 1, tgt_len, tgt_len + seqlen_offset))?
-            .to_dtype(self.dtype)
     }
 
     pub fn embed_tokens(&self) -> &candle_nn::Embedding {
@@ -428,11 +417,16 @@ impl Model {
 
     pub fn forward(&mut self, input_ids: &Tensor, seqlen_offset: usize) -> Result<Tensor> {
         let (_b_size, seq_len) = input_ids.dims2()?;
-        let attention_mask = if seq_len <= 1 {
+        let attention_mask = if self.use_flash_attn {
             None
         } else {
-            let mask = self.prepare_decoder_attention_mask(seq_len, seqlen_offset)?;
-            Some(mask)
+            prepare_decoder_attention_mask(
+                seq_len,
+                seqlen_offset,
+                self.sliding_window,
+                &self.device,
+                self.dtype,
+            )?
         };
         let mut xs = self.embed_tokens.forward(input_ids)?;
         for layer in self.layers.iter_mut() {
