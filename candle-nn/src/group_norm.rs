@@ -1,6 +1,7 @@
 //! Group Normalization.
 //!
 //! This layer applies Group Normalization over a mini-batch of inputs.
+//! Inputs have shape (batch, channels, ...), including inputs without spatial dimensions.
 use candle::{DType, Result, Tensor};
 
 // This group norm version handles both weight and bias so removes the mean.
@@ -39,8 +40,8 @@ impl GroupNorm {
 impl crate::Module for GroupNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x_shape = x.dims();
-        if x_shape.len() <= 2 {
-            candle::bail!("input rank for GroupNorm should be at least 3");
+        if x_shape.len() < 2 {
+            candle::bail!("input rank for GroupNorm should be at least 2");
         }
         let (b_sz, n_channels) = (x_shape[0], x_shape[1]);
         let hidden_size = x_shape[2..].iter().product::<usize>() * n_channels / self.num_groups;
