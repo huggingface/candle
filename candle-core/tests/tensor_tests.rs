@@ -731,6 +731,16 @@ fn max(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn arg_extrema_narrowed_transpose(device: &Device) -> Result<()> {
+    // Exclude both end columns, then reduce across the original rows.
+    let t = Tensor::new(&[[0u32, 9, 2, 99], [0, 5, 6, 99], [0, 1, 8, 99]], device)?;
+    let view = t.narrow(1, 1, 2)?.t()?;
+    assert_eq!(view.stride(), &[1, 4]);
+    assert_eq!(view.argmin(1)?.to_vec1::<u32>()?, &[2, 0]);
+    assert_eq!(view.argmax(1)?.to_vec1::<u32>()?, &[0, 2]);
+    Ok(())
+}
+
 fn argmin(device: &Device) -> Result<()> {
     let data = &[[[3u32, 1, 4], [1, 5, 9]], [[2, 1, 7], [8, 2, 8]]];
     let tensor = Tensor::new(data, device)?;
@@ -1886,6 +1896,12 @@ test_device!(cat, cat_cpu, cat_gpu, cat_metal);
 test_device!(sum, sum_cpu, sum_gpu, sum_metal);
 test_device!(min, min_cpu, min_gpu, min_metal);
 test_device!(max, max_cpu, max_gpu, max_metal);
+test_device!(
+    arg_extrema_narrowed_transpose,
+    arg_extrema_narrowed_transpose_cpu,
+    arg_extrema_narrowed_transpose_gpu,
+    arg_extrema_narrowed_transpose_metal
+);
 test_device!(argmax, argmax_cpu, argmax_gpu, argmax_metal);
 test_device!(argmin, argmin_cpu, argmin_gpu, argmin_metal);
 test_device!(transpose, transpose_cpu, transpose_gpu, transpose_metal);
