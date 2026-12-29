@@ -1728,6 +1728,69 @@ fn qmatmul_cpu_rejects_undersized_dst() {
     let _ = k_quants::matmul((m, k, n), &lhs, &rhs_t, &mut dst);
 }
 
+#[test]
+fn q8_0_vec_dot_4_matches_vec_dot_and_matmul() -> Result<()> {
+    for &k in &[32usize, 256, 4096] {
+        let nb = k / k_quants::QK8_0;
+        let make_row = |offset: f32| -> Vec<k_quants::BlockQ8_0> {
+            let src: Vec<f32> = (0..k)
+                .map(|i| ((i as f32 + offset) * 0.017).sin() * 2.5 - 0.1)
+                .collect();
+            let mut out = vec![k_quants::BlockQ8_0::zeros(); nb];
+            k_quants::BlockQ8_0::from_float(&src, &mut out);
+            out
+        };
+        let xs0 = make_row(1.0);
+        let xs1 = make_row(17.0);
+        let xs2 = make_row(53.0);
+        let xs3 = make_row(109.0);
+        let ys = make_row(211.0);
+
+        let (d0, d1, d2, d3) = k_quants::BlockQ8_0::vec_dot_4(k, &xs0, &xs1, &xs2, &xs3, &ys);
+        assert_eq!(
+            d0.to_bits(),
+            k_quants::BlockQ8_0::vec_dot(k, &xs0, &ys).to_bits()
+        );
+        assert_eq!(
+            d1.to_bits(),
+            k_quants::BlockQ8_0::vec_dot(k, &xs1, &ys).to_bits()
+        );
+        assert_eq!(
+            d2.to_bits(),
+            k_quants::BlockQ8_0::vec_dot(k, &xs2, &ys).to_bits()
+        );
+        assert_eq!(
+            d3.to_bits(),
+            k_quants::BlockQ8_0::vec_dot(k, &xs3, &ys).to_bits()
+        );
+    }
+
+    // Exercise k_quants::matmul with Q8_0 (n=20 -> five vec_dot_4 quads).
+    let (m, k, n) = (5usize, 512usize, 20usize);
+    let nb = k / k_quants::QK8_0;
+    let lhs: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.013).cos()).collect();
+    let rhs: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.029).sin()).collect();
+    let mut rhs_q = vec![k_quants::BlockQ8_0::zeros(); n * nb];
+    k_quants::BlockQ8_0::from_float(&rhs, &mut rhs_q);
+    let mut dst = vec![0.0f32; m * n];
+    k_quants::matmul((m, k, n), &lhs, &rhs_q, &mut dst)?;
+
+    let mut lhs_q = vec![k_quants::BlockQ8_0::zeros(); nb];
+    for row in 0..m {
+        k_quants::BlockQ8_0::from_float(&lhs[row * k..(row + 1) * k], &mut lhs_q);
+        for col in 0..n {
+            let expected =
+                k_quants::BlockQ8_0::vec_dot(k, &rhs_q[col * nb..(col + 1) * nb], &lhs_q);
+            assert_eq!(
+                dst[row * n + col].to_bits(),
+                expected.to_bits(),
+                "Q8_0 matmul mismatch at ({row}, {col})"
+            );
+        }
+    }
+    Ok(())
+}
+
 // Timing harness for the CPU quantized matmul prefill path, not a correctness test. Run with:
 // cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cpu
 #[test]
