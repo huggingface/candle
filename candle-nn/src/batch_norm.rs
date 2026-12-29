@@ -230,14 +230,18 @@ impl BatchNorm {
         };
         // The mean is taken over dim 1 as this is the batch dim after the transpose(0, 1) above.
         let norm_x = x.sqr()?.mean_keepdim(1)?;
-        let updated_running_var = {
-            let batch_size = x.dim(1)? as f64;
+        // A singleton batch has no unbiased variance estimate. Keep the previous
+        // running variance rather than divide by zero, while still normalizing
+        // with the batch statistics as usual.
+        let batch_size = x.dim(1)?;
+        if batch_size > 1 {
+            let batch_size = batch_size as f64;
             let running_var_weight = 1.0 - self.momentum;
             let norm_x_weight = self.momentum * batch_size / (batch_size - 1.0);
-            ((self.running_var.as_tensor() * running_var_weight)?
-                + (&norm_x.flatten_all()? * norm_x_weight)?)?
-        };
-        self.running_var.set(&updated_running_var)?;
+            let updated_running_var = ((self.running_var.as_tensor() * running_var_weight)?
+                + (&norm_x.flatten_all()? * norm_x_weight)?)?;
+            self.running_var.set(&updated_running_var)?;
+        }
         let x = x
             .broadcast_div(&(norm_x + self.eps)?.sqrt()?)?
             .to_dtype(x_dtype)?;
