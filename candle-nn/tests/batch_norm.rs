@@ -126,3 +126,68 @@ fn train_batch_norm() -> Result<()> {
     );
     Ok(())
 }
+
+// A final mini-batch or a 1x1 feature map can have just one value per channel.
+// Candle accepts such batches; the undefined unbiased variance must not poison
+// the running statistics used by later evaluation.
+#[test]
+fn singleton_batch_preserves_running_variance() -> Result<()> {
+    let device = &Device::Cpu;
+    for shape in [vec![1, 2], vec![1, 2, 1, 1]] {
+        let mean = Tensor::zeros(2, DType::F32, device)?;
+        let var = Tensor::ones(2, DType::F32, device)?;
+        let bn = BatchNorm::new_no_bias(2, mean, var, 1e-5)?;
+        let input = Tensor::new(&[4f32, -2.], device)?.reshape(shape.as_slice())?;
+        let output = bn.forward_train(&input)?;
+        assert_eq!(output.dims(), shape.as_slice());
+        assert_eq!(output.flatten_all()?.to_vec1::<f32>()?, vec![0., 0.]);
+        assert_eq!(
+            test_utils::to_vec1_round(bn.running_mean(), 4)?,
+            vec![0.4, -0.2]
+        );
+        assert_eq!(bn.running_var().to_vec1::<f32>()?, vec![1., 1.]);
+        let eval = candle_nn::ModuleT::forward_t(&bn, &input, false)?;
+        assert_eq!(
+            test_utils::to_vec1_round(&eval.flatten_all()?, 4)?,
+            vec![3.6, -1.8]
+        );
+        // A later non-singleton batch still updates unbiased running variance.
+        let next = Tensor::new(&[[1f32, 3.], [3., 7.]], device)?;
+        bn.forward_train(&next)?;
+        assert_eq!(
+            test_utils::to_vec1_round(bn.running_var(), 4)?,
+            vec![1.1, 1.7]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn singleton_batch_preserves_running_variance_without_centering() -> Result<()> {
+    let device = &Device::Cpu;
+    for momentum in [0.0, 0.1] {
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, device);
+        let config = BatchNormConfig {
+            remove_mean: false,
+            affine: false,
+            momentum,
+            ..Default::default()
+        };
+        let bn = batch_norm(1, config, vb)?;
+        let input = Tensor::new(&[[2f32]], device)?;
+        let output = bn.forward_train(&input)?;
+        assert_eq!(
+            test_utils::to_vec1_round(&output.flatten_all()?, 4)?,
+            vec![1.]
+        );
+        assert_eq!(bn.running_mean().to_vec1::<f32>()?, vec![0.]);
+        assert_eq!(bn.running_var().to_vec1::<f32>()?, vec![1.]);
+        let eval = candle_nn::ModuleT::forward_t(&bn, &input, false)?;
+        assert_eq!(
+            test_utils::to_vec1_round(&eval.flatten_all()?, 4)?,
+            vec![2.]
+        );
+    }
+    Ok(())
+}
