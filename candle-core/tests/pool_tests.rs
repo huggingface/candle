@@ -115,3 +115,15 @@ test_device!(
     upsample_nearest2d_gpu,
     upsample_nearest2d_metal
 );
+
+#[test]
+fn pool2d_zero_kernel_or_stride() -> Result<()> {
+    let t = Tensor::zeros((1, 1, 4, 4), candle_core::DType::F32, &Device::Cpu)?;
+    assert!(t.avg_pool2d(0).is_err());
+    assert!(t.max_pool2d(0).is_err());
+    assert!(t.avg_pool2d((2, 0)).is_err());
+    assert!(t.avg_pool2d_with_stride(2, 0).is_err());
+    assert!(t.max_pool2d_with_stride(2, 0).is_err());
+    assert!(t.avg_pool2d_with_stride((2, 2), (1, 0)).is_err());
+    Ok(())
+}

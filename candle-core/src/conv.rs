@@ -168,6 +168,9 @@ impl Tensor {
     ) -> Result<Self> {
         let (c_out, c_in_k, k_size) = kernel.dims3()?;
         let (b_size, c_in, l_in) = self.dims3()?;
+        if stride == 0 {
+            crate::bail!("conv1d stride must be non-zero")
+        }
         if c_in != c_in_k * groups {
             Err(Error::Conv1dInvalidArgs {
                 inp_shape: self.shape().clone(),
@@ -308,6 +311,9 @@ impl Tensor {
     ) -> Result<Self> {
         let (b_size, c_in, i_h, i_w) = self.dims4()?;
         let (c_out, c_in_k, k_h, k_w) = kernel.dims4()?;
+        if stride == 0 {
+            crate::bail!("conv2d stride must be non-zero")
+        }
         if c_in != c_in_k * groups {
             crate::bail!(
                 "in_channel mismatch between input ({c_in}, groups {groups}) and kernel ({c_in_k})"
