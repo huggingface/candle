@@ -126,3 +126,44 @@ fn train_batch_norm() -> Result<()> {
     );
     Ok(())
 }
+
+// Training with F16/BF16 weights and inputs used to fail with a dtype mismatch because the
+// batch statistics are computed in F32 while the running statistics keep the model dtype.
+#[test]
+fn train_batch_norm_half_precision() -> Result<()> {
+    let device = &Device::Cpu;
+    let input = Tensor::arange(0f32, 24., device)?.reshape((4, 3, 2))?;
+
+    let vm = VarMap::new();
+    let vb = VarBuilder::from_varmap(&vm, DType::F32, device);
+    let bn = batch_norm(3, BatchNormConfig::default(), vb)?;
+    let expected_output = bn.forward_train(&input)?;
+    let expected_mean = bn.running_mean().clone();
+    let expected_var = bn.running_var().clone();
+    let max_rel_diff = |a: &Tensor, b: &Tensor| -> Result<f32> {
+        let a = a.to_dtype(DType::F32)?;
+        let diff = (&a - b)?.abs()?.broadcast_div(&b.abs()?)?;
+        Ok(diff.max_all()?.to_scalar::<f32>()?)
+    };
+
+    for dtype in [DType::F16, DType::BF16] {
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, dtype, device);
+        let bn = batch_norm(3, BatchNormConfig::default(), vb)?;
+        let output = bn.forward_train(&input.to_dtype(dtype)?)?;
+        assert_eq!(output.dtype(), dtype);
+        assert_eq!(output.dims(), &[4, 3, 2]);
+        assert_eq!(bn.running_mean().dtype(), dtype);
+        assert_eq!(bn.running_var().dtype(), dtype);
+        let diff = (output.to_dtype(DType::F32)? - &expected_output)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 2e-2, "{dtype:?} output diff {diff}");
+        let diff = max_rel_diff(bn.running_mean(), &expected_mean)?;
+        assert!(diff < 1e-2, "{dtype:?} running mean diff {diff}");
+        let diff = max_rel_diff(bn.running_var(), &expected_var)?;
+        assert!(diff < 1e-2, "{dtype:?} running var diff {diff}");
+    }
+    Ok(())
+}
