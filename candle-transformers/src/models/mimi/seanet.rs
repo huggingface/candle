@@ -120,6 +120,7 @@ impl Module for SeaNetResnetBlock {
 
 impl StreamingModule for SeaNetResnetBlock {
     fn reset_state(&mut self) {
+        self.skip_op.reset_state();
         for block in self.block.iter_mut() {
             block.reset_state()
         }
