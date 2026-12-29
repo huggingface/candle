@@ -1577,6 +1577,8 @@ fn qmatmul_repack_matches_reference_across_m() -> Result<()> {
     let dev = Device::Cpu;
     let (k, n) = (512, 256);
     for dtype in [
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
         GgmlDType::Q4K,
         GgmlDType::Q5K,
         GgmlDType::Q6K,
