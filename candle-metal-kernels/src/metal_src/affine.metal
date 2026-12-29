@@ -32,12 +32,23 @@ constexpr uint work_per_thread() {
     return div_ceil<8, sizeof(T)>();
 }
 
+// Floating-point tensors use f32 scalars and arithmetic; integer tensors
+// keep both their inputs and scalars in the storage type.
+template <typename T, typename S>
+METAL_FUNC T affine(T x, S mul, S add) {
+    if constexpr (is_integral_v<T>) {
+        return x * mul + add;
+    } else {
+        return static_cast<T>(fma(float(x), mul, add));
+    }
+}
+
 // Kernels
-template <typename T, int W = work_per_thread<T>()>
+template <typename T, typename S, int W = work_per_thread<T>()>
 [[kernel]] void affine_kernel(
     constant size_t &dim,
-    constant float &mul,
-    constant float &add,
+    constant S &mul,
+    constant S &add,
     device const T *input,
     device T *output,
     uint tid [[thread_position_in_grid]]
@@ -45,26 +56,25 @@ template <typename T, int W = work_per_thread<T>()>
     const uint step = div_ceil<W>(dim);
     #pragma clang loop unroll(full)
     for (uint i = tid; i < dim; i += step) {
-        output[i] = static_cast<T>(fma(float(input[i]), mul, add));
+        output[i] = affine(input[i], mul, add);
     }
 }
 
-template <typename T>
+template <typename T, typename S>
 [[kernel]] void affine_kernel_strided(
     constant size_t &dim,
     constant size_t &num_dims,
     constant size_t *dims,
     constant size_t *strides,
-    constant float &mul,
-    constant float &add,
+    constant S &mul,
+    constant S &add,
     constant const T *input,
     device T *output,
     uint tid [[ thread_position_in_grid ]]
 ) {
     if (tid >= dim) return;
     uint idx = get_strided_index(tid, num_dims, dims, strides);
-    float result = fma(float(input[idx]), mul, add);
-    output[tid] = static_cast<T>(result);
+    output[tid] = affine(input[idx], mul, add);
 }
 
 template <typename T, int W = work_per_thread<T>()>
@@ -135,9 +145,9 @@ template <typename T>
 #define init_kernel(name, func, ...) \
   template [[host_name(name)]] [[kernel]] decltype(func<__VA_ARGS__>) func<__VA_ARGS__>;
 
-#define init_affine(tname, t)                                           \
-    init_kernel("affine_" #tname, affine_kernel, t)                     \
-    init_kernel("affine_" #tname "_strided", affine_kernel_strided, t)
+#define init_affine(tname, t, s)                                           \
+    init_kernel("affine_" #tname, affine_kernel, t, s)                     \
+    init_kernel("affine_" #tname "_strided", affine_kernel_strided, t, s)
 
 #define init_powf(tname, t)                                         \
     init_kernel("powf_" #tname, powf_kernel, t)                     \
@@ -148,11 +158,11 @@ template <typename T>
     init_kernel("elu_" #tname "_strided", elu_kernel_strided, t)
 
 
-init_affine(u8, uint8_t);
-init_affine(u32, uint32_t);
-init_affine(i64, int64_t);
-init_affine(f32, float);
-init_affine(f16, half);
+init_affine(u8, uint8_t, uint8_t);
+init_affine(u32, uint32_t, uint32_t);
+init_affine(i64, int64_t, int64_t);
+init_affine(f32, float, float);
+init_affine(f16, half, float);
 
 init_powf(f32, float);
 init_powf(f16, half);
@@ -161,7 +171,7 @@ init_elu(f32, float);
 init_elu(f16, half);
 
 #if defined(__HAVE_BFLOAT__)
-init_affine(bf16, bfloat);
+init_affine(bf16, bfloat, float);
 init_powf(bf16, bfloat);
 init_elu(bf16, bfloat);
 #endif

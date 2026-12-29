@@ -120,6 +120,15 @@ impl BackendStorage for MetalStorage {
     }
 
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Self> {
+        let kernel_dtype = match self.dtype {
+            DType::U8 => candle_metal_kernels::DType::U8,
+            DType::U32 => candle_metal_kernels::DType::U32,
+            DType::I64 => candle_metal_kernels::DType::I64,
+            DType::F16 => candle_metal_kernels::DType::F16,
+            DType::BF16 => candle_metal_kernels::DType::BF16,
+            DType::F32 => candle_metal_kernels::DType::F32,
+            dtype => crate::bail!("Metal affine {dtype:?} not implemented"),
+        };
         let device = self.device().clone();
 
         let shape = layout.shape();
@@ -134,49 +143,30 @@ impl BackendStorage for MetalStorage {
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, dtype);
         if layout.is_contiguous() {
-            let name = match self.dtype {
-                DType::F32 => "affine_f32",
-                DType::F16 => "affine_f16",
-                DType::BF16 => "affine_bf16",
-                DType::U8 => "affine_u8",
-                DType::U32 => "affine_u32",
-                DType::I64 => "affine_i64",
-                dtype => crate::bail!("Metal contiguous affine {dtype:?} not implemented"),
-            };
             candle_metal_kernels::call_affine(
                 &device.device,
                 &encoder,
                 &device.kernels,
-                name,
-                self.dtype.size_in_bytes(),
+                kernel_dtype,
                 el,
                 src,
                 &buffer,
-                mul as f32,
-                add as f32,
+                mul,
+                add,
             )
             .map_err(MetalError::from)?;
         } else {
-            let name = match self.dtype {
-                DType::F32 => "affine_f32_strided",
-                DType::F16 => "affine_f16_strided",
-                DType::BF16 => "affine_bf16_strided",
-                DType::U8 => "affine_u8_strided",
-                DType::U32 => "affine_u32_strided",
-                DType::I64 => "affine_i64_strided",
-                dtype => crate::bail!("Metal strided affine {dtype:?} not implemented"),
-            };
             candle_metal_kernels::call_affine_strided(
                 &device.device,
                 &encoder,
                 &device.kernels,
-                name,
+                kernel_dtype,
                 layout.dims(),
                 src,
                 layout.stride(),
                 &buffer,
-                mul as f32,
-                add as f32,
+                mul,
+                add,
             )
             .map_err(MetalError::from)?;
         }
