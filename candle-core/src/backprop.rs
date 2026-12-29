@@ -361,7 +361,35 @@ impl Tensor {
                         stride,
                     } => {
                         if kernel_size != stride {
-                            crate::bail!("backward not supported for maxpool2d if ksize {kernel_size:?} != stride {stride:?}")
+                            let (n, c, h, w) = arg.dims4()?;
+                            // Keep the two window axes until each output's gradient
+                            // has been shared among the maxima in that window.
+                            let windows = |x: &Tensor| {
+                                x.unfold(2, kernel_size.0, stride.0)?.unfold(
+                                    3,
+                                    kernel_size.1,
+                                    stride.1,
+                                )
+                            };
+                            let maxima = node.unsqueeze(4)?.unsqueeze(5)?;
+                            let mask =
+                                windows(arg)?.broadcast_eq(&maxima)?.to_dtype(arg.dtype())?;
+                            let count = mask.sum_keepdim((4, 5))?.maximum(1.)?;
+                            let scale = grad.unsqueeze(4)?.unsqueeze(5)?.div(&count)?;
+                            let updates = mask.broadcast_mul(&scale)?.flatten_from(2)?;
+
+                            // Unfold spatial offsets in the same order. Repeated
+                            // offsets accumulate contributions from overlapping windows.
+                            let offsets = Tensor::arange(0i64, (h * w) as i64, arg.device())?
+                                .reshape((1, 1, h, w))?;
+                            let ids = windows(&offsets)?.flatten_all()?;
+                            let sum_grad = grads.or_insert(arg)?;
+                            *sum_grad = sum_grad
+                                .contiguous()?
+                                .reshape((n, c, h * w))?
+                                .index_add(&ids, &updates, 2)?
+                                .reshape(arg.shape())?;
+                            continue;
                         }
                         let (_n, _c, h, w) = arg.dims4()?;
                         // For computing the max-pool gradient, we compute a mask where a 1 means

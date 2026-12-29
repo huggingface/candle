@@ -659,3 +659,47 @@ test_device!(
     index_select_strided_ids_grad_gpu,
     index_select_strided_ids_grad_metal
 );
+
+fn max_pool2d_stride_grad(device: &Device) -> Result<()> {
+    // Four overlapping ResNet windows share a maximum.
+    let mut data = vec![0f32; 25];
+    data[12] = 1.;
+    let x = Var::from_vec(data, (1, 1, 5, 5), device)?;
+    let y = x.max_pool2d_with_stride(3, 2)?;
+    let weights = Tensor::from_vec(vec![1f32, 2., 3., 4.], y.shape(), device)?;
+    let grads = (y * weights)?.sum_all()?.backward()?;
+    let mut expected = vec![0f32; 25];
+    expected[12] = 10.;
+    assert_eq!(
+        grads.get(&x).unwrap().flatten_all()?.to_vec1::<f32>()?,
+        expected
+    );
+
+    // Horizontal overlap, vertical gaps and zero upstream gradient in the last column. In the
+    // first channel only the left window has a tie.
+    let x = Var::from_vec(
+        vec![
+            3f32, 3., 1., 9., 9., 9., 9., 9., 1., 2., 3., 9., 1., 2., 3., 9., 9., 9., 9., 9., 3.,
+            2., 1., 9.,
+        ],
+        (1, 2, 3, 4),
+        device,
+    )?;
+    let y = x.max_pool2d_with_stride((1, 2), (2, 1))?;
+    let grads = y.narrow(3, 0, 2)?.sum_all()?.backward()?;
+    assert_eq!(
+        grads.get(&x).unwrap().flatten_all()?.to_vec1::<f32>()?,
+        [
+            0.5, 1.5, 0., 0., 0., 0., 0., 0., 0., 1., 1., 0., 0., 1., 1., 0., 0., 0., 0., 0., 1.,
+            1., 0., 0.
+        ]
+    );
+    Ok(())
+}
+
+test_device!(
+    max_pool2d_stride_grad,
+    max_pool2d_stride_grad_cpu,
+    max_pool2d_stride_grad_gpu,
+    max_pool2d_stride_grad_metal
+);
