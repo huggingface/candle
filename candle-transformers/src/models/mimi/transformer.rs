@@ -220,11 +220,13 @@ impl StreamingMultiheadAttention {
     }
 
     pub fn reset_kv_cache(&mut self) {
-        self.kv_cache.reset()
+        self.kv_cache.reset();
+        self.pos = 0;
     }
 
     pub fn set_kv_cache(&mut self, kv_cache: candle_nn::kv_cache::RotatingKvCache) {
-        self.kv_cache = kv_cache
+        self.pos = kv_cache.current_seq_len();
+        self.kv_cache = kv_cache;
     }
 }
 

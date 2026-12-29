@@ -217,6 +217,7 @@ impl Encodec {
         self.decoder.reset_state();
         self.decoder_transformer.reset_state();
         self.upsample.reset_state();
+        self.downsample.reset_state();
     }
 }
 
@@ -226,4 +227,79 @@ pub fn load(model_file: &str, num_codebooks: Option<usize>, dev: &Device) -> Res
     let cfg = Config::v0_1(num_codebooks);
     let encodec = Encodec::new(cfg, vb)?;
     Ok(encodec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle::IndexOp;
+
+    // A tiny model with random weights, one chunk of 960 samples is half a token.
+    fn tiny_model(max_seq_len: usize) -> Result<Encodec> {
+        let mut cfg = Config::v0_1(Some(2));
+        cfg.seanet.dimension = 16;
+        cfg.seanet.n_filters = 2;
+        cfg.seanet.disable_norm_outer_blocks = 6;
+        cfg.transformer.d_model = 16;
+        cfg.transformer.num_layers = 1;
+        cfg.transformer.dim_feedforward = 32;
+        cfg.transformer.max_seq_len = max_seq_len;
+        cfg.quantizer_bins = 8;
+        cfg.quantizer_dim = 4;
+        let vm = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu);
+        // The first call creates the variables, most of them are initialized with zeros.
+        Encodec::new(cfg.clone(), vb.clone())?;
+        for var in vm.all_vars() {
+            var.set(&var.randn_like(0., 1.)?)?
+        }
+        Encodec::new(cfg, vb)
+    }
+
+    #[test]
+    fn reset_state_matches_fresh_model() -> Result<()> {
+        let mut fresh = tiny_model(8)?;
+        let mut reused = fresh.clone();
+        let xs = Tensor::randn(0f32, 1., (1, 1, 4 * 960), &Device::Cpu)?;
+
+        let codes = reused.encode_step(&xs.i((.., .., ..960))?.into())?;
+        assert!(codes.as_option().is_none());
+        reused.decode_step(&Tensor::zeros((1, 2, 1), DType::U32, &Device::Cpu)?.into())?;
+        reused.reset_state();
+
+        let mut emitted_codes = 0;
+        let mut emitted_pcm = 0;
+        for idx in 0..4 {
+            let xs = StreamTensor::from(xs.narrow(2, idx * 960, 960)?);
+            let codes = fresh.encode_step(&xs)?;
+            let reused_codes = reused.encode_step(&xs)?;
+            assert_eq!(reused_codes.shape(), codes.shape(), "chunk {idx}");
+            let pcm = fresh.decode_step(&codes)?;
+            let reused_pcm = reused.decode_step(&reused_codes)?;
+            if let (Some(codes), Some(reused_codes)) = (codes.as_option(), reused_codes.as_option())
+            {
+                emitted_codes += 1;
+                assert_eq!(reused_codes.to_vec3::<u32>()?, codes.to_vec3::<u32>()?);
+            }
+            assert_eq!(reused_pcm.shape(), pcm.shape(), "chunk {idx}");
+            if let (Some(pcm), Some(reused_pcm)) = (pcm.as_option(), reused_pcm.as_option()) {
+                emitted_pcm += 1;
+                assert_eq!(reused_pcm.to_vec3::<f32>()?, pcm.to_vec3::<f32>()?);
+            }
+        }
+        assert!(emitted_codes > 0 && emitted_pcm > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_state_resets_position() -> Result<()> {
+        // Each call uses all the positions supported by the transformers.
+        let mut model = tiny_model(2)?;
+        let xs = Tensor::zeros((1, 1, 2 * 960), DType::F32, &Device::Cpu)?;
+        for _ in 0..2 {
+            let codes = model.encode(&xs)?;
+            model.decode(&codes)?;
+        }
+        Ok(())
+    }
 }
