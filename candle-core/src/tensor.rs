@@ -3003,7 +3003,12 @@ impl Tensor {
             id: TensorId::new(),
             storage: self.storage.clone(),
             layout: Layout::new(sizes.into(), strides, self.layout.start_offset()),
-            op: BackpropOp::new1(self, Op::Reshape),
+            op: BackpropOp::new1(self, |arg| Op::Unfold {
+                arg,
+                dim,
+                size,
+                step,
+            }),
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
