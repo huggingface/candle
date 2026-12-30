@@ -85,6 +85,18 @@ fn dft<T: Float>(inp: &[T]) -> Vec<T> {
     out
 }
 
+// The range of FFT bins where a mel filter is not zero. Each filter is a narrow triangle, so most
+// of its weights are zero. The bounds are multiples of 4, so that the loop summing the bins in
+// groups of 4 adds the same numbers in the same order.
+fn filter_range<T: Float>(filter: &[T]) -> (usize, usize) {
+    let start = filter.iter().position(|w| !w.is_zero()).unwrap_or(0);
+    let end = filter
+        .iter()
+        .rposition(|w| !w.is_zero())
+        .map_or(0, |i| i + 1);
+    (start / 4 * 4, end.next_multiple_of(4))
+}
+
 #[allow(clippy::too_many_arguments)]
 // https://github.com/ggerganov/whisper.cpp/blob/4774d2feb01a772a15de81ffc34b34a1f294f020/whisper.cpp#L2414
 fn log_mel_spectrogram_w<T: Float>(
@@ -98,6 +110,7 @@ fn log_mel_spectrogram_w<T: Float>(
     n_len: usize,
     n_mel: usize,
     n_threads: usize,
+    ranges: &[(usize, usize)],
 ) -> Vec<T> {
     let n_fft = if speed_up {
         1 + fft_size / 4
@@ -147,9 +160,10 @@ fn log_mel_spectrogram_w<T: Float>(
         // mel spectrogram
         for j in 0..n_mel {
             let mut sum = zero;
-            let mut k = 0;
+            let (start, end) = ranges[j];
+            let mut k = start;
             // Unroll loop
-            while k < n_fft.saturating_sub(3) {
+            while k < end.min(n_fft.saturating_sub(3)) {
                 sum += fft_out[k] * filters[j * n_fft + k]
                     + fft_out[k + 1] * filters[j * n_fft + k + 1]
                     + fft_out[k + 2] * filters[j * n_fft + k + 2]
@@ -157,7 +171,7 @@ fn log_mel_spectrogram_w<T: Float>(
                 k += 4;
             }
             // Handle remainder
-            while k < n_fft {
+            while k < end.min(n_fft) {
                 sum += fft_out[k] * filters[j * n_fft + k];
                 k += 1;
             }
@@ -202,6 +216,15 @@ pub fn log_mel_spectrogram_<T: Float>(
         samples_padded
     };
 
+    let n_fft = if speed_up {
+        1 + fft_size / 4
+    } else {
+        1 + fft_size / 2
+    };
+    let ranges: Vec<_> = (0..n_mel)
+        .map(|j| filter_range(&filters[j * n_fft..(j + 1) * n_fft]))
+        .collect();
+
     // ensure that the number of threads is even and less than 12
     let n_threads = std::cmp::min(get_num_threads() - get_num_threads() % 2, 12);
     let n_threads = std::cmp::max(n_threads, 2);
@@ -209,6 +232,7 @@ pub fn log_mel_spectrogram_<T: Float>(
     let hann = Arc::new(hann);
     let samples = Arc::new(samples);
     let filters = Arc::new(filters);
+    let ranges = Arc::new(ranges);
 
     // use scope to allow for non static references to be passed to the threads
     // and directly collect the results into a single vector
@@ -219,11 +243,12 @@ pub fn log_mel_spectrogram_<T: Float>(
                 let hann = Arc::clone(&hann);
                 let samples = Arc::clone(&samples);
                 let filters = Arc::clone(&filters);
+                let ranges = Arc::clone(&ranges);
                 // spawn new thread and start work
                 s.spawn(move || {
                     log_mel_spectrogram_w(
                         thread_id, &hann, &samples, &filters, fft_size, fft_step, speed_up, n_len,
-                        n_mel, n_threads,
+                        n_mel, n_threads, &ranges,
                     )
                 })
             })
@@ -316,6 +341,16 @@ mod tests {
                 1.0
             ]
         );
+    }
+
+    #[test]
+    fn test_filter_range() {
+        let mut filter = [0f32; 201];
+        assert_eq!(filter_range(&filter), (0, 0));
+        filter[5..11].fill(0.5);
+        assert_eq!(filter_range(&filter), (4, 12));
+        filter[200] = 0.5;
+        assert_eq!(filter_range(&filter), (4, 204));
     }
 
     #[test]
