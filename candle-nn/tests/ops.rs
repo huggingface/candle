@@ -52,6 +52,22 @@ fn softmax(device: &Device) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn softmax_last_dim_cpu_row_batches() -> Result<()> {
+    // Compare a short decode step at the serial cutoff with the same rows in a larger batch.
+    let data = (0..17 * 64)
+        .map(|i| ((i * 37) % 103) as f32 / 8.)
+        .collect::<Vec<_>>();
+    let xs = Tensor::from_vec(data, (17, 64), &Device::Cpu)?;
+    let batch = candle_nn::ops::softmax_last_dim(&xs)?;
+    let rows = candle_nn::ops::softmax_last_dim(&xs.narrow(0, 1, 16)?)?;
+    assert_eq!(
+        rows.to_vec2::<f32>()?,
+        batch.narrow(0, 1, 16)?.to_vec2::<f32>()?
+    );
+    Ok(())
+}
+
 fn rms_norm(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
     let tensor = Tensor::new(data, device)?;
