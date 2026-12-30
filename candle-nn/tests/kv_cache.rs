@@ -121,3 +121,36 @@ fn rotating_kv_cache() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn scattered_cache_keeps_prefill_window_for_decode() -> Result<()> {
+    let device = &Device::Cpu;
+    for (len, expected) in [(3, [4., 2., 3.]), (4, [4., 5., 3.])] {
+        let mut builder =
+            candle_nn::kv_cache::ScatteredCacheBuilder::new(2, 3, candle::DType::F32, device)?;
+        let mut cache = builder.make_cache(1, 1)?;
+        let keys = Tensor::arange(1f32, len as f32 + 1., device)?
+            .reshape((1, 1, len, 1))?
+            .repeat((2, 1, 1, 1))?;
+        let values = (&keys + 10.)?;
+        let mask = builder.indices_and_mask(len, &[true, false])?;
+        let (k, v) = cache.append(&keys, &values, &mask)?;
+        assert_eq!(k.dims(), keys.dims());
+        assert_eq!(v.dims(), values.dims());
+        assert_eq!(cache.k().get(1)?.flatten_all()?.to_vec1::<f32>()?, [0.; 3]);
+
+        let next = Tensor::full(len as f32 + 1., (2, 1, 1, 1), device)?;
+        let mask = builder.indices_and_mask(1, &[true, true])?;
+        let (k, v) = cache.append(&next, &(&next + 10.)?, &mask)?;
+        assert_eq!(k.get(0)?.flatten_all()?.to_vec1::<f32>()?, expected);
+        assert_eq!(
+            v.get(0)?.flatten_all()?.to_vec1::<f32>()?,
+            expected.map(|x| x + 10.)
+        );
+        assert_eq!(
+            k.get(1)?.flatten_all()?.to_vec1::<f32>()?,
+            [len as f32 + 1., 0., 0.]
+        );
+    }
+    Ok(())
+}
