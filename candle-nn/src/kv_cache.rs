@@ -426,14 +426,25 @@ impl ScatteredKvCache {
         v: &Tensor,
         iam: &IndicesAndMask,
     ) -> Result<(Tensor, Tensor)> {
-        if self.context <= k.dim(2)? {
+        let seq_len = k.dim(2)?;
+        if seq_len >= self.context {
+            // Attention uses the whole prompt, but the next decode needs its last window.
+            let start = seq_len - self.context;
+            let indices = iam.indices.narrow(1, start, self.context)?;
+            let tail_k = k.narrow(2, start, self.context)?.contiguous()?;
+            let tail_v = v.narrow(2, start, self.context)?.contiguous()?;
+            self.scatter(&tail_k, &tail_v, &indices)?;
             return Ok((k.clone(), v.clone()));
         }
-        let indices = iam.indices.unsqueeze(2)?.unsqueeze(1)?;
+        self.scatter(k, v, &iam.indices)?;
+        Ok((self.k.clone(), self.v.clone()))
+    }
+
+    fn scatter(&self, k: &Tensor, v: &Tensor, indices: &Tensor) -> Result<()> {
+        let indices = indices.unsqueeze(2)?.unsqueeze(1)?;
         let indices = indices.broadcast_as(k.shape())?.contiguous()?;
         self.k.scatter_set(&indices, k, 2)?;
-        self.v.scatter_set(&indices, v, 2)?;
-        Ok((self.k.clone(), self.v.clone()))
+        self.v.scatter_set(&indices, v, 2)
     }
 
     pub fn k(&self) -> &Tensor {
@@ -594,8 +605,8 @@ impl ScatteredCacheBuilder {
         let mut cache_indices = Vec::with_capacity(self.batch_size());
         for (batch_i, &batch_mask) in batch_mask.iter().enumerate() {
             if !batch_mask {
-                let indices = vec![self.indices[batch_i] as u32; seq_len];
-                cache_indices.push(indices);
+                // scatter_set skips the sentinel so inactive rows keep their previous cache.
+                cache_indices.push(vec![u32::MAX; seq_len]);
             } else {
                 let mut indices = Vec::with_capacity(seq_len);
                 for _ in 0..seq_len {
