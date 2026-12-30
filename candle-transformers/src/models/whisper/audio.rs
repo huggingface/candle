@@ -13,15 +13,51 @@ pub trait Float:
 impl Float for f32 {}
 impl Float for f64 {}
 
+// The (cos, sin) of the angles that `dft` needs, one for every (frequency, sample) pair.
+fn dft_twiddles<T: Float>(n: usize) -> Vec<(T, T)> {
+    let two_pi = T::PI() + T::PI();
+    let n_t = T::from(n).unwrap();
+    (0..n)
+        .flat_map(|k| (0..n).map(move |j| (k, j)))
+        .map(|(k, j)| {
+            let angle = two_pi * T::from(k).unwrap() * T::from(j).unwrap() / n_t;
+            (angle.cos(), angle.sin())
+        })
+        .collect()
+}
+
+// The (cos, sin) tables used by `fft` for an input of length `n`, one per recursion level.
+// They only depend on the length, so all frames share them.
+fn fft_twiddles<T: Float>(mut n: usize) -> Vec<Vec<(T, T)>> {
+    let two_pi = T::PI() + T::PI();
+    let mut levels = Vec::new();
+    while n > 1 {
+        if n % 2 == 1 {
+            levels.push(dft_twiddles(n));
+            break;
+        }
+        let n_t = T::from(n).unwrap();
+        let level = (0..n / 2)
+            .map(|k| {
+                let theta = two_pi * T::from(k).unwrap() / n_t;
+                (theta.cos(), theta.sin())
+            })
+            .collect();
+        levels.push(level);
+        n /= 2;
+    }
+    levels
+}
+
 // https://github.com/ggerganov/whisper.cpp/blob/4774d2feb01a772a15de81ffc34b34a1f294f020/whisper.cpp#L2357
-fn fft<T: Float>(inp: &[T]) -> Vec<T> {
+fn fft<T: Float>(inp: &[T], twiddles: &[Vec<(T, T)>]) -> Vec<T> {
     let n = inp.len();
     let zero = T::zero();
     if n == 1 {
         return vec![inp[0], zero];
     }
     if n % 2 == 1 {
-        return dft(inp);
+        return dft(inp, &twiddles[0]);
     }
     let mut out = vec![zero; n * 2];
 
@@ -36,16 +72,12 @@ fn fft<T: Float>(inp: &[T]) -> Vec<T> {
         }
     }
 
-    let even_fft = fft(&even);
-    let odd_fft = fft(&odd);
+    let even_fft = fft(&even, &twiddles[1..]);
+    let odd_fft = fft(&odd, &twiddles[1..]);
 
-    let two_pi = T::PI() + T::PI();
-    let n_t = T::from(n).unwrap();
-    for k in 0..n / 2 {
-        let k_t = T::from(k).unwrap();
-        let theta = two_pi * k_t / n_t;
-        let re = theta.cos();
-        let im = -theta.sin();
+    for (k, &(cos, sin)) in twiddles[0].iter().enumerate() {
+        let re = cos;
+        let im = -sin;
 
         let re_odd = odd_fft[2 * k];
         let im_odd = odd_fft[2 * k + 1];
@@ -60,23 +92,18 @@ fn fft<T: Float>(inp: &[T]) -> Vec<T> {
 }
 
 // https://github.com/ggerganov/whisper.cpp/blob/4774d2feb01a772a15de81ffc34b34a1f294f020/whisper.cpp#L2337
-fn dft<T: Float>(inp: &[T]) -> Vec<T> {
+fn dft<T: Float>(inp: &[T], twiddles: &[(T, T)]) -> Vec<T> {
     let zero = T::zero();
     let n = inp.len();
-    let two_pi = T::PI() + T::PI();
 
     let mut out = Vec::with_capacity(2 * n);
-    let n_t = T::from(n).unwrap();
-    for k in 0..n {
-        let k_t = T::from(k).unwrap();
+    for row in twiddles.chunks_exact(n) {
         let mut re = zero;
         let mut im = zero;
 
-        for (j, &inp) in inp.iter().enumerate() {
-            let j_t = T::from(j).unwrap();
-            let angle = two_pi * k_t * j_t / n_t;
-            re += inp * angle.cos();
-            im -= inp * angle.sin();
+        for (&inp, &(cos, sin)) in inp.iter().zip(row) {
+            re += inp * cos;
+            im -= inp * sin;
         }
 
         out.push(re);
@@ -98,6 +125,7 @@ fn log_mel_spectrogram_w<T: Float>(
     n_len: usize,
     n_mel: usize,
     n_threads: usize,
+    twiddles: &[Vec<(T, T)>],
 ) -> Vec<T> {
     let n_fft = if speed_up {
         1 + fft_size / 4
@@ -126,7 +154,7 @@ fn log_mel_spectrogram_w<T: Float>(
         }
 
         // FFT
-        let mut fft_out: Vec<T> = fft(&fft_in);
+        let mut fft_out: Vec<T> = fft(&fft_in, twiddles);
 
         // Calculate modulus^2 of complex numbers
         for j in 0..fft_size {
@@ -209,6 +237,7 @@ pub fn log_mel_spectrogram_<T: Float>(
     let hann = Arc::new(hann);
     let samples = Arc::new(samples);
     let filters = Arc::new(filters);
+    let twiddles = Arc::new(fft_twiddles::<T>(fft_size));
 
     // use scope to allow for non static references to be passed to the threads
     // and directly collect the results into a single vector
@@ -219,11 +248,12 @@ pub fn log_mel_spectrogram_<T: Float>(
                 let hann = Arc::clone(&hann);
                 let samples = Arc::clone(&samples);
                 let filters = Arc::clone(&filters);
+                let twiddles = Arc::clone(&twiddles);
                 // spawn new thread and start work
                 s.spawn(move || {
                     log_mel_spectrogram_w(
                         thread_id, &hann, &samples, &filters, fft_size, fft_step, speed_up, n_len,
-                        n_mel, n_threads,
+                        n_mel, n_threads, &twiddles,
                     )
                 })
             })
@@ -283,7 +313,7 @@ mod tests {
     #[test]
     fn test_fft() {
         let input = vec![0.0, 1.0, 0.0, 0.0];
-        let output = fft(&input);
+        let output = fft(&input, &fft_twiddles(input.len()));
         assert_eq!(
             output,
             vec![
@@ -302,7 +332,7 @@ mod tests {
     #[test]
     fn test_dft() {
         let input = vec![0.0, 1.0, 0.0, 0.0];
-        let output = dft(&input);
+        let output = dft(&input, &dft_twiddles(input.len()));
         assert_eq!(
             output,
             vec![
