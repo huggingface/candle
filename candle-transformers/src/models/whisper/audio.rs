@@ -125,6 +125,16 @@ fn log_mel_spectrogram_w<T: Float>(
             fft_in[n_samples - offset..].fill(zero);
         }
 
+        // The samples are padded with at least one chunk of silence. The spectrum of a silent
+        // frame is zero, so every mel band gets the floor value without computing it.
+        if fft_in.iter().all(|x| x.is_zero()) {
+            let floor = T::from(1e-10).unwrap().log10();
+            for j in 0..n_mel {
+                mel[j * n_len + i] = floor;
+            }
+            continue;
+        }
+
         // FFT
         let mut fft_out: Vec<T> = fft(&fft_in);
 
