@@ -1145,6 +1145,12 @@ fn index_select(device: &Device) -> Result<()> {
         assert_eq!(hs.to_vec2::<f32>()?, &[[2.0, 1.0, 2.0], [4.0, 3.0, 4.0]]);
     }
 
+    if !device.is_metal() {
+        let empty = Tensor::from_vec(Vec::<u32>::new(), 0, device)?;
+        assert_eq!(t.index_select(&empty, 0)?.dims(), &[0, 3]);
+        assert_eq!(t.index_select(&empty, 1)?.dims(), &[4, 0]);
+    }
+
     Ok(())
 }
 
