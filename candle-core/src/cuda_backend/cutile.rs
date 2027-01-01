@@ -38,8 +38,8 @@ impl CutileContext {
         let candle_context = candle_stream.context();
         candle_context.bind_to_thread().w()?;
         check_device_support(candle_context.ordinal())?;
-        let cutile_device = unsafe {
-            ::cutile::cuda_core::Device::borrow_with_owner(
+        let cutile_context = unsafe {
+            ::cutile::cuda_core::Context::borrow_with_owner(
                 candle_context.cu_ctx() as *mut c_void,
                 candle_context.cu_device() as c_int,
                 candle_context.ordinal(),
@@ -49,7 +49,7 @@ impl CutileContext {
         let cutile_stream = unsafe {
             ::cutile::cuda_core::Stream::borrow_with_owner(
                 candle_stream.cu_stream() as *mut c_void,
-                &cutile_device,
+                &cutile_context,
                 candle_stream.clone(),
             )
         };
