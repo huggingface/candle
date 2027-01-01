@@ -62,15 +62,13 @@ pub fn mse(inp: &Tensor, target: &Tensor) -> Result<Tensor> {
 ///
 /// The resulting tensor is a scalar containing the average value over the batch.
 pub fn binary_cross_entropy_with_logit(inp: &Tensor, target: &Tensor) -> Result<Tensor> {
-    let inp = crate::ops::sigmoid(inp)?;
-
-    let left_side = target * inp.log()?;
-    let right_side = (target.affine(-1., 1.))? * inp.affine(-1., 1.)?.log()?;
-
-    let loss = left_side? + right_side?;
-    let loss = loss?.neg()?.mean_all()?;
-
-    Ok(loss)
+    // Use the numerically stable identity:
+    //   max(x, 0) - x * y + log(1 + exp(-|x|))
+    // to avoid log(0) / 0 * (-inf) = NaN when sigmoid(x) saturates to 0 or 1.
+    let max_val = inp.relu()?;
+    let log_part = (inp.abs()?.neg()?.exp()? + 1.0)?.log()?;
+    let loss = ((max_val - (inp * target)?)? + log_part)?;
+    loss.mean_all()
 }
 
 /// HuberLoss
