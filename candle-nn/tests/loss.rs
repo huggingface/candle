@@ -86,6 +86,47 @@ fn binary_cross_entropy_with_logit() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn binary_cross_entropy_with_logit_numerical_stability() -> Result<()> {
+    let cpu = Device::Cpu;
+    let inp = candle::Var::new(&[-100.0f32, -20.0, 0.0, 20.0, 100.0], &cpu)?;
+    let target = Tensor::new(&[0.0f32, 0.0, 1.0, 1.0, 1.0], &cpu)?;
+
+    let loss = candle_nn::loss::binary_cross_entropy_with_logit(inp.as_tensor(), &target)?;
+    let loss_val = loss.to_scalar::<f32>()?;
+    assert!(loss_val.is_finite(), "expected finite loss, got {loss_val}");
+    // Only the x=0, y=1 element contributes materially: ln(2) / 5 ≈ 0.1386.
+    assert!((loss_val - std::f32::consts::LN_2 / 5.0).abs() < 1e-6);
+
+    let grads = loss.backward()?;
+    let grad = grads
+        .get(inp.as_tensor())
+        .expect("missing grad for inp")
+        .to_vec1::<f32>()?;
+    let expected = [0.0f32, 0.0, -0.1, 0.0, 0.0];
+    for (g, e) in grad.iter().zip(expected.iter()) {
+        assert!(g.is_finite(), "expected finite grad, got {grad:?}");
+        assert!((g - e).abs() < 1e-6, "got {grad:?}, expected {expected:?}");
+    }
+
+    // Opposite targets on extreme logits must also be exact (loss ≈ |x|).
+    let inp_opp = candle::Var::new(&[-100.0f32, 100.0], &cpu)?;
+    let target_opp = Tensor::new(&[1.0f32, 0.0], &cpu)?;
+    let loss_opp =
+        candle_nn::loss::binary_cross_entropy_with_logit(inp_opp.as_tensor(), &target_opp)?;
+    let loss_opp_val = loss_opp.to_scalar::<f32>()?;
+    assert!((loss_opp_val - 100.0).abs() < 1e-5, "got {loss_opp_val}");
+
+    let grads_opp = loss_opp.backward()?;
+    let grad_opp = grads_opp
+        .get(inp_opp.as_tensor())
+        .expect("missing grad for inp_opp")
+        .to_vec1::<f32>()?;
+    assert!((grad_opp[0] - (-0.5)).abs() < 1e-6, "got {grad_opp:?}");
+    assert!((grad_opp[1] - 0.5).abs() < 1e-6, "got {grad_opp:?}");
+    Ok(())
+}
+
 /* Equivalent python code:
 import torch
 import torch.nn.functional as F
