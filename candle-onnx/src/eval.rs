@@ -387,6 +387,29 @@ fn simple_eval_(
                 let xs = xs.eq(&xs.zeros_like()?)?;
                 values.insert(node.output[0].clone(), xs);
             }
+            // The standard operator only: com.microsoft has an unrelated Attention.
+            "Attention" if node.domain.is_empty() || node.domain == "ai.onnx" => {
+                if node.input.len() < 3 {
+                    bail!("Attention: expected the Q, K and V inputs")
+                }
+                if node.input.iter().skip(4).any(|s| !s.is_empty()) {
+                    bail!("Attention: the key/value cache inputs are not supported")
+                }
+                if node.output.is_empty()
+                    || node.output[0].is_empty()
+                    || node.output.iter().skip(1).any(|s| !s.is_empty())
+                {
+                    bail!("Attention: only the Y output is supported")
+                }
+                let y = attention(
+                    node,
+                    get(&node.input[0])?,
+                    get(&node.input[1])?,
+                    get(&node.input[2])?,
+                    get_opt(3).transpose()?,
+                )?;
+                values.insert(node.output[0].clone(), y);
+            }
             "MatMul" => {
                 let input0 = get(&node.input[0])?;
                 let input1 = get(&node.input[1])?;
@@ -2627,5 +2650,173 @@ fn to_vec0_flexible<T: candle::WithDType>(t: &Tensor) -> Result<T> {
         t.flatten_all()?.i(0)?.to_vec0::<T>()
     } else {
         t.to_vec0::<T>()
+    }
+}
+
+// Scaled dot-product attention, https://onnx.ai/onnx/operators/onnx__Attention.html
+//
+// The caller checks that the node has no cache inputs or auxiliary outputs.
+fn attention(
+    node: &onnx::NodeProto,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+) -> Result<Tensor> {
+    for attr in &node.attribute {
+        match attr.name.as_str() {
+            "is_causal" | "kv_num_heads" | "q_num_heads" | "scale" | "softcap" => (),
+            // The mode only affects the optional fourth output.
+            "qk_matmul_output_mode" if (0..=3).contains(&attr.i) => (),
+            "qk_matmul_output_mode" => bail!("Attention: invalid qk_matmul_output_mode {}", attr.i),
+            "left_window_size" | "right_window_size" if attr.i == -1 => (),
+            "left_window_size" | "right_window_size" => {
+                bail!("Attention: sliding windows are not supported")
+            }
+            "softmax_precision" if attr.i == DataType::Float as i64 => (),
+            "softmax_precision" => bail!("Attention: softmax_precision has to be float32"),
+            name => bail!("Attention: unsupported attribute {name}"),
+        }
+    }
+    let rank = q.rank();
+    if !matches!(rank, 3 | 4) || k.rank() != rank || v.rank() != rank {
+        bail!(
+            "Attention: Q, K and V have to be all 3D or all 4D, got {:?}, {:?} and {:?}",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        )
+    }
+    if [q, k, v].iter().any(|x| x.dtype() != DType::F32) {
+        bail!("Attention: only f32 Q, K and V are supported")
+    }
+    if [q, k, v].iter().any(|x| x.elem_count() == 0) {
+        bail!("Attention: empty inputs are not supported")
+    }
+
+    // The inputs either come split in heads, (batch, heads, seq, head_dim), or packed as
+    // (batch, seq, heads * head_dim) with the number of heads given by an attribute.
+    let split_heads = |x: &Tensor, attr: &str| -> Result<Tensor> {
+        let heads = get_attr_opt::<i64>(node, attr)?.copied();
+        match *x.dims() {
+            [_, h, _, _] => match heads {
+                Some(n) if n != h as i64 => {
+                    bail!("Attention: {attr} is {n} but the input has {h} heads")
+                }
+                _ => Ok(x.clone()),
+            },
+            [b, seq, dim] => match heads {
+                Some(n) if n > 0 && n <= dim as i64 && dim % n as usize == 0 => {
+                    let n = n as usize;
+                    x.reshape((b, seq, n, dim / n))?.transpose(1, 2)
+                }
+                _ => bail!("Attention: 3D inputs need a {attr} dividing their last dim {dim}"),
+            },
+            _ => unreachable!("the rank is 3 or 4"),
+        }
+    };
+    let (q, k, v) = (
+        split_heads(q, "q_num_heads")?,
+        split_heads(k, "kv_num_heads")?,
+        split_heads(v, "kv_num_heads")?,
+    );
+    let (b, q_heads, q_len, head_dim) = q.dims4()?;
+    let (_, kv_heads, kv_len, _) = k.dims4()?;
+    let v_dim = v.dim(3)?;
+    if k.dims() != [b, kv_heads, kv_len, head_dim]
+        || v.dims() != [b, kv_heads, kv_len, v_dim]
+        || q_heads % kv_heads != 0
+    {
+        bail!(
+            "Attention: incompatible Q, K and V shapes {:?}, {:?} and {:?} after splitting heads",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        )
+    }
+
+    let scale = match get_attr_opt::<f32>(node, "scale")? {
+        Some(&scale) => scale as f64,
+        None => 1. / (head_dim as f64).sqrt(),
+    };
+    let softcap = get_attr_opt::<f32>(node, "softcap")?.copied().unwrap_or(0.) as f64;
+    if !scale.is_finite() || scale < 0. || !softcap.is_finite() || softcap < 0. {
+        bail!("Attention: scale and softcap have to be finite and non-negative")
+    }
+    let is_causal = match get_attr_opt::<i64>(node, "is_causal")? {
+        None | Some(0) => false,
+        Some(1) => true,
+        Some(value) => bail!("Attention: invalid is_causal {value}"),
+    };
+
+    // The masks are gathered in a single additive bias, kept at its broadcastable shape.
+    let scores_shape = (b, q_heads, q_len, kv_len);
+    let mut bias = match mask {
+        None => None,
+        // Since opset 24 a short mask is padded on the right. Broadcasting a width of
+        // one would silently allow keys that should be excluded.
+        Some(mask) if mask.dims().last() != Some(&kv_len) => {
+            bail!("Attention: expected a mask with key dimension {kv_len}")
+        }
+        Some(mask) if mask.broadcast_as(scores_shape).is_err() => bail!(
+            "Attention: cannot broadcast the mask {:?} to {scores_shape:?}",
+            mask.shape()
+        ),
+        // Boolean masks, stored as u8, are true for the keys taking part in attention.
+        Some(mask) if mask.dtype() == DType::U8 => {
+            let masked = Tensor::full(f32::NEG_INFINITY, mask.shape(), mask.device())?;
+            Some(mask.where_cond(&masked.zeros_like()?, &masked)?)
+        }
+        Some(mask) if mask.dtype() == DType::F32 => Some(mask.clone()),
+        Some(mask) => bail!("Attention: unsupported mask dtype {:?}", mask.dtype()),
+    };
+    if is_causal {
+        // Without a key/value cache, the query i attends to the keys 0..=i.
+        let rows = Tensor::arange(0i64, q_len as i64, q.device())?.unsqueeze(1)?;
+        let cols = Tensor::arange(0i64, kv_len as i64, q.device())?.unsqueeze(0)?;
+        let keep = rows.broadcast_ge(&cols)?;
+        let blocked = Tensor::new(f32::NEG_INFINITY, q.device())?.broadcast_as(keep.shape())?;
+        let causal = keep.where_cond(&blocked.zeros_like()?, &blocked)?;
+        bias = Some(match bias {
+            Some(bias) => bias.broadcast_add(&causal)?,
+            None => causal,
+        });
+    }
+
+    // Fold consecutive query heads into the sequence dimension so they share K and V
+    // without repeating either tensor. Scale both inputs before matmul as specified by ONNX.
+    let grouped_len = q_heads / kv_heads * q_len;
+    let scale = scale.sqrt();
+    let q = (q * scale)?.reshape((b, kv_heads, grouped_len, head_dim))?;
+    let k = (k * scale)?;
+    let mut scores = q.matmul(&k.t()?)?.reshape(scores_shape)?;
+    // ONNX Attention-23 and later define qk_matmul_output_mode=1 as the scores after
+    // softcap but before masking, so blocked keys stay at negative infinity.
+    if softcap > 0. {
+        scores = ((scores / softcap)?.tanh()? * softcap)?;
+    }
+    if let Some(bias) = &bias {
+        scores = scores.broadcast_add(bias)?;
+    }
+    let weights = candle_nn::ops::softmax_last_dim(&scores)?;
+    let y = weights
+        .reshape((b, kv_heads, grouped_len, kv_len))?
+        .matmul(&v.contiguous()?)?
+        .reshape((b, q_heads, q_len, v_dim))?;
+
+    // The ONNX Attention-23 errata specify zero output for fully masked queries.
+    // The causal mask alone always allows key 0 when there is no cache.
+    let y = match bias {
+        Some(bias) if mask.is_some() => {
+            let no_keys = bias.max_keepdim(candle::D::Minus1)?.eq(f32::NEG_INFINITY)?;
+            let zero = Tensor::new(0f32, y.device())?.broadcast_as(y.shape())?;
+            no_keys.broadcast_as(y.shape())?.where_cond(&zero, &y)?
+        }
+        _ => y,
+    };
+    if rank == 3 {
+        y.transpose(1, 2)?.reshape((b, q_len, q_heads * v_dim))
+    } else {
+        Ok(y)
     }
 }
