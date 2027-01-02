@@ -1,5 +1,6 @@
 use crate::backend::BackendDevice;
 use crate::cpu_backend::CpuDevice;
+use crate::quantized::GgmlDType;
 use crate::{CpuStorage, DType, Result, Shape, Storage, WithDType};
 
 /// A `DeviceLocation` represents a physical device whereas multiple `Device`
@@ -322,6 +323,26 @@ impl Device {
         }
     }
 
+    /// Whether this device supports quantized matmul for `dtype`.
+    pub fn supports_qmatmul(&self, dtype: GgmlDType) -> bool {
+        match dtype {
+            GgmlDType::F32
+            | GgmlDType::F16
+            | GgmlDType::BF16
+            | GgmlDType::Q4_0
+            | GgmlDType::Q4_1
+            | GgmlDType::Q5_0
+            | GgmlDType::Q5_1
+            | GgmlDType::Q8_0
+            | GgmlDType::Q2K
+            | GgmlDType::Q3K
+            | GgmlDType::Q4K
+            | GgmlDType::Q5K
+            | GgmlDType::Q6K => true,
+            GgmlDType::Q8_1 | GgmlDType::Q8K => self.is_cpu(),
+        }
+    }
+
     pub fn cuda_if_available(ordinal: usize) -> Result<Self> {
         if crate::utils::cuda_is_available() {
             Self::new_cuda(ordinal)
@@ -500,5 +521,45 @@ impl Device {
             Self::Cuda(d) => d.synchronize(),
             Self::Metal(d) => d.synchronize(),
         }
+    }
+}
+
+#[cfg(all(test, any(not(feature = "cuda"), not(feature = "metal"))))]
+mod tests {
+    use super::*;
+
+    fn assert_gpu_supports_qmatmul(dev: &Device) {
+        for dtype in [
+            GgmlDType::F32,
+            GgmlDType::F16,
+            GgmlDType::BF16,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q8_0,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            assert!(dev.supports_qmatmul(dtype), "{dtype:?} on {dev:?}");
+        }
+        for dtype in [GgmlDType::Q8_1, GgmlDType::Q8K] {
+            assert!(!dev.supports_qmatmul(dtype), "{dtype:?} on {dev:?}");
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn cuda_supports_qmatmul() {
+        assert_gpu_supports_qmatmul(&Device::Cuda(crate::CudaDevice));
+    }
+
+    #[cfg(not(feature = "metal"))]
+    #[test]
+    fn metal_supports_qmatmul() {
+        assert_gpu_supports_qmatmul(&Device::Metal(crate::MetalDevice));
     }
 }
