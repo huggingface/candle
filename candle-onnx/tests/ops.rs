@@ -7346,3 +7346,148 @@ fn test_one_hot() -> Result<()> {
 
     Ok(())
 }
+
+fn int_attr(name: &str, i: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        r#type: AttributeType::Int as i32,
+        i,
+        ..Default::default()
+    }
+}
+
+fn float_attr(name: &str, f: f32) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        r#type: AttributeType::Float as i32,
+        f,
+        ..Default::default()
+    }
+}
+
+// Evaluates an Attention node on Q, K, V and, when there is a fourth input, a mask.
+fn run_attention(attrs: Vec<AttributeProto>, inputs: &[&Tensor]) -> Result<Tensor> {
+    let names = &["q", "k", "v", "mask"][..inputs.len()];
+    let graph = make_graph_helper("Attention", names, &["y"], attrs);
+    let inputs = names
+        .iter()
+        .zip(inputs)
+        .map(|(name, &input)| (name.to_string(), input.clone()))
+        .collect();
+    Ok(simple_eval(&graph, inputs)?.remove("y").unwrap())
+}
+
+fn assert_close(got: &Tensor, expected: &Tensor) -> Result<()> {
+    assert_eq!(got.dims(), expected.dims());
+    let got = got.flatten_all()?.to_vec1::<f32>()?;
+    let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+    for (idx, (got, expected)) in got.iter().zip(&expected).enumerate() {
+        assert!(
+            (got - expected).abs() < 1e-5,
+            "got {got} rather than {expected} at index {idx}"
+        );
+    }
+    Ok(())
+}
+
+// The weights of the keys are softmax([0, ln(3)]) = [1/4, 3/4] for the first query and
+// softmax([0, 0]) = [1/2, 1/2] for the second one.
+#[test]
+fn test_attention_weights() -> Result<()> {
+    let dev = &Device::Cpu;
+    let ln3 = 3f32.ln();
+    let v = Tensor::new(&[[[[4f32, 0.], [8., 4.]]]], dev)?;
+    let expected = Tensor::new(&[[[[7f32, 3.], [6., 2.]]]], dev)?;
+
+    let q = Tensor::new(&[[[[ln3], [0.]]]], dev)?;
+    let k = Tensor::new(&[[[[0f32], [1.]]]], dev)?;
+    assert_close(&run_attention(vec![], &[&q, &k, &v])?, &expected)?;
+    // The scale changes the logits. The mode only affects the optional fourth output.
+    let attrs = vec![
+        float_attr("scale", 0.5),
+        int_attr("qk_matmul_output_mode", 3),
+    ];
+    assert_close(&run_attention(attrs, &[&(&q * 2.)?, &k, &v])?, &expected)?;
+    // The scale defaults to 1 / sqrt(head_dim), so 1 / 2 here.
+    let q = Tensor::new(&[[[[2. * ln3, 0., 0., 0.], [0., 0., 0., 0.]]]], dev)?;
+    let k = Tensor::new(&[[[[0f32, 0., 0., 0.], [1., 0., 0., 0.]]]], dev)?;
+    assert_close(&run_attention(vec![], &[&q, &k, &v])?, &expected)?;
+    Ok(())
+}
+
+// Pairs of consecutive query heads share a key/value head. A second query with uniform
+// weights makes the packed output distinguish the head dimension from the sequence.
+#[test]
+fn test_attention_head_grouping() -> Result<()> {
+    let dev = &Device::Cpu;
+    let ln3 = 3f32.ln();
+    let q = Tensor::new(&[[[ln3, -ln3, ln3, -ln3], [0.; 4]]], dev)?;
+    let k = Tensor::new(&[[[0f32, 1.], [1., 0.]]], dev)?;
+    let v = Tensor::new(&[[[4f32, 40.], [8., 80.]]], dev)?;
+    let expected = Tensor::new(&[[[7f32, 5., 50., 70.], [6., 6., 60., 60.]]], dev)?;
+    let attrs = vec![int_attr("q_num_heads", 4), int_attr("kv_num_heads", 2)];
+    assert_close(&run_attention(attrs, &[&q, &k, &v])?, &expected)?;
+
+    // The same data as (batch, heads, seq, head_dim), with non-contiguous inputs.
+    let split = |x: &Tensor| x.transpose(1, 2)?.unsqueeze(3);
+    let (q, k, v) = (split(&q)?, split(&k)?, split(&v)?);
+    let y = run_attention(vec![], &[&q, &k, &v])?;
+    assert_close(&y, &split(&expected)?)
+}
+
+#[test]
+fn test_attention_masks() -> Result<()> {
+    let dev = &Device::Cpu;
+    let q = Tensor::new(&[[[[0f32], [1.]]]], dev)?;
+    let k = Tensor::new(&[[[[0f32], [2.]]]], dev)?;
+    let v = Tensor::new(&[[[[2f32], [6.]]]], dev)?;
+
+    // With no cache, causal attention starts at key 0 even when there are more keys
+    // than queries. Uniform logits give the first value, then the mean of the first two.
+    let queries = Tensor::zeros((1, 1, 2, 1), DType::F32, dev)?;
+    let keys = Tensor::zeros((1, 1, 3, 1), DType::F32, dev)?;
+    let values = Tensor::new(&[[[[2f32], [6.], [10.]]]], dev)?;
+    let causal = run_attention(vec![int_attr("is_causal", 1)], &[&queries, &keys, &values])?;
+    assert_eq!(causal.flatten_all()?.to_vec1::<f32>()?, [2., 4.]);
+
+    // A width-one mask must not broadcast its first key across the sequence.
+    let short = Tensor::ones((2, 1), DType::U8, dev)?;
+    assert!(run_attention(vec![], &[&q, &k, &v, &short]).is_err());
+
+    // The first query can only see key 1, which the causal mask also rules out.
+    let mask = Tensor::new(&[[0u8, 1], [1, 0]], dev)?;
+    let y = run_attention(vec![int_attr("is_causal", 1)], &[&q, &k, &v, &mask])?;
+    assert_eq!(y.flatten_all()?.to_vec1::<f32>()?, [0., 2.]);
+
+    // Apply the additive bias after softcap. The first query is fully masked.
+    let mask = Tensor::new(&[[f32::NEG_INFINITY; 2], [0., -1.]], dev)?;
+    let y = run_attention(vec![float_attr("softcap", 1.)], &[&q, &k, &v, &mask])?;
+    let weight = (2f32.tanh() - 1.).exp();
+    let expected = (2. + 6. * weight) / (1. + weight);
+    assert_close(&y, &Tensor::new(&[[[[0f32], [expected]]]], dev)?)
+}
+
+#[test]
+fn test_attention_optional_inputs_and_outputs() -> Result<()> {
+    let x = Tensor::ones((1, 1, 2, 3), DType::F32, &Device::Cpu)?;
+    let run = |inputs: &[&str], outputs: &[&str], domain: &str| {
+        let mut model = make_graph_helper("Attention", inputs, &["y"], vec![]);
+        let node = &mut model.graph.as_mut().unwrap().node[0];
+        node.output = outputs.iter().map(|name| name.to_string()).collect();
+        node.domain = domain.to_string();
+        let names = ["q", "k", "v", "past_key", "past_value"];
+        simple_eval(
+            &model,
+            names.map(|name| (name.to_string(), x.clone())).into(),
+        )
+    };
+    // Empty slots are omitted. A named cache input or auxiliary output must not be ignored.
+    let inputs = ["q", "k", "v", ""];
+    let out = run(&inputs, &["y", "", "", ""], "ai.onnx")?;
+    assert_close(&out["y"], &x)?;
+    let cached = ["q", "k", "v", "", "past_key", "past_value"];
+    assert!(run(&cached, &["y"], "").is_err());
+    assert!(run(&inputs, &["y", "", "", "qk"], "").is_err());
+    assert!(run(&inputs, &["y"], "com.microsoft").is_err());
+    Ok(())
+}
