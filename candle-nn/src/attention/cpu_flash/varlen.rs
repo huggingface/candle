@@ -19,15 +19,15 @@ use super::online_softmax::online_softmax_step;
 /// **Input shapes** (packed, no batch dim):
 /// - `q`: `[total_q, Hq, D]`
 /// - `k`: `[total_k, Hk, D]`
-/// - `v`: `[total_k, Hv, D]`
+/// - `v`: `[total_k, Hv, Dv]`
 /// - `seqlens_q`, `seqlens_k`: `[B]` (u32 per-sequence lengths)
 ///
-/// **Output shape:** `[total_q, Hq, D]`
+/// **Output shape:** `[total_q, Hq, Dv]`
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attn_varlen_cpu(
     q: &Tensor,                    // [total_q, Hq, D]
     k: &Tensor,                    // [total_k, Hk, D]
-    v: &Tensor,                    // [total_k, Hv, D]
+    v: &Tensor,                    // [total_k, Hv, Dv]
     alibi_slopes: Option<&Tensor>, // [Hq]
     seqlens_q: &Tensor,            // [B]
     seqlens_k: &Tensor,            // [B]
@@ -57,11 +57,17 @@ pub fn flash_attn_varlen_cpu(
 
     let (total_q, hq, d) = q.dims3()?;
     let (total_k, hk, dk) = k.dims3()?;
-    let (_total_v, hv, dv) = v.dims3()?;
-    if dk != d || dv != d {
-        candle::bail!("head dim mismatch");
+    let (total_v, hv, dv) = v.dims3()?;
+    if dk != d {
+        candle::bail!("q/k head dim mismatch: q has {d}, k has {dk}");
+    }
+    if total_v != total_k {
+        candle::bail!("v sequence length mismatch: total_v={total_v} != total_k={total_k}");
     }
 
+    if hk == 0 || hv == 0 {
+        candle::bail!("Invalid GQA: KV head counts must be non-zero (got Hk={hk}, Hv={hv})");
+    }
     if hq % hk != 0 {
         candle::bail!("Invalid GQA: Hq={} not divisible by Hk={}", hq, hk);
     }
@@ -70,6 +76,10 @@ pub fn flash_attn_varlen_cpu(
     }
     let rk = hq / hk;
     let rv = hq / hv;
+
+    if window_left.is_none() && window_right.is_some() {
+        candle::bail!("window_right specified without window_left");
+    }
 
     let seqlens_q_vec = seqlens_q.to_vec1::<u32>()?;
     let seqlens_k_vec = seqlens_k.to_vec1::<u32>()?;
@@ -91,8 +101,12 @@ pub fn flash_attn_varlen_cpu(
     let mut cumsum_q = vec![0usize; bsz + 1];
     let mut cumsum_k = vec![0usize; bsz + 1];
     for i in 0..bsz {
-        cumsum_q[i + 1] = cumsum_q[i] + seqlens_q_vec[i] as usize;
-        cumsum_k[i + 1] = cumsum_k[i] + seqlens_k_vec[i] as usize;
+        cumsum_q[i + 1] = cumsum_q[i]
+            .checked_add(seqlens_q_vec[i] as usize)
+            .ok_or_else(|| candle::Error::Msg("seqlens_q sum overflow".into()))?;
+        cumsum_k[i + 1] = cumsum_k[i]
+            .checked_add(seqlens_k_vec[i] as usize)
+            .ok_or_else(|| candle::Error::Msg("seqlens_k sum overflow".into()))?;
     }
     if cumsum_q[bsz] != total_q || cumsum_k[bsz] != total_k {
         candle::bail!("total_q/total_k mismatch with seqlens");
@@ -107,6 +121,10 @@ pub fn flash_attn_varlen_cpu(
     } else {
         None
     };
+
+    if total_q == 0 || hq == 0 || dv == 0 {
+        return Tensor::zeros((total_q, hq, dv), dt, &Device::Cpu);
+    }
 
     let q = q.contiguous()?;
     let k = k.contiguous()?;
@@ -142,9 +160,9 @@ pub fn flash_attn_varlen_cpu(
         causal: bool,
         wl: Option<usize>,
         wr: Option<usize>,
-    ) -> Option<(usize, usize)> {
+    ) -> (usize, usize) {
         if seq_len_k == 0 {
-            return Some((1, 0));
+            return (1, 0);
         }
 
         let lk = seq_len_k as isize;
@@ -159,24 +177,27 @@ pub fn flash_attn_varlen_cpu(
 
         match (wl, wr) {
             (Some(left), Some(right)) => {
-                lo = lo.max(i_k - left as isize);
-                hi = hi.min(i_k + right as isize);
+                let left = isize::try_from(left).unwrap_or(isize::MAX);
+                let right = isize::try_from(right).unwrap_or(isize::MAX);
+                lo = lo.max(i_k.saturating_sub(left));
+                hi = hi.min(i_k.saturating_add(right));
             }
             (Some(left), None) => {
+                let left = isize::try_from(left).unwrap_or(isize::MAX);
                 hi = hi.min(i_k);
-                lo = lo.max(i_k - left as isize);
+                lo = lo.max(i_k.saturating_sub(left));
             }
             (None, None) => {}
-            (None, Some(_)) => return None, // invalid config
+            (None, Some(_)) => unreachable!("validated above"),
         }
 
         lo = lo.max(0);
         hi = hi.min(lk - 1);
 
         if lo > hi {
-            Some((1, 0))
+            (1, 0)
         } else {
-            Some((lo as usize, hi as usize))
+            (lo as usize, hi as usize)
         }
     }
 
@@ -200,10 +221,10 @@ pub fn flash_attn_varlen_cpu(
                 _ => candle::bail!("v not cpu"),
             };
 
-            let mut out = vec![0f32; total_q * hq * d];
+            let mut out = vec![0f32; total_q * hq * dv];
 
-            out.par_chunks_mut(d).enumerate().for_each_init(
-                || vec![0f32; d],
+            out.par_chunks_mut(dv).enumerate().for_each_init(
+                || vec![0f32; dv],
                 |acc, (row, out_row)| {
                     let q_idx = row / hq;
                     let h = row % hq;
@@ -214,21 +235,14 @@ pub fn flash_attn_varlen_cpu(
                     let lq = seqlens_q_vec[b] as usize;
                     let lk = seqlens_k_vec[b] as usize;
                     if lq == 0 || lk == 0 {
-                        out_row.fill(0.0);
                         return;
                     }
 
                     let start_k = cumsum_k[b];
                     let offset = lk as isize - lq as isize;
 
-                    let Some((j0, j1)) =
-                        key_range(q_pos, lk, offset, causal, window_left, window_right)
-                    else {
-                        out_row.fill(0.0);
-                        return;
-                    };
+                    let (j0, j1) = key_range(q_pos, lk, offset, causal, window_left, window_right);
                     if j0 > j1 {
-                        out_row.fill(0.0);
                         return;
                     }
 
@@ -254,23 +268,23 @@ pub fn flash_attn_varlen_cpu(
                             score += alibi_bias(slope, i_k, j as isize, causal);
                         }
 
-                        let v_base = ((start_k + j) * hv + v_head) * d;
-                        let v_row = &v_data[v_base..v_base + d];
+                        let v_base = ((start_k + j) * hv + v_head) * dv;
+                        let v_row = &v_data[v_base..v_base + dv];
                         online_softmax_step(score, &mut m, &mut ssum, acc, |acc, w| {
-                            for t in 0..d {
+                            for t in 0..dv {
                                 acc[t] += v_row[t] * w;
                             }
                         });
                     }
 
                     let inv = if ssum > 0.0 { 1.0 / ssum } else { 0.0 };
-                    for t in 0..d {
+                    for t in 0..dv {
                         out_row[t] = acc[t] * inv;
                     }
                 },
             );
 
-            Tensor::from_vec(out, (total_q, hq, d), &Device::Cpu)
+            Tensor::from_vec(out, (total_q, hq, dv), &Device::Cpu)
         }
 
         DType::F16 => {
@@ -292,10 +306,10 @@ pub fn flash_attn_varlen_cpu(
                 _ => candle::bail!("v not cpu"),
             };
 
-            let mut out = vec![f16::from_f32(0.0); total_q * hq * d];
+            let mut out = vec![f16::from_f32(0.0); total_q * hq * dv];
 
-            out.par_chunks_mut(d).enumerate().for_each_init(
-                || vec![0f32; d],
+            out.par_chunks_mut(dv).enumerate().for_each_init(
+                || vec![0f32; dv],
                 |acc, (row, out_row)| {
                     let q_idx = row / hq;
                     let h = row % hq;
@@ -306,21 +320,14 @@ pub fn flash_attn_varlen_cpu(
                     let lq = seqlens_q_vec[b] as usize;
                     let lk = seqlens_k_vec[b] as usize;
                     if lq == 0 || lk == 0 {
-                        out_row.fill(f16::from_f32(0.0));
                         return;
                     }
 
                     let start_k = cumsum_k[b];
                     let offset = lk as isize - lq as isize;
 
-                    let Some((j0, j1)) =
-                        key_range(q_pos, lk, offset, causal, window_left, window_right)
-                    else {
-                        out_row.fill(f16::from_f32(0.0));
-                        return;
-                    };
+                    let (j0, j1) = key_range(q_pos, lk, offset, causal, window_left, window_right);
                     if j0 > j1 {
-                        out_row.fill(f16::from_f32(0.0));
                         return;
                     }
 
@@ -346,22 +353,23 @@ pub fn flash_attn_varlen_cpu(
                             score += alibi_bias(slope, i_k, j as isize, causal);
                         }
 
-                        let v_base = ((start_k + j) * hv + v_head) * d;
+                        let v_base = ((start_k + j) * hv + v_head) * dv;
+                        let v_row = &v_data[v_base..v_base + dv];
                         online_softmax_step(score, &mut m, &mut ssum, acc, |acc, w| {
-                            for t in 0..d {
-                                acc[t] += v_data[v_base + t].to_f32() * w;
+                            for t in 0..dv {
+                                acc[t] += v_row[t].to_f32() * w;
                             }
                         });
                     }
 
                     let inv = if ssum > 0.0 { 1.0 / ssum } else { 0.0 };
-                    for t in 0..d {
+                    for t in 0..dv {
                         out_row[t] = f16::from_f32(acc[t] * inv);
                     }
                 },
             );
 
-            Tensor::from_vec(out, (total_q, hq, d), &Device::Cpu)
+            Tensor::from_vec(out, (total_q, hq, dv), &Device::Cpu)
         }
 
         _ => unreachable!("dtype checked above"),
