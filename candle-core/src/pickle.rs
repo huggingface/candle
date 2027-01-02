@@ -77,7 +77,7 @@ impl TryFrom<u8> for OpCode {
             b's' => Ok(Self::SetItem),
             b'u' => Ok(Self::SetItems),
             b'}' => Ok(Self::EmptyDict),
-            b'd' => Ok(Self::EmptyDict),
+            b'd' => Ok(Self::Dict),
             b'b' => Ok(Self::Build),
             b'.' => Ok(Self::Stop),
             0x81 => Ok(Self::NewObj),
@@ -565,12 +565,13 @@ impl Stack {
                 let mut objs = self.pop_to_marker()?;
                 let mut pydict = vec![];
                 if objs.len() % 2 != 0 {
-                    crate::bail!("setitems: not an even number of objects")
+                    crate::bail!("dict: not an even number of objects")
                 }
                 while let Some(value) = objs.pop() {
                     let key = objs.pop().context("empty objs")?;
                     pydict.push((key, value))
                 }
+                pydict.reverse();
                 self.push(Object::Dict(pydict))
             }
             OpCode::Mark => self.push(Object::Mark),
@@ -838,4 +839,47 @@ pub fn read_all_with_key<P: AsRef<std::path::Path>>(
 /// * `path` - Path to the pth file.
 pub fn read_all<P: AsRef<std::path::Path>>(path: P) -> Result<Vec<(String, Tensor)>> {
     read_all_with_key(path, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Object, OpCode, Stack};
+
+    #[test]
+    fn opcode_try_from_distinguishes_dict_and_empty_dict() {
+        assert_eq!(OpCode::try_from(b'}'), Ok(OpCode::EmptyDict));
+        assert_eq!(OpCode::try_from(b'd'), Ok(OpCode::Dict));
+    }
+
+    #[test]
+    fn read_dict_opcode_preserves_entries_and_order() -> crate::Result<()> {
+        // Protocol 1 stream: MARK, "a", 1, "b", 2, DICT, STOP
+        let mut data = vec![0x80, 1, b'(', b'X'];
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[b'a', b'K', 1, b'X']);
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[b'b', b'K', 2, b'd', b'.']);
+
+        let mut stack = Stack::empty();
+        let mut reader: &[u8] = &data;
+        stack.read_loop(&mut reader)?;
+        let obj = stack.finalize()?;
+        assert_eq!(
+            obj,
+            Object::Dict(vec![
+                (Object::Unicode("a".to_string()), Object::Int(1)),
+                (Object::Unicode("b".to_string()), Object::Int(2)),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_dict_opcode_rejects_odd_item_count() {
+        let data = vec![b'(', b'K', 1, b'd', b'.'];
+
+        let mut stack = Stack::empty();
+        let mut reader: &[u8] = &data;
+        assert!(stack.read_loop(&mut reader).is_err());
+    }
 }
