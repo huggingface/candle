@@ -2285,3 +2285,61 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+#[test]
+fn gelu_erf_negative_tail() -> Result<()> {
+    // 1 + erf(x) cancels in the negative tail and gelu_erf used to return zero
+    // there, although the result is still representable: gelu_erf(-7) is about
+    // -8.96e-12 in f32 and -7.9e-38 at -13.
+    let device = &Device::Cpu;
+    let t = Tensor::new(&[-7f32, -10f32, -13f32], device)?.gelu_erf()?;
+    let v = t.to_vec1::<f32>()?;
+    assert!(
+        v.iter().all(|x| *x < 0.),
+        "gelu_erf collapsed to zero in the tail: {v:?}"
+    );
+    let t = Tensor::new(&[-9f64, -14f64, -20f64], device)?.gelu_erf()?;
+    let v = t.to_vec1::<f64>()?;
+    assert!(
+        v.iter().all(|x| *x < 0.),
+        "gelu_erf collapsed to zero in the tail: {v:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn gelu_erf_negative_tail_accuracy() -> Result<()> {
+    // Above the inputs where it reaches 0, 1 + erf(x) still loses most of its
+    // digits: gelu_erf(-5.5) used to be 57% off in f32. Reference values are
+    // 0.5 * x * erfc(-x / sqrt(2)) computed in arbitrary precision.
+    let device = &Device::Cpu;
+    let xs = [-5.5f32, -5.0, -4.5, -4.0, -3.5];
+    let refs = [
+        -1.0444259e-7f32,
+        -1.4332578e-6,
+        -1.5289528e-5,
+        -1.2668497e-4,
+        -8.142018e-4,
+    ];
+    let v = Tensor::new(&xs, device)?.gelu_erf()?.to_vec1::<f32>()?;
+    for ((x, y), r) in xs.iter().zip(v.iter()).zip(refs.iter()) {
+        assert!(
+            (y / r - 1.).abs() < 1e-5,
+            "gelu_erf({x}) = {y}, expected {r}"
+        );
+    }
+    let xs = [-6.5f64, -5.0, -4.0];
+    let refs = [
+        -2.6104003795084267e-10f64,
+        -1.4332578593959695e-6,
+        -1.266849673324797e-4,
+    ];
+    let v = Tensor::new(&xs, device)?.gelu_erf()?.to_vec1::<f64>()?;
+    for ((x, y), r) in xs.iter().zip(v.iter()).zip(refs.iter()) {
+        assert!(
+            (y / r - 1.).abs() < 1e-12,
+            "gelu_erf({x}) = {y}, expected {r}"
+        );
+    }
+    Ok(())
+}
