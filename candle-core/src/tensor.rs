@@ -1518,8 +1518,7 @@ impl Tensor {
 
         let c_shape = Shape::from(&a_dims[..dim - 2]).extend(&[m, n]);
         let batching: usize = a_dims[..dim - 2].iter().product();
-        let batching_b: usize = b_dims[..dim - 2].iter().product();
-        if k != k2 || batching != batching_b {
+        if k != k2 || a_dims[..dim - 2] != b_dims[..dim - 2] {
             Err(Error::ShapeMismatchBinaryOp {
                 lhs: self.shape().clone(),
                 rhs: rhs.shape().clone(),
@@ -3154,5 +3153,37 @@ impl std::ops::Div<&Tensor> for f64 {
 impl<S: Into<Shape>> From<(Storage, S)> for Tensor {
     fn from((storage, shape): (Storage, S)) -> Self {
         from_storage(storage, shape, BackpropOp::none(), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Device, Shape, Tensor};
+
+    #[test]
+    fn matmul_rejects_mismatched_batch_shapes_with_equal_product() -> crate::Result<()> {
+        let dev = Device::Cpu;
+
+        let lhs = Tensor::zeros((2, 3, 4, 5), crate::DType::F32, &dev)?;
+        let rhs_swapped = Tensor::zeros((3, 2, 5, 7), crate::DType::F32, &dev)?;
+        assert!(lhs.matmul(&rhs_swapped).is_err());
+
+        let rhs_coalesced = Tensor::zeros((6, 1, 5, 7), crate::DType::F32, &dev)?;
+        assert!(lhs.matmul(&rhs_coalesced).is_err());
+
+        let empty_lhs = Tensor::zeros((2, 0, 4, 5), crate::DType::F32, &dev)?;
+        let empty_rhs = Tensor::zeros((0, 2, 5, 7), crate::DType::F32, &dev)?;
+        assert!(empty_lhs.matmul(&empty_rhs).is_err());
+
+        // Matching multi-dim batch shapes (including empty batch) still succeed.
+        let rhs_ok = Tensor::zeros((2, 3, 5, 7), crate::DType::F32, &dev)?;
+        let out = lhs.matmul(&rhs_ok)?;
+        assert_eq!(out.shape(), &Shape::from((2, 3, 4, 7)));
+
+        let empty_rhs_ok = Tensor::zeros((2, 0, 5, 7), crate::DType::F32, &dev)?;
+        let empty_out = empty_lhs.matmul(&empty_rhs_ok)?;
+        assert_eq!(empty_out.shape(), &Shape::from((2, 0, 4, 7)));
+
+        Ok(())
     }
 }
