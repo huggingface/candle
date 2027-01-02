@@ -21,9 +21,7 @@ fn test_matmul(
     (b, m, n, k): (usize, usize, usize, usize),
     dtype: GgmlDType,
 ) -> Result<()> {
-    if (device.is_cuda() || device.is_metal())
-        && (dtype == GgmlDType::Q8_1 || dtype == GgmlDType::Q8K)
-    {
+    if !device.supports_qmatmul(dtype) {
         return Ok(());
     }
 
@@ -1727,6 +1725,45 @@ fn qmatmul_cpu_rejects_undersized_dst() {
     let mut dst = vec![0f32; n];
     let _ = k_quants::matmul((m, k, n), &lhs, &rhs_t, &mut dst);
 }
+
+macro_rules! all_ggml_dtypes {
+    ($($variant:ident),+ $(,)?) => {{
+        let _ = |d: GgmlDType| match d {
+            $(GgmlDType::$variant => (),)+
+        };
+        [$(GgmlDType::$variant),+]
+    }};
+}
+
+fn supports_qmatmul_matches_backend(device: &Device) -> Result<()> {
+    let all_dtypes = all_ggml_dtypes!(
+        F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2K, Q3K, Q4K, Q5K, Q6K, Q8K
+    );
+    let (n, k) = (4, 256);
+    let w = Tensor::zeros((n, k), DType::F32, device)?;
+    for m in [2, 9] {
+        let lhs = Tensor::zeros((m, k), DType::F32, device)?;
+        for dtype in all_dtypes {
+            let qt = quantized::QTensor::quantize(&w, dtype)?;
+            let mm = quantized::QMatMul::from_qtensor(qt)?;
+            let res = mm.forward(&lhs);
+            assert_eq!(
+                res.is_ok(),
+                device.supports_qmatmul(dtype),
+                "{dtype:?} on {device:?} (m={m}): forward={res:?}, supports_qmatmul={}",
+                device.supports_qmatmul(dtype)
+            );
+        }
+    }
+    Ok(())
+}
+
+test_device!(
+    supports_qmatmul_matches_backend,
+    supports_qmatmul_cpu,
+    supports_qmatmul_cuda,
+    supports_qmatmul_metal
+);
 
 // Timing harness for the CPU quantized matmul prefill path, not a correctness test. Run with:
 // cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cpu
