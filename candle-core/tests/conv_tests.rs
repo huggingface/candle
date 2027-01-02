@@ -1019,3 +1019,267 @@ test_device!(
     conv2d_grad_noncontiguous_kernel_gpu,
     conv2d_grad_noncontiguous_kernel_metal
 );
+
+#[allow(clippy::too_many_arguments)]
+fn ref_conv_transpose1d_f64(
+    inp: &[f64],
+    b: usize,
+    c_in: usize,
+    l_in: usize,
+    ker: &[f64],
+    c_out: usize,
+    k_size: usize,
+    padding: usize,
+    output_padding: usize,
+    stride: usize,
+    dilation: usize,
+) -> Vec<f64> {
+    let l_out = (l_in - 1) * stride + dilation * (k_size - 1) + output_padding + 1 - 2 * padding;
+    let mut dst = vec![0.0f64; b * c_out * l_out];
+    for bi in 0..b {
+        for ci in 0..c_in {
+            for ix in 0..l_in {
+                let v = inp[(bi * c_in + ci) * l_in + ix];
+                for co in 0..c_out {
+                    for kx in 0..k_size {
+                        let ox = ix * stride + kx * dilation;
+                        if ox < padding {
+                            continue;
+                        }
+                        let ox = ox - padding;
+                        if ox >= l_out {
+                            continue;
+                        }
+                        let w = ker[(ci * c_out + co) * k_size + kx];
+                        dst[(bi * c_out + co) * l_out + ox] += v * w;
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_conv_transpose2d_f64(
+    inp: &[f64],
+    b: usize,
+    c_in: usize,
+    i_h: usize,
+    i_w: usize,
+    ker: &[f64],
+    c_out: usize,
+    k_h: usize,
+    k_w: usize,
+    padding: usize,
+    output_padding: usize,
+    stride: usize,
+    dilation: usize,
+) -> Vec<f64> {
+    let out_h = (i_h - 1) * stride + dilation * (k_h - 1) + output_padding + 1 - 2 * padding;
+    let out_w = (i_w - 1) * stride + dilation * (k_w - 1) + output_padding + 1 - 2 * padding;
+    let mut dst = vec![0.0f64; b * c_out * out_h * out_w];
+    for bi in 0..b {
+        for ci in 0..c_in {
+            for iy in 0..i_h {
+                for ix in 0..i_w {
+                    let v = inp[((bi * c_in + ci) * i_h + iy) * i_w + ix];
+                    for co in 0..c_out {
+                        for ky in 0..k_h {
+                            let oy = iy * stride + ky * dilation;
+                            if oy < padding {
+                                continue;
+                            }
+                            let oy = oy - padding;
+                            if oy >= out_h {
+                                continue;
+                            }
+                            for kx in 0..k_w {
+                                let ox = ix * stride + kx * dilation;
+                                if ox < padding {
+                                    continue;
+                                }
+                                let ox = ox - padding;
+                                if ox >= out_w {
+                                    continue;
+                                }
+                                let w = ker[((ci * c_out + co) * k_h + ky) * k_w + kx];
+                                dst[((bi * c_out + co) * out_h + oy) * out_w + ox] += v * w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[test]
+fn conv_transpose1d_cpu_gemm_col2im_edge_cases() -> Result<()> {
+    use candle_core::DType;
+
+    let dev = &Device::Cpu;
+    // Cover stride=1, stride>1, padding, heavy padding (empty tap ranges), dilation>1,
+    // output_padding, batch>1, and parallel channel path (>= 4096 output elements).
+    let configs = [
+        // (b, c_in, l_in, c_out, k_size, pad, out_pad, stride, dilation)
+        (2, 5, 11, 4, 3, 1, 0, 1, 1),
+        (2, 4, 9, 3, 5, 4, 2, 3, 3),
+        (1, 6, 7, 5, 4, 2, 1, 2, 1),
+        // Parallel channel path: c_out * l_out = 16 * 258 = 4128 >= 4096.
+        (2, 4, 65, 16, 4, 1, 0, 4, 1),
+        // Empty tap range: l_in=4, stride=4, padding=6, k_size=2 -> l_out=2, valid out_raw in [6, 8),
+        // neither i*4 nor i*4+1 lands in [6, 8), so col2im_valid_range returns an empty range.
+        (1, 2, 4, 2, 2, 6, 0, 4, 1),
+    ];
+
+    for (b, c_in, l_in, c_out, k_size, pad, out_pad, stride, dilation) in configs {
+        let inp_vals: Vec<f32> = (0..b * c_in * l_in)
+            .map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let ker_vals: Vec<f32> = (0..c_in * c_out * k_size)
+            .map(|i| ((i * 53 % 89) as f32 - 44.0) * 0.05)
+            .collect();
+
+        for (dtype, tol) in [
+            (DType::F32, 1e-4_f64),
+            (DType::F64, 1e-11_f64),
+            (DType::F16, 5e-2_f64),
+            (DType::BF16, 2e-1_f64),
+        ] {
+            let inp = Tensor::from_vec(inp_vals.clone(), (b, c_in, l_in), dev)?.to_dtype(dtype)?;
+            let ker =
+                Tensor::from_vec(ker_vals.clone(), (c_in, c_out, k_size), dev)?.to_dtype(dtype)?;
+            let inp_q = inp.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+            let ker_q = ker.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+            let expected = ref_conv_transpose1d_f64(
+                &inp_q, b, c_in, l_in, &ker_q, c_out, k_size, pad, out_pad, stride, dilation,
+            );
+
+            let out = inp.conv_transpose1d(&ker, pad, out_pad, stride, dilation, 1)?;
+            let got = out.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+            assert_eq!(got.len(), expected.len());
+            for (idx, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g - e).abs() <= tol,
+                    "conv_transpose1d mismatch dtype={dtype:?} cfg={configs:?} idx={idx}: got {g}, expected {e}"
+                );
+            }
+        }
+    }
+
+    // Non-contiguous (offset + transposed) input and kernel must match contiguous copies.
+    let raw_inp: Vec<f32> = (0..4 * 2 * 9).map(|i| (i as f32) * 0.1 - 3.0).collect();
+    let raw_ker: Vec<f32> = (0..5 * 4 * 3).map(|i| (i as f32) * 0.07 - 2.0).collect();
+    let inp_nc = Tensor::from_vec(raw_inp, (4, 2, 9), dev)?
+        .narrow(2, 2, 6)?
+        .transpose(0, 1)?
+        .narrow(1, 1, 3)?;
+    let ker_nc = Tensor::from_vec(raw_ker, (5, 4, 3), dev)?
+        .transpose(0, 1)?
+        .narrow(0, 1, 3)?
+        .narrow(1, 1, 2)?;
+    let out_nc = inp_nc.conv_transpose1d(&ker_nc, 1, 1, 2, 1, 1)?;
+    let out_c = inp_nc
+        .contiguous()?
+        .conv_transpose1d(&ker_nc.contiguous()?, 1, 1, 2, 1, 1)?;
+    let diff = (&out_nc - &out_c)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(diff < 1e-5, "non-contiguous conv_transpose1d diff={diff}");
+
+    // Integer fallback (unsupported by GEMM) must still succeed and match reference.
+    let inp_u32 = Tensor::new(&[[[1u32, 2, 3], [4, 5, 6]]], dev)?;
+    let ker_u32 = Tensor::new(&[[[1u32, 2], [3, 4]], [[5, 6], [7, 8]]], dev)?;
+    let out_u32 = inp_u32.conv_transpose1d(&ker_u32, 0, 0, 2, 1, 1)?;
+    assert_eq!(
+        out_u32.to_vec3::<u32>()?,
+        [[[21, 26, 27, 34, 33, 42], [31, 36, 41, 48, 51, 60]]]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn conv_transpose2d_cpu_gemm_col2im_edge_cases() -> Result<()> {
+    use candle_core::DType;
+
+    let dev = &Device::Cpu;
+    let configs = [
+        // (b, c_in, i_h, i_w, c_out, k_h, k_w, pad, out_pad, stride, dilation)
+        (2, 4, 6, 5, 3, 3, 3, 1, 0, 1, 1),
+        (2, 3, 5, 4, 4, 2, 3, 1, 1, 2, 1),
+        (1, 4, 7, 5, 2, 3, 5, 4, 2, 3, 3),
+        // Parallel channel path: c_out * out_h * out_w = 8 * 32 * 32 = 8192 >= 4096.
+        (2, 6, 16, 16, 8, 2, 2, 0, 0, 2, 1),
+        // Heavy padding producing empty valid tap ranges on both axes.
+        (1, 2, 7, 7, 2, 3, 3, 4, 0, 1, 1),
+    ];
+
+    for (b, c_in, i_h, i_w, c_out, k_h, k_w, pad, out_pad, stride, dilation) in configs {
+        let inp_vals: Vec<f32> = (0..b * c_in * i_h * i_w)
+            .map(|i| ((i * 29 % 83) as f32 - 41.0) * 0.05)
+            .collect();
+        let ker_vals: Vec<f32> = (0..c_in * c_out * k_h * k_w)
+            .map(|i| ((i * 41 % 79) as f32 - 39.0) * 0.05)
+            .collect();
+
+        for (dtype, tol) in [
+            (DType::F32, 1e-4_f64),
+            (DType::F64, 1e-11_f64),
+            (DType::F16, 5e-2_f64),
+            (DType::BF16, 2e-1_f64),
+        ] {
+            let inp =
+                Tensor::from_vec(inp_vals.clone(), (b, c_in, i_h, i_w), dev)?.to_dtype(dtype)?;
+            let ker = Tensor::from_vec(ker_vals.clone(), (c_in, c_out, k_h, k_w), dev)?
+                .to_dtype(dtype)?;
+            let inp_q = inp.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+            let ker_q = ker.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+            let expected = ref_conv_transpose2d_f64(
+                &inp_q, b, c_in, i_h, i_w, &ker_q, c_out, k_h, k_w, pad, out_pad, stride, dilation,
+            );
+
+            let out = inp.conv_transpose2d(&ker, pad, out_pad, stride, dilation)?;
+            let got = out.flatten_all()?.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+            assert_eq!(got.len(), expected.len());
+            for (idx, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g - e).abs() <= tol,
+                    "conv_transpose2d mismatch dtype={dtype:?} idx={idx}: got {g}, expected {e}"
+                );
+            }
+        }
+    }
+
+    // Non-contiguous (offset + transposed) input and kernel must match contiguous copies.
+    let raw_inp: Vec<f32> = (0..2 * 4 * 6 * 7)
+        .map(|i| (i as f32) * 0.03 - 4.0)
+        .collect();
+    let raw_ker: Vec<f32> = (0..4 * 5 * 3 * 3)
+        .map(|i| (i as f32) * 0.04 - 3.0)
+        .collect();
+    let inp_nc = Tensor::from_vec(raw_inp, (2, 4, 6, 7), dev)?
+        .narrow(3, 1, 5)?
+        .transpose(2, 3)?;
+    let ker_nc = Tensor::from_vec(raw_ker, (4, 5, 3, 3), dev)?
+        .narrow(1, 1, 3)?
+        .transpose(2, 3)?;
+    let out_nc = inp_nc.conv_transpose2d(&ker_nc, 1, 1, 2, 1)?;
+    let out_c = inp_nc
+        .contiguous()?
+        .conv_transpose2d(&ker_nc.contiguous()?, 1, 1, 2, 1)?;
+    let diff = (&out_nc - &out_c)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(diff < 1e-5, "non-contiguous conv_transpose2d diff={diff}");
+
+    // Integer fallback (unsupported by GEMM) must still succeed.
+    let inp_u32 = Tensor::new(&[[[[1u32, 2], [3, 4]]]], dev)?;
+    let ker_u32 = Tensor::new(&[[[[1u32, 0], [0, 2]]]], dev)?;
+    let out_u32 = inp_u32.conv_transpose2d(&ker_u32, 0, 0, 1, 1)?;
+    assert_eq!(out_u32.dims(), [1, 1, 3, 3]);
+    assert_eq!(
+        out_u32.flatten_all()?.to_vec1::<u32>()?,
+        [1, 2, 0, 3, 6, 4, 0, 6, 8]
+    );
+
+    Ok(())
+}
