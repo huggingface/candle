@@ -127,25 +127,38 @@ mod tests {
 
     fn repeat_kv_for_gqa(k: &Tensor, v: &Tensor, num_heads: usize) -> Result<(Tensor, Tensor)> {
         let (total_k, num_kv_heads, head_dim) = k.dims3()?;
-        if num_heads == num_kv_heads {
-            return Ok((k.clone(), v.clone()));
-        }
-        if !num_heads.is_multiple_of(num_kv_heads) {
-            candle::bail!(
-                "Invalid GQA config: num_heads={} not divisible by num_kv_heads={}",
-                num_heads,
-                num_kv_heads
-            );
-        }
-        let repeat_factor = num_heads / num_kv_heads;
-        let k = k
-            .reshape((total_k, num_kv_heads, 1, head_dim))?
-            .broadcast_as((total_k, num_kv_heads, repeat_factor, head_dim))?
-            .reshape((total_k, num_heads, head_dim))?;
-        let v = v
-            .reshape((total_k, num_kv_heads, 1, head_dim))?
-            .broadcast_as((total_k, num_kv_heads, repeat_factor, head_dim))?
-            .reshape((total_k, num_heads, head_dim))?;
+        let k = if num_heads == num_kv_heads {
+            k.clone()
+        } else {
+            if !num_heads.is_multiple_of(num_kv_heads) {
+                candle::bail!(
+                    "Invalid GQA config: num_heads={} not divisible by num_kv_heads={}",
+                    num_heads,
+                    num_kv_heads
+                );
+            }
+            let repeat_factor = num_heads / num_kv_heads;
+            k.reshape((total_k, num_kv_heads, 1, head_dim))?
+                .broadcast_as((total_k, num_kv_heads, repeat_factor, head_dim))?
+                .reshape((total_k, num_heads, head_dim))?
+        };
+
+        let (total_v, num_v_heads, v_dim) = v.dims3()?;
+        let v = if num_heads == num_v_heads {
+            v.clone()
+        } else {
+            if !num_heads.is_multiple_of(num_v_heads) {
+                candle::bail!(
+                    "Invalid GQA config: num_heads={} not divisible by num_v_heads={}",
+                    num_heads,
+                    num_v_heads
+                );
+            }
+            let repeat_factor = num_heads / num_v_heads;
+            v.reshape((total_v, num_v_heads, 1, v_dim))?
+                .broadcast_as((total_v, num_v_heads, repeat_factor, v_dim))?
+                .reshape((total_v, num_heads, v_dim))?
+        };
         Ok((k, v))
     }
 
@@ -311,6 +324,7 @@ mod tests {
         let device = q_var.device();
         let (total_q, num_heads, head_dim) = q_var.dims3()?;
         let (_total_k, _num_kv_heads, _hd2) = k_var.dims3()?;
+        let (_total_v, _num_v_heads, v_dim) = v_var.dims3()?;
         assert_eq!(head_dim, _hd2);
 
         let seqlens_q_vec = seqlens_q.to_vec1::<u32>()?;
@@ -356,7 +370,7 @@ mod tests {
             v_padded.push(Tensor::cat(
                 &[
                     &v_i,
-                    &Tensor::zeros((max_k - lk, num_heads, head_dim), v_i.dtype(), device)?,
+                    &Tensor::zeros((max_k - lk, num_heads, v_dim), v_i.dtype(), device)?,
                 ],
                 0,
             )?);
@@ -746,5 +760,185 @@ mod tests {
     #[test]
     fn test_fused_vs_unfused_causal_f16() -> Result<()> {
         test_fused_vs_unfused(true, DType::F16)
+    }
+
+    fn test_asymmetric_dv_cpu_flash(precision: DType) -> Result<()> {
+        let device = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(789);
+        let (batch_size, hq, hk, hv, d, dv) = (3, 8, 2, 4, 32, 48);
+        let seqlens_q = vec![3u32, 5, 2];
+        let seqlens_k = vec![4u32, 7, 6];
+        let total_q: usize = seqlens_q.iter().map(|&x| x as usize).sum();
+        let total_k: usize = seqlens_k.iter().map(|&x| x as usize).sum();
+
+        let q = Tensor::from_vec(
+            (0..total_q * hq * d)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect::<Vec<f32>>(),
+            (total_q, hq, d),
+            &device,
+        )?;
+        let k = Tensor::from_vec(
+            (0..total_k * hk * d)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect::<Vec<f32>>(),
+            (total_k, hk, d),
+            &device,
+        )?;
+        let v = Tensor::from_vec(
+            (0..total_k * hv * dv)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect::<Vec<f32>>(),
+            (total_k, hv, dv),
+            &device,
+        )?;
+        let alibi = Tensor::from_vec(
+            (0..hq)
+                .map(|h| 0.125f32 / (h + 1) as f32)
+                .collect::<Vec<f32>>(),
+            hq,
+            &device,
+        )?;
+        let sq = Tensor::from_vec(seqlens_q, batch_size, &device)?;
+        let sk = Tensor::from_vec(seqlens_k, batch_size, &device)?;
+
+        let (q, k, v) = convert_to_precision(&q, &k, &v, precision)?;
+        let scale = 1.0 / (d as f64).sqrt() as f32;
+
+        for (causal, wl, wr) in [
+            (false, None, None),
+            (true, None, None),
+            (false, Some(2), Some(1)),
+            (true, Some(3), None),
+        ] {
+            let out = flash_attn_varlen_cpu(
+                &q,
+                &k,
+                &v,
+                Some(&alibi),
+                &sq,
+                &sk,
+                5,
+                7,
+                scale,
+                causal,
+                wl,
+                wr,
+            )?;
+            assert_eq!(out.dims(), &[total_q, hq, dv]);
+            let reference = reference_padded_attention(
+                &q,
+                &k,
+                &v,
+                Some(&alibi),
+                &sq,
+                &sk,
+                5,
+                7,
+                scale,
+                causal,
+                wl,
+                wr,
+            )?;
+            assert_eq!(reference.dims(), &[total_q, hq, dv]);
+            assert_close(
+                &out,
+                &reference,
+                precision,
+                &format!("asymmetric_dv_{precision:?}_causal={causal}_wl={wl:?}_wr={wr:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_varlen_cpu_flash_asymmetric_dv_f32() -> Result<()> {
+        test_asymmetric_dv_cpu_flash(DType::F32)
+    }
+
+    #[test]
+    fn test_varlen_cpu_flash_asymmetric_dv_f16() -> Result<()> {
+        test_asymmetric_dv_cpu_flash(DType::F16)
+    }
+
+    #[test]
+    fn test_varlen_cpu_flash_validation_errors() -> Result<()> {
+        let device = Device::Cpu;
+        let sq = Tensor::from_vec(vec![2u32, 3], 2, &device)?;
+        let sk = Tensor::from_vec(vec![4u32, 3], 2, &device)?;
+
+        // 1. v total length shorter than k total length must return Err (not OOB panic)
+        let q = Tensor::zeros((5, 4, 8), DType::F32, &device)?;
+        let k = Tensor::zeros((7, 2, 8), DType::F32, &device)?;
+        let v_short = Tensor::zeros((5, 2, 8), DType::F32, &device)?;
+        let err = flash_attn_varlen_cpu(
+            &q, &k, &v_short, None, &sq, &sk, 3, 4, 0.25, false, None, None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("total_v"),
+            "unexpected error for short v: {err}"
+        );
+
+        // 2. v total length longer than k total length must return Err
+        let v_long = Tensor::zeros((9, 2, 8), DType::F32, &device)?;
+        let err = flash_attn_varlen_cpu(
+            &q, &k, &v_long, None, &sq, &sk, 3, 4, 0.25, false, None, None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("total_v"),
+            "unexpected error for long v: {err}"
+        );
+
+        // 3. window_right without window_left must return Err (matching unfused)
+        let v = Tensor::zeros((7, 2, 8), DType::F32, &device)?;
+        let err =
+            flash_attn_varlen_cpu(&q, &k, &v, None, &sq, &sk, 3, 4, 0.25, false, None, Some(2))
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("window_right specified without window_left"),
+            "unexpected error for right-only window: {err}"
+        );
+
+        // 4. Zero KV heads must return Err (not divide-by-zero panic)
+        let k_zero_hk = Tensor::zeros((7, 0, 8), DType::F32, &device)?;
+        let v_zero_hv = Tensor::zeros((7, 0, 8), DType::F32, &device)?;
+        assert!(flash_attn_varlen_cpu(
+            &q, &k_zero_hk, &v, None, &sq, &sk, 3, 4, 0.25, false, None, None
+        )
+        .is_err());
+        assert!(flash_attn_varlen_cpu(
+            &q, &k, &v_zero_hv, None, &sq, &sk, 3, 4, 0.25, false, None, None
+        )
+        .is_err());
+
+        // 5. Zero dv must succeed with exact shape (not panic in par_chunks_mut(0))
+        let v_zero_dv = Tensor::zeros((7, 2, 0), DType::F32, &device)?;
+        let out = flash_attn_varlen_cpu(
+            &q, &k, &v_zero_dv, None, &sq, &sk, 3, 4, 0.25, false, None, None,
+        )?;
+        assert_eq!(out.dims(), &[5, 4, 0]);
+
+        // 6. Empty batch / zero tokens must succeed
+        let empty_sq = Tensor::from_vec(Vec::<u32>::new(), 0, &device)?;
+        let empty_sk = Tensor::from_vec(Vec::<u32>::new(), 0, &device)?;
+        let empty_q = Tensor::zeros((0, 4, 8), DType::F32, &device)?;
+        let empty_k = Tensor::zeros((0, 2, 8), DType::F32, &device)?;
+        let empty_v = Tensor::zeros((0, 2, 4), DType::F32, &device)?;
+        let out = flash_attn_varlen_cpu(
+            &empty_q, &empty_k, &empty_v, None, &empty_sq, &empty_sk, 0, 0, 0.25, false, None, None,
+        )?;
+        assert_eq!(out.dims(), &[0, 4, 4]);
+
+        // 7. Zero hk/hv must still reject even when total_q == 0
+        let bad_k = Tensor::zeros((0, 0, 8), DType::F32, &device)?;
+        let bad_v = Tensor::zeros((0, 0, 4), DType::F32, &device)?;
+        assert!(flash_attn_varlen_cpu(
+            &empty_q, &bad_k, &bad_v, None, &empty_sq, &empty_sk, 0, 0, 0.25, false, None, None
+        )
+        .is_err());
+        Ok(())
     }
 }
