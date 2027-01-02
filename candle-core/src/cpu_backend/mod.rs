@@ -1740,6 +1740,231 @@ impl Map2 for MatMul {
     }
 }
 
+impl MatMul {
+    /// Write `lhs @ rhs` directly into `dst` with explicit output strides `(c_skip, dst_rs, dst_cs)`
+    /// and `beta = 0` (`dst` does not need to be pre-zeroed).
+    /// `max_threads` bounds Rayon parallelism (`0` uses `get_num_threads()`, `1` runs serially).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn f_into<T: 'static + WithDType + num_traits::Num + Copy>(
+        &self,
+        lhs: &[T],
+        lhs_l: &Layout,
+        rhs: &[T],
+        rhs_l: &Layout,
+        dst: &mut [T],
+        c_skip: usize,
+        dst_rs: usize,
+        dst_cs: usize,
+        max_threads: usize,
+    ) -> Result<()> {
+        // SAFETY: Caller provides a valid `&mut [T]` slice covering the output region.
+        unsafe {
+            self.f_into_ptr(
+                lhs,
+                lhs_l,
+                rhs,
+                rhs_l,
+                dst.as_mut_ptr(),
+                c_skip,
+                dst_rs,
+                dst_cs,
+                max_threads,
+            )
+        }
+    }
+
+    /// Write `lhs @ rhs` directly into disjoint output regions starting at `dst_ptr` with explicit
+    /// output strides `(c_skip, dst_rs, dst_cs)` and `beta = 0`.
+    /// `max_threads` bounds Rayon parallelism (`0` uses `get_num_threads()`, `1` runs serially).
+    ///
+    /// # Safety
+    /// For every `step in 0..b`, `i in 0..m`, `j in 0..n`, `dst_ptr.add(step * c_skip + i * dst_rs + j * dst_cs)`
+    /// must be valid for writes and disjoint from any concurrent writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn f_into_ptr<T: 'static + WithDType + num_traits::Num + Copy>(
+        &self,
+        lhs: &[T],
+        lhs_l: &Layout,
+        rhs: &[T],
+        rhs_l: &Layout,
+        dst_ptr: *mut T,
+        c_skip: usize,
+        dst_rs: usize,
+        dst_cs: usize,
+        max_threads: usize,
+    ) -> Result<()> {
+        let (b, m, n, k) = self.0;
+        let lhs = &lhs[lhs_l.start_offset()..];
+        let rhs = &rhs[rhs_l.start_offset()..];
+
+        let lhs_stride = lhs_l.stride();
+        let rhs_stride = rhs_l.stride();
+        let rank = lhs_stride.len();
+        let lhs_cs = lhs_stride[rank - 1];
+        let lhs_rs = lhs_stride[rank - 2];
+        let rhs_cs = rhs_stride[rank - 1];
+        let rhs_rs = rhs_stride[rank - 2];
+
+        let (a_skip, b_skip) = self.ab_skip(lhs_l, rhs_l)?;
+        let max_threads = if max_threads == 0 {
+            crate::utils::get_num_threads()
+        } else {
+            max_threads
+        };
+        let use_parallel = max_threads > 1;
+
+        #[cfg(all(not(feature = "mkl"), not(feature = "accelerate")))]
+        {
+            use gemm::{gemm, Parallelism};
+            match T::DTYPE {
+                DType::F16 | DType::F32 | DType::F64 => {}
+                _ => Err(Error::UnsupportedDTypeForOp(T::DTYPE, "matmul").bt())?,
+            }
+            let parallelism = if use_parallel {
+                Parallelism::Rayon(max_threads)
+            } else {
+                Parallelism::None
+            };
+            for step in 0..b {
+                let lhs_p = &lhs[step * a_skip..];
+                let rhs_p = &rhs[step * b_skip..];
+                let dst_p = dst_ptr.add(step * c_skip);
+                unsafe {
+                    gemm(
+                        m,
+                        n,
+                        k,
+                        dst_p,
+                        dst_cs as isize,
+                        dst_rs as isize,
+                        false,
+                        lhs_p.as_ptr(),
+                        lhs_cs as isize,
+                        lhs_rs as isize,
+                        rhs_p.as_ptr(),
+                        rhs_cs as isize,
+                        rhs_rs as isize,
+                        T::zero(),
+                        T::one(),
+                        false,
+                        false,
+                        false,
+                        parallelism,
+                    )
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(feature = "accelerate")]
+        {
+            let _ = use_parallel;
+            if !(dst_cs == 1 && dst_rs >= n && (b == 1 || c_skip >= m * dst_rs)) {
+                crate::bail!("unsupported dst strides for accelerate matmul")
+            }
+            let (lda, transa) = if (rhs_cs == 1 || n == 1) && (rhs_rs == n || k == 1) {
+                (n as i32, b'N')
+            } else if rhs_cs == k && rhs_rs == 1 {
+                (k as i32, b'T')
+            } else {
+                Err(self.striding_error(lhs_l, rhs_l, "non-contiguous rhs"))?
+            };
+            let (ldb, transb) = if (lhs_cs == 1 || k == 1) && (lhs_rs == k || m == 1) {
+                (k as i32, b'N')
+            } else if lhs_cs == m && lhs_rs == 1 {
+                (m as i32, b'T')
+            } else {
+                Err(self.striding_error(lhs_l, rhs_l, "non-contiguous lhs"))?
+            };
+            let ldc = dst_rs as i32;
+            let b_s_len = if b <= 1 { a_skip } else { a_skip.max(m * k) };
+            for step in 0..b {
+                let lhs_p = &lhs[step * a_skip..];
+                let rhs_p = &rhs[step * b_skip..];
+                let dst_p = dst_ptr.add(step * c_skip);
+                unsafe {
+                    let a = std::slice::from_raw_parts(rhs_p.as_ptr(), b_skip);
+                    let b_s = std::slice::from_raw_parts(lhs_p.as_ptr(), b_s_len);
+                    let c = std::slice::from_raw_parts_mut(dst_p, c_skip);
+                    match T::DTYPE {
+                        DType::F32 => crate::accelerate::sgemm(
+                            transa, transb, n as i32, m as i32, k as i32, 1., a, lda, b_s, ldb, 0.,
+                            c, ldc,
+                        ),
+                        DType::F64 => crate::accelerate::dgemm(
+                            transa, transb, n as i32, m as i32, k as i32, 1., a, lda, b_s, ldb, 0.,
+                            c, ldc,
+                        ),
+                        dtype => Err(Error::UnsupportedDTypeForOp(dtype, "matmul").bt())?,
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(feature = "mkl")]
+        {
+            let _ = use_parallel;
+            if !(dst_cs == 1 && dst_rs >= n && (b == 1 || c_skip >= m * dst_rs)) {
+                crate::bail!("unsupported dst strides for mkl matmul")
+            }
+            let (lda, transa) = if (rhs_cs == 1 || n == 1) && (rhs_rs == n || k == 1) {
+                (n as i32, b'N')
+            } else if rhs_cs == k && rhs_rs == 1 {
+                (k as i32, b'T')
+            } else {
+                Err(self.striding_error(lhs_l, rhs_l, "non-contiguous rhs"))?
+            };
+            let (ldb, transb) = if (lhs_cs == 1 || k == 1) && (lhs_rs == k || m == 1) {
+                (k as i32, b'N')
+            } else if lhs_cs == m && lhs_rs == 1 {
+                (m as i32, b'T')
+            } else {
+                Err(self.striding_error(lhs_l, rhs_l, "non-contiguous lhs"))?
+            };
+            let ldc = dst_rs as i32;
+            let b_s_len = if b <= 1 { a_skip } else { a_skip.max(m * k) };
+            for step in 0..b {
+                let lhs_p = &lhs[step * a_skip..];
+                let rhs_p = &rhs[step * b_skip..];
+                let dst_p = dst_ptr.add(step * c_skip);
+                unsafe {
+                    let a = std::slice::from_raw_parts(rhs_p.as_ptr(), b_skip);
+                    let b_s = std::slice::from_raw_parts(lhs_p.as_ptr(), b_s_len);
+                    let c = std::slice::from_raw_parts_mut(dst_p, c_skip);
+                    match T::DTYPE {
+                        DType::F16 => crate::mkl::hgemm(
+                            transa,
+                            transb,
+                            n as i32,
+                            m as i32,
+                            k as i32,
+                            f16::ONE,
+                            a,
+                            lda,
+                            b_s,
+                            ldb,
+                            f16::ZERO,
+                            c,
+                            ldc,
+                        ),
+                        DType::F32 => crate::mkl::sgemm(
+                            transa, transb, n as i32, m as i32, k as i32, 1., a, lda, b_s, ldb, 0.,
+                            c, ldc,
+                        ),
+                        DType::F64 => crate::mkl::dgemm(
+                            transa, transb, n as i32, m as i32, k as i32, 1., a, lda, b_s, ldb, 0.,
+                            c, ldc,
+                        ),
+                        dtype => Err(Error::UnsupportedDTypeForOp(dtype, "matmul").bt())?,
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn elu<T: num_traits::Float>(v: T, alpha: T) -> T {
     if v.is_sign_positive() {
         v
