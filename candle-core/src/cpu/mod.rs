@@ -149,6 +149,13 @@ fn use_avx2() -> bool {
     features::get().avx2
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn use_avx2_fma() -> bool {
+    let features = features::get();
+    features.avx2 && features.fma
+}
+
 #[cfg(any(
     target_arch = "aarch64",
     all(target_arch = "arm", target_feature = "neon")
@@ -162,7 +169,7 @@ fn use_neon() -> bool {
 #[inline(always)]
 fn use_avx2_f16() -> bool {
     let features = features::get();
-    features.avx2 && (!cfg!(target_feature = "f16c") || features.f16c)
+    features.avx2 && features.f16c
 }
 
 #[cfg(any(
@@ -188,7 +195,7 @@ fn use_neon_bf16() -> bool {
 #[inline(always)]
 pub(crate) unsafe fn vec_dot_f32(a_row: *const f32, b_row: *const f32, c: *mut f32, k: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if use_avx2() {
+    if use_avx2_fma() {
         return avx::vec_dot_f32(a_row, b_row, c, k);
     }
     #[cfg(any(
@@ -234,7 +241,7 @@ pub(crate) unsafe fn vec_sum(row: *const f32, b: *mut f32, k: usize) {
 #[inline(always)]
 pub(crate) unsafe fn vec_dot_f16(a_row: *const f16, b_row: *const f16, c: *mut f32, k: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if use_avx2_f16() {
+    if use_avx2_fma() {
         return avx::vec_dot_f16(a_row, b_row, c, k);
     }
     #[cfg(any(
@@ -250,7 +257,7 @@ pub(crate) unsafe fn vec_dot_f16(a_row: *const f16, b_row: *const f16, c: *mut f
 #[inline(always)]
 pub(crate) unsafe fn vec_dot_bf16(a_row: *const bf16, b_row: *const bf16, c: *mut f32, k: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if use_avx2() {
+    if use_avx2_fma() {
         return avx::vec_dot_bf16(a_row, b_row, c, k);
     }
     #[cfg(any(
